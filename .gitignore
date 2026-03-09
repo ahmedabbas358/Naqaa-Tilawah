@@ -1,0 +1,17 @@
+# Environment
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Temp files
+downloads/
+output/
+user_data/
+models/
+
+# IDE
+.vscode/
+.idea/
