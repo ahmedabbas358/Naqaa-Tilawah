@@ -35,12 +35,12 @@ from config import QUALITY_PRESETS
 logger = logging.getLogger(__name__)
 
 # Classification thresholds (in milliseconds)
-MIN_SEGMENT_MS = 3000       # Segments shorter than this = takbeer/noise
+MIN_SEGMENT_MS = 4000       # Segments shorter than this = takbeer/noise (was 3000)
 MIN_RECITATION_MS = 10000   # Segments longer than this = Quran recitation
 FATIHA_MAX_MS = 75000       # Fatiha is at most ~75 seconds
 MERGE_GAP_MS = 2000         # 2 second silence between merged segments
-EDGE_TRIM_MS = 500          # Trim from edges to remove takbeer bleed
-FADE_MS = 200               # Fade in/out for clean transitions
+EDGE_TRIM_MS = 800          # Trim from edges to remove takbeer bleed (was 500)
+FADE_MS = 300               # Fade in/out for clean transitions
 
 
 class PrayerProcessor:
@@ -81,7 +81,7 @@ class PrayerProcessor:
                 seek_step=25,             # 25ms precision for accurate edges
             )
             logger.info(f"  thresh={thresh:.0f}dBFS → {len(segments)} segments")
-            if 3 <= len(segments) <= 150:
+            if 3 <= len(segments) <= 500:
                 break
 
         if not segments:
