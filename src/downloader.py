@@ -105,9 +105,9 @@ def download_audio_from_url(url: str) -> dict:
     try:
         logger.info(f"Strategy 1 (pytubefix): {url}")
         
-        # Pytubefix handles authentication natively without requiring JS runtime!
-        # It automatically generates the required PO Tokens for the WEB client.
-        yt = YouTube(url, client='WEB')
+        # We use client='MWEB' (Mobile Web) instead of 'WEB' 
+        # to bypass the recent YouTube player JS update that broke the Web client regex
+        yt = YouTube(url, client='MWEB')
             
         title = yt.title or "تسجيل صلاة"
         
