@@ -105,9 +105,10 @@ def download_audio_from_url(url: str) -> dict:
     try:
         logger.info(f"Strategy 1 (pytubefix): {url}")
         
-        # We use client='MWEB' (Mobile Web) instead of 'WEB' 
-        # to bypass the recent YouTube player JS update that broke the Web client regex
-        yt = YouTube(url, client='MWEB')
+        # We use client='WEB' combined with OAuth authentication.
+        # OAuth bypasses the BotGuard JS challenges entirely!
+        # The first time it runs, it might print a code, but subsequent runs use the cache.
+        yt = YouTube(url, client='WEB', use_oauth=True, allow_oauth_cache=True)
             
         title = yt.title or "تسجيل صلاة"
         
