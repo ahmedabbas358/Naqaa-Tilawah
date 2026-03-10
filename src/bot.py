@@ -271,7 +271,15 @@ async def on_link(u: Update, c: ContextTypes.DEFAULT_TYPE):
         await status.edit_text("❌ فشل التنزيل.")
         return
     if not result:
-        await status.edit_text("❌ فشل التنزيل. تأكد من الرابط.")
+        await status.edit_text(
+            "❌ *فشل تنزيل الرابط*\n\n"
+            "يوتيوب يحظر التنزيل من السيرفرات السحابية.\n\n"
+            "💡 *الحل البديل:*\n"
+            "1️⃣ حمّل الملف الصوتي على جهازك\n"
+            "2️⃣ أرسله مباشرة كملف للبوت\n\n"
+            "📎 يدعم: MP3 · WAV · FLAC · OGG · M4A",
+            parse_mode="Markdown"
+        )
         return
 
     c.user_data["pending_file"] = result["path"]

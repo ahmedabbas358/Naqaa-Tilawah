@@ -2,57 +2,44 @@ import os
 import uuid
 import yt_dlp
 import logging
-import json
-import urllib.request
+import tempfile
 from config import DOWNLOADS_DIR
 
 logger = logging.getLogger(__name__)
 
-def _fallback_cobalt(url: str, safe_name: str) -> dict:
-    """Fallback to Cobalt API when yt-dlp is blocked by YouTube's bot protection."""
-    logger.info("yt-dlp blocked. Attempting fallback via Cobalt API...")
-    req_url = "https://api.cobalt.tools/"
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "Origin": "https://cobalt.tools",
-        "Referer": "https://cobalt.tools/",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    }
-    data = json.dumps({
-        "url": url,
-        "downloadMode": "audio",
-        "audioFormat": "wav"
-    }).encode("utf-8")
-    
-    req = urllib.request.Request(req_url, data=data, headers=headers, method="POST")
+
+def _get_cookie_file():
+    """
+    Create a temporary cookie file from YOUTUBE_COOKIES env var.
+    The env var should contain Netscape-format cookie data.
+    Returns the temp file path, or None.
+    """
+    cookies = os.environ.get("YOUTUBE_COOKIES", "").strip()
+    if not cookies:
+        return None
     try:
-        with urllib.request.urlopen(req, timeout=30) as response:
-            res = json.loads(response.read().decode())
-            if res.get("status") in ["stream", "redirect", "success"] and res.get("url"):
-                download_url = res.get("url")
-                out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.wav")
-                logger.info("Cobalt accepted. Downloading file...")
-                
-                dl_req = urllib.request.Request(download_url, headers={"User-Agent": headers["User-Agent"]})
-                with urllib.request.urlopen(dl_req, timeout=120) as dl_res, open(out_path, 'wb') as f:
-                    f.write(dl_res.read())
-                
-                logger.info("Cobalt download successful.")
-                return {"path": out_path, "title": "تسجيل صلاة (بديل)"}
-            else:
-                logger.error(f"Cobalt returned unexpected response: {res}")
+        fd, path = tempfile.mkstemp(suffix=".txt", prefix="yt_cookies_")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(cookies)
+        logger.info("YouTube cookies loaded from environment.")
+        return path
     except Exception as e:
-        logger.error(f"Cobalt fallback failed: {e}")
-    return None
+        logger.error(f"Failed to write cookie file: {e}")
+        return None
+
 
 def download_audio_from_url(url: str) -> dict:
     """
     Download audio from URL. Returns dict with 'path' and 'title'.
     Uses UUID filename to avoid unicode issues with ffmpeg.
+    
+    Supports YouTube cookies via YOUTUBE_COOKIES env var for bypassing
+    bot protection on datacenter IPs.
     """
     safe_name = uuid.uuid4().hex
     out_tmpl = os.path.join(DOWNLOADS_DIR, f"{safe_name}.%(ext)s")
+
+    cookie_file = _get_cookie_file()
 
     ydl_opts = {
         "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
@@ -66,7 +53,6 @@ def download_audio_from_url(url: str) -> dict:
         "no_warnings": True,
         "extractor_args": {
             "youtube": {
-                # 'web' triggers bot checks, use mobile clients
                 "player_client": ["android", "ios"]
             }
         },
@@ -76,9 +62,13 @@ def download_audio_from_url(url: str) -> dict:
         },
     }
 
+    # Add cookies if available
+    if cookie_file:
+        ydl_opts["cookiefile"] = cookie_file
+
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            logger.info(f"Downloading with yt-dlp: {url}")
+            logger.info(f"Downloading: {url}")
             info = ydl.extract_info(url, download=True)
             title = info.get("title", "تسجيل صلاة")
 
@@ -94,10 +84,13 @@ def download_audio_from_url(url: str) -> dict:
 
     except Exception as e:
         logger.error(f"yt-dlp failed: {e}")
-        
-    # If yt-dlp fails (usually bot block), try Cobalt API fallback
-    fallback_res = _fallback_cobalt(url, safe_name)
-    if fallback_res:
-        return fallback_res
-        
+
+    finally:
+        # Clean up temp cookie file
+        if cookie_file and os.path.exists(cookie_file):
+            try:
+                os.remove(cookie_file)
+            except OSError:
+                pass
+
     return None
