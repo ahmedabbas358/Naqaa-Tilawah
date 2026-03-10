@@ -1,6 +1,6 @@
 """
 Smart Prayer Audio Processor — Recitation Extraction Engine.
-
+Version: 2.1.0 — Improved takbeer filtering + long recording support.
 Instead of trying to find "rakah boundaries" (which fails because
 ruku/sujud silences look like between-rakah silences), this engine
 takes a fundamentally different approach:
