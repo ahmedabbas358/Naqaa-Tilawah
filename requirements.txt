@@ -1,5 +1,4 @@
 python-telegram-bot[ext]==21.*
 python-dotenv
 pydub
-pyaudioop
 yt-dlp
