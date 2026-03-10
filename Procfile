@@ -1,1 +1,1 @@
-worker: bash start.sh
+worker: python src/bot.py
