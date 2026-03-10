@@ -11,16 +11,18 @@ logger = logging.getLogger(__name__)
 def _fallback_cobalt(url: str, safe_name: str) -> dict:
     """Fallback to Cobalt API when yt-dlp is blocked by YouTube's bot protection."""
     logger.info("yt-dlp blocked. Attempting fallback via Cobalt API...")
-    req_url = "https://api.cobalt.tools/api/json"
+    req_url = "https://api.cobalt.tools/"
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
+        "Origin": "https://cobalt.tools",
+        "Referer": "https://cobalt.tools/",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     }
     data = json.dumps({
         "url": url,
-        "isAudioOnly": True,
-        "aFormat": "wav"
+        "downloadMode": "audio",
+        "audioFormat": "wav"
     }).encode("utf-8")
     
     req = urllib.request.Request(req_url, data=data, headers=headers, method="POST")
