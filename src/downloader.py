@@ -67,7 +67,6 @@ def _download_piped(video_id: str, safe_name: str) -> dict:
 
     for instance in PIPED_INSTANCES:
         try:
-            # Step 1: Get stream info from Piped API
             api_url = f"{instance}/streams/{video_id}"
             req = urllib.request.Request(api_url, headers=headers)
             with urllib.request.urlopen(req, timeout=15) as resp:
@@ -75,10 +74,9 @@ def _download_piped(video_id: str, safe_name: str) -> dict:
 
             title = data.get("title", "تسجيل صلاة")
 
-            # Step 2: Find best audio stream
+            # Find best audio stream
             audio_url = None
             best_bitrate = 0
-
             for stream in data.get("audioStreams", []):
                 bitrate = stream.get("bitrate", 0)
                 stream_url = stream.get("url", "")
@@ -87,12 +85,10 @@ def _download_piped(video_id: str, safe_name: str) -> dict:
                     audio_url = stream_url
 
             if not audio_url:
-                logger.warning(f"Piped {instance}: no audio streams found")
+                logger.warning(f"Piped {instance}: no audio streams")
                 continue
 
-            # Step 3: Download the audio file
-            ext = "m4a" if "m4a" in str(data.get("audioStreams", [{}])[0].get("mimeType", "")) else "webm"
-            out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
+            out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.m4a")
             logger.info(f"Piped ({instance}): downloading {title}...")
 
             dl_req = urllib.request.Request(audio_url, headers=headers)
@@ -104,7 +100,6 @@ def _download_piped(video_id: str, safe_name: str) -> dict:
                             break
                         f.write(chunk)
 
-            # Verify file is valid (at least 10KB)
             if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
                 sz = os.path.getsize(out_path) / 1048576
                 logger.info(f"Piped OK: {title} ({sz:.1f} MB)")
@@ -124,20 +119,20 @@ def _download_piped(video_id: str, safe_name: str) -> dict:
 def download_audio_from_url(url: str) -> dict:
     """
     Download audio from URL with multiple fallback strategies:
-    1. yt-dlp with PO token (if set) + cookies (if set)
-    2. Piped public API instances (proxy YouTube)
-    3. yt-dlp without restrictions (last resort)
+    1. yt-dlp with web client + PO token + cookies
+    2. Piped public API instances
+    3. yt-dlp raw (last resort)
     """
     safe_name = uuid.uuid4().hex
     out_tmpl = os.path.join(DOWNLOADS_DIR, f"{safe_name}.%(ext)s")
     cookie_file = _get_cookie_file()
     po_token = os.environ.get("YT_PO_TOKEN", "").strip()
 
-    # ═══════════════════════════════════
-    #  Strategy 1: yt-dlp (with auth)
-    # ═══════════════════════════════════
+    # ════════════════════════════════
+    #  Strategy 1: yt-dlp (web client)
+    # ════════════════════════════════
     ydl_opts = {
-        "format": "ba/ba*/b",
+        "format": "ba/b",
         "outtmpl": out_tmpl,
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
@@ -145,30 +140,28 @@ def download_audio_from_url(url: str) -> dict:
             "preferredquality": "192",
         }],
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
         "http_headers": {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                           "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
         },
     }
 
-    # Add PO token if available
-    if po_token:
-        ydl_opts["extractor_args"] = {
-            "youtube": {
-                "player-client": ["web"],
-                "po_token": [f"web+{po_token}"]
-            }
-        }
-        logger.info("Using PO token for YouTube authentication")
+    # Use web client ONLY (works with cookies and PO token)
+    ext_args = {"youtube": {"player_client": ["web"]}}
 
-    # Add cookies if available
+    if po_token:
+        ext_args["youtube"]["po_token"] = [f"web+{po_token}"]
+        logger.info("Using PO token for YouTube")
+
+    ydl_opts["extractor_args"] = ext_args
+
     if cookie_file:
         ydl_opts["cookiefile"] = cookie_file
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            logger.info(f"Strategy 1 (yt-dlp): {url}")
+            logger.info(f"Strategy 1 (yt-dlp web): {url}")
             info = ydl.extract_info(url, download=True)
             title = info.get("title", "تسجيل صلاة")
             for ext in ("mp3", "wav", "m4a", "webm", "opus", "ogg"):
@@ -177,7 +170,7 @@ def download_audio_from_url(url: str) -> dict:
                     logger.info(f"yt-dlp OK: {title} ({os.path.getsize(p)/1048576:.1f} MB)")
                     return {"path": p, "title": title}
     except Exception as e:
-        logger.warning(f"Strategy 1 (yt-dlp) failed: {e}")
+        logger.warning(f"Strategy 1 failed: {e}")
     finally:
         if cookie_file and os.path.exists(cookie_file):
             try:
@@ -185,9 +178,9 @@ def download_audio_from_url(url: str) -> dict:
             except OSError:
                 pass
 
-    # ═══════════════════════════════════
+    # ════════════════════════════════
     #  Strategy 2: Piped API (proxy)
-    # ═══════════════════════════════════
+    # ════════════════════════════════
     video_id = _extract_video_id(url)
     if video_id:
         logger.info(f"Strategy 2 (Piped): video_id={video_id}")
@@ -195,15 +188,14 @@ def download_audio_from_url(url: str) -> dict:
         if result:
             return result
 
-    # ═══════════════════════════════════
-    #  Strategy 3: yt-dlp raw (no filter)
-    # ═══════════════════════════════════
+    # ════════════════════════════════
+    #  Strategy 3: yt-dlp raw
+    # ════════════════════════════════
     try:
         raw_opts = {
             "format": "best",
             "outtmpl": out_tmpl,
             "quiet": True,
-            "no_warnings": True,
         }
         with yt_dlp.YoutubeDL(raw_opts) as ydl:
             logger.info(f"Strategy 3 (yt-dlp raw): {url}")
@@ -214,7 +206,7 @@ def download_audio_from_url(url: str) -> dict:
                 if os.path.exists(p):
                     return {"path": p, "title": title}
     except Exception as e:
-        logger.warning(f"Strategy 3 (yt-dlp raw) failed: {e}")
+        logger.warning(f"Strategy 3 failed: {e}")
 
     logger.error("All download strategies failed.")
     return None
