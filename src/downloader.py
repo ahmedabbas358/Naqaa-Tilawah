@@ -105,14 +105,9 @@ def download_audio_from_url(url: str) -> dict:
     try:
         logger.info(f"Strategy 1 (pytubefix): {url}")
         
-        # Pytubefix can use a PO token if provided, or generate one natively
-        # we configure it to use the web client
-        if po_token:
-            yt = YouTube(url, client='WEB', use_po_token=True, po_token_verifier=lambda: (po_token, 'visitor_data_not_needed'))
-            logger.info("Using provided PO token via pytubefix")
-        else:
-            # If no PO token provided, pytubefix handles authentication natively without requiring JS runtime!
-            yt = YouTube(url, client='WEB')
+        # Pytubefix handles authentication natively without requiring JS runtime!
+        # It automatically generates the required PO Tokens for the WEB client.
+        yt = YouTube(url, client='WEB')
             
         title = yt.title or "تسجيل صلاة"
         
