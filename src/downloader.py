@@ -1,12 +1,12 @@
 import os
 import re
 import uuid
-import yt_dlp
 import logging
 import json
-import tempfile
 import urllib.request
 import urllib.error
+from pytubefix import YouTube
+from pytubefix.cli import on_progress
 from config import DOWNLOADS_DIR
 
 logger = logging.getLogger(__name__)
@@ -16,14 +16,10 @@ logger = logging.getLogger(__name__)
 # ═══════════════════════════════════════
 PIPED_INSTANCES = [
     "https://pipedapi.kavin.rocks",
-    "https://pipedapi.adminforge.de",
     "https://api.piped.projectsegfau.lt",
     "https://pipedapi.in.projectsegfau.lt",
-    "https://pipedapi.leptons.xyz",
-    "https://pipedapi.frontendfriendly.xyz",
     "https://api.piped.yt",
 ]
-
 
 def _extract_video_id(url: str) -> str:
     """Extract YouTube video ID from various URL formats."""
@@ -39,27 +35,8 @@ def _extract_video_id(url: str) -> str:
             return m.group(1)
     return None
 
-
-def _get_cookie_file():
-    """Create temp cookie file from YOUTUBE_COOKIES env var."""
-    cookies = os.environ.get("YOUTUBE_COOKIES", "").strip()
-    if not cookies:
-        return None
-    try:
-        fd, path = tempfile.mkstemp(suffix=".txt", prefix="yt_cookies_")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(cookies)
-        return path
-    except Exception:
-        return None
-
-
 def _download_piped(video_id: str, safe_name: str) -> dict:
-    """
-    Download audio via Piped public API instances.
-    Piped proxies YouTube content through its own servers,
-    bypassing YouTube's datacenter IP blocks.
-    """
+    """Download audio via Piped public API instances."""
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                       "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
@@ -74,7 +51,6 @@ def _download_piped(video_id: str, safe_name: str) -> dict:
 
             title = data.get("title", "تسجيل صلاة")
 
-            # Find best audio stream
             audio_url = None
             best_bitrate = 0
             for stream in data.get("audioStreams", []):
@@ -85,7 +61,6 @@ def _download_piped(video_id: str, safe_name: str) -> dict:
                     audio_url = stream_url
 
             if not audio_url:
-                logger.warning(f"Piped {instance}: no audio streams")
                 continue
 
             out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.m4a")
@@ -105,7 +80,6 @@ def _download_piped(video_id: str, safe_name: str) -> dict:
                 logger.info(f"Piped OK: {title} ({sz:.1f} MB)")
                 return {"path": out_path, "title": title}
             else:
-                logger.warning(f"Piped {instance}: file too small")
                 if os.path.exists(out_path):
                     os.remove(out_path)
 
@@ -115,68 +89,47 @@ def _download_piped(video_id: str, safe_name: str) -> dict:
 
     return None
 
-
 def download_audio_from_url(url: str) -> dict:
     """
-    Download audio from URL with multiple fallback strategies:
-    1. yt-dlp with web client + PO token + cookies
-    2. Piped public API instances
-    3. yt-dlp raw (last resort)
+    Download audio from URL.
+    Strategy 1: pytubefix (native PO token generation, no JS runtime needed)
+    Strategy 2: Piped API proxy
     """
     safe_name = uuid.uuid4().hex
-    out_tmpl = os.path.join(DOWNLOADS_DIR, f"{safe_name}.%(ext)s")
-    cookie_file = _get_cookie_file()
+    os.makedirs(DOWNLOADS_DIR, exist_ok=True)
     po_token = os.environ.get("YT_PO_TOKEN", "").strip()
 
     # ════════════════════════════════
-    #  Strategy 1: yt-dlp (web client)
+    #  Strategy 1: pytubefix
     # ════════════════════════════════
-    ydl_opts = {
-        "format": "ba/b",
-        "outtmpl": out_tmpl,
-        "postprocessors": [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
-            "preferredquality": "192",
-        }],
-        "quiet": True,
-        "no_warnings": False,
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                          "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-        },
-    }
-
-    # Use web client ONLY (works with cookies and PO token)
-    ext_args = {"youtube": {"player_client": ["web"]}}
-
-    if po_token:
-        ext_args["youtube"]["po_token"] = [f"web+{po_token}"]
-        logger.info("Using PO token for YouTube")
-
-    ydl_opts["extractor_args"] = ext_args
-
-    if cookie_file:
-        ydl_opts["cookiefile"] = cookie_file
-
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            logger.info(f"Strategy 1 (yt-dlp web): {url}")
-            info = ydl.extract_info(url, download=True)
-            title = info.get("title", "تسجيل صلاة")
-            for ext in ("mp3", "wav", "m4a", "webm", "opus", "ogg"):
-                p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
-                if os.path.exists(p):
-                    logger.info(f"yt-dlp OK: {title} ({os.path.getsize(p)/1048576:.1f} MB)")
-                    return {"path": p, "title": title}
+        logger.info(f"Strategy 1 (pytubefix): {url}")
+        
+        # Pytubefix can use a PO token if provided, or generate one natively
+        # we configure it to use the web client
+        if po_token:
+            yt = YouTube(url, client='WEB', use_po_token=True, po_token_verifier=lambda: (po_token, 'visitor_data_not_needed'))
+            logger.info("Using provided PO token via pytubefix")
+        else:
+            # If no PO token provided, pytubefix handles authentication natively without requiring JS runtime!
+            yt = YouTube(url, client='WEB')
+            
+        title = yt.title or "تسجيل صلاة"
+        
+        # Get highest quality audio stream
+        stream = yt.streams.get_audio_only()
+        if stream:
+            logger.info(f"Downloading stream: {stream.abr} {stream.mime_type}")
+            out_file = stream.download(output_path=DOWNLOADS_DIR, filename=f"{safe_name}.m4a")
+            
+            if os.path.exists(out_file):
+                sz = os.path.getsize(out_file) / 1048576
+                logger.info(f"pytubefix OK: {title} ({sz:.1f} MB)")
+                return {"path": out_file, "title": title}
+        else:
+            logger.warning("No audio stream found by pytubefix")
     except Exception as e:
         logger.warning(f"Strategy 1 failed: {e}")
-    finally:
-        if cookie_file and os.path.exists(cookie_file):
-            try:
-                os.remove(cookie_file)
-            except OSError:
-                pass
 
     # ════════════════════════════════
     #  Strategy 2: Piped API (proxy)
@@ -187,26 +140,6 @@ def download_audio_from_url(url: str) -> dict:
         result = _download_piped(video_id, safe_name)
         if result:
             return result
-
-    # ════════════════════════════════
-    #  Strategy 3: yt-dlp raw
-    # ════════════════════════════════
-    try:
-        raw_opts = {
-            "format": "best",
-            "outtmpl": out_tmpl,
-            "quiet": True,
-        }
-        with yt_dlp.YoutubeDL(raw_opts) as ydl:
-            logger.info(f"Strategy 3 (yt-dlp raw): {url}")
-            info = ydl.extract_info(url, download=True)
-            title = info.get("title", "تسجيل صلاة")
-            for ext in ("mp3", "wav", "m4a", "webm", "opus", "ogg", "mp4"):
-                p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
-                if os.path.exists(p):
-                    return {"path": p, "title": title}
-    except Exception as e:
-        logger.warning(f"Strategy 3 failed: {e}")
 
     logger.error("All download strategies failed.")
     return None

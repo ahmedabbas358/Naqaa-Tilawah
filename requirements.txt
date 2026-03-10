@@ -1,5 +1,4 @@
 python-telegram-bot[ext]==21.*
 python-dotenv
 pydub
-yt-dlp>=2025.1.1
-deno-bin
+pytubefix
