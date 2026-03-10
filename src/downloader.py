@@ -123,18 +123,18 @@ def download_audio_from_url(url: str) -> dict:
 
     # === Strategy 1: yt-dlp ===
     ydl_opts = {
-        "format": "bestaudio/best",
+        "format": "ba*/b",  # best audio from any stream, fallback to best
         "outtmpl": out_tmpl,
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
             "preferredquality": "192",
         }],
-        "quiet": True,
-        "no_warnings": True,
+        "quiet": False,
+        "no_warnings": False,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "ios", "web"]
+                "player_client": ["tv_embedded", "mediaconnect", "android"]
             }
         },
         "http_headers": {
