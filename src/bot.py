@@ -418,7 +418,16 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_link))
 
     logger.info("🕌 Bot started!")
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+    
+    # Critical fix for Railway: Force cleanup of any existing webhooks or pending updates
+    # before starting long polling. This prevents the Conflict error.
+    import requests
+    try:
+        requests.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteWebhook?drop_pending_updates=True", timeout=10)
+    except Exception as e:
+        logger.warning(f"Could not drop webhook: {e}")
+        
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True, close_loop=False)
 
 if __name__ == "__main__":
     main()
