@@ -123,18 +123,18 @@ def download_audio_from_url(url: str) -> dict:
 
     # === Strategy 1: yt-dlp ===
     ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+        "format": "bestaudio/best",
         "outtmpl": out_tmpl,
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
-            "preferredcodec": "wav",
-            "preferredquality": "0",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
         }],
         "quiet": True,
         "no_warnings": True,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "ios"]
+                "player_client": ["android", "ios", "web"]
             }
         },
         "http_headers": {
@@ -152,14 +152,11 @@ def download_audio_from_url(url: str) -> dict:
             info = ydl.extract_info(url, download=True)
             title = info.get("title", "تسجيل صلاة")
 
-            wav = os.path.join(DOWNLOADS_DIR, f"{safe_name}.wav")
-            if os.path.exists(wav):
-                logger.info(f"yt-dlp OK: {title} ({os.path.getsize(wav)/1048576:.1f} MB)")
-                return {"path": wav, "title": title}
-
-            for ext in ("wav", "mp3", "m4a", "webm", "opus", "ogg"):
+            # Check for any output file
+            for ext in ("mp3", "wav", "m4a", "webm", "opus", "ogg"):
                 p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
                 if os.path.exists(p):
+                    logger.info(f"yt-dlp OK: {title} ({os.path.getsize(p)/1048576:.1f} MB)")
                     return {"path": p, "title": title}
     except Exception as e:
         logger.warning(f"yt-dlp failed: {e}")
