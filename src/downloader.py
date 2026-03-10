@@ -11,89 +11,32 @@ from config import DOWNLOADS_DIR
 
 logger = logging.getLogger(__name__)
 
-# Public Invidious instances that proxy YouTube audio
-INVIDIOUS_INSTANCES = [
-    "https://invidious.nerdvpn.de",
-    "https://inv.nadeko.net",
-    "https://invidious.privacyredirect.com",
-    "https://invidious.protokollen.com",
-    "https://iv.datura.network",
-    "https://yt.cdaut.de",
-    "https://yewtu.be",
+# ═══════════════════════════════════════
+#   Piped API instances (YouTube proxy)
+# ═══════════════════════════════════════
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.projectsegfau.lt",
+    "https://pipedapi.in.projectsegfau.lt",
+    "https://pipedapi.leptons.xyz",
+    "https://pipedapi.frontendfriendly.xyz",
+    "https://api.piped.yt",
 ]
 
 
 def _extract_video_id(url: str) -> str:
     """Extract YouTube video ID from various URL formats."""
     patterns = [
-        r'(?:youtu\.be/|youtube\.com/watch\?v=|youtube\.com/embed/)([a-zA-Z0-9_-]{11})',
-        r'([a-zA-Z0-9_-]{11})',
+        r'(?:youtu\.be/)([a-zA-Z0-9_-]{11})',
+        r'(?:youtube\.com/watch\?v=)([a-zA-Z0-9_-]{11})',
+        r'(?:youtube\.com/embed/)([a-zA-Z0-9_-]{11})',
+        r'(?:youtube\.com/shorts/)([a-zA-Z0-9_-]{11})',
     ]
     for p in patterns:
         m = re.search(p, url)
         if m:
             return m.group(1)
-    return None
-
-
-def _download_invidious(video_id: str, safe_name: str) -> dict:
-    """
-    Download audio via Invidious public instances.
-    These instances proxy YouTube content and bypass bot detection.
-    """
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                      "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
-    }
-
-    for instance in INVIDIOUS_INSTANCES:
-        try:
-            # Step 1: Get video info from Invidious API
-            api_url = f"{instance}/api/v1/videos/{video_id}"
-            req = urllib.request.Request(api_url, headers=headers)
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                info = json.loads(resp.read().decode())
-
-            title = info.get("title", "تسجيل صلاة")
-
-            # Step 2: Find best audio stream
-            audio_url = None
-            for fmt in info.get("adaptiveFormats", []):
-                if fmt.get("type", "").startswith("audio/"):
-                    audio_url = fmt.get("url")
-                    break
-
-            if not audio_url:
-                # Fallback: use direct Invidious audio endpoint
-                audio_url = f"{instance}/latest_version?id={video_id}&itag=140"
-
-            # Step 3: Download the audio
-            out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.m4a")
-            logger.info(f"Downloading via Invidious ({instance}): {title}")
-
-            dl_req = urllib.request.Request(audio_url, headers=headers)
-            with urllib.request.urlopen(dl_req, timeout=120) as dl_resp:
-                with open(out_path, 'wb') as f:
-                    while True:
-                        chunk = dl_resp.read(65536)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-
-            # Verify file is valid (at least 10KB)
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
-                sz = os.path.getsize(out_path) / 1048576
-                logger.info(f"Invidious download OK: {title} ({sz:.1f} MB)")
-                return {"path": out_path, "title": title}
-            else:
-                logger.warning(f"Invidious {instance}: file too small, skipping")
-                if os.path.exists(out_path):
-                    os.remove(out_path)
-
-        except Exception as e:
-            logger.warning(f"Invidious {instance} failed: {e}")
-            continue
-
     return None
 
 
@@ -111,38 +54,115 @@ def _get_cookie_file():
         return None
 
 
+def _download_piped(video_id: str, safe_name: str) -> dict:
+    """
+    Download audio via Piped public API instances.
+    Piped proxies YouTube content through its own servers,
+    bypassing YouTube's datacenter IP blocks.
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+    }
+
+    for instance in PIPED_INSTANCES:
+        try:
+            # Step 1: Get stream info from Piped API
+            api_url = f"{instance}/streams/{video_id}"
+            req = urllib.request.Request(api_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode())
+
+            title = data.get("title", "تسجيل صلاة")
+
+            # Step 2: Find best audio stream
+            audio_url = None
+            best_bitrate = 0
+
+            for stream in data.get("audioStreams", []):
+                bitrate = stream.get("bitrate", 0)
+                stream_url = stream.get("url", "")
+                if stream_url and bitrate > best_bitrate:
+                    best_bitrate = bitrate
+                    audio_url = stream_url
+
+            if not audio_url:
+                logger.warning(f"Piped {instance}: no audio streams found")
+                continue
+
+            # Step 3: Download the audio file
+            ext = "m4a" if "m4a" in str(data.get("audioStreams", [{}])[0].get("mimeType", "")) else "webm"
+            out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
+            logger.info(f"Piped ({instance}): downloading {title}...")
+
+            dl_req = urllib.request.Request(audio_url, headers=headers)
+            with urllib.request.urlopen(dl_req, timeout=300) as dl_resp:
+                with open(out_path, 'wb') as f:
+                    while True:
+                        chunk = dl_resp.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+
+            # Verify file is valid (at least 10KB)
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
+                sz = os.path.getsize(out_path) / 1048576
+                logger.info(f"Piped OK: {title} ({sz:.1f} MB)")
+                return {"path": out_path, "title": title}
+            else:
+                logger.warning(f"Piped {instance}: file too small")
+                if os.path.exists(out_path):
+                    os.remove(out_path)
+
+        except Exception as e:
+            logger.warning(f"Piped {instance} failed: {e}")
+            continue
+
+    return None
+
+
 def download_audio_from_url(url: str) -> dict:
     """
     Download audio from URL with multiple fallback strategies:
-    1. yt-dlp (with cookies if available)
-    2. Invidious public instances (proxy YouTube audio)
+    1. yt-dlp with PO token (if set) + cookies (if set)
+    2. Piped public API instances (proxy YouTube)
+    3. yt-dlp without restrictions (last resort)
     """
     safe_name = uuid.uuid4().hex
     out_tmpl = os.path.join(DOWNLOADS_DIR, f"{safe_name}.%(ext)s")
     cookie_file = _get_cookie_file()
+    po_token = os.environ.get("YT_PO_TOKEN", "").strip()
 
-    # === Strategy 1: yt-dlp ===
+    # ═══════════════════════════════════
+    #  Strategy 1: yt-dlp (with auth)
+    # ═══════════════════════════════════
     ydl_opts = {
-        "format": "ba*/b",  # best audio from any stream, fallback to best
+        "format": "ba/ba*/b",
         "outtmpl": out_tmpl,
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
             "preferredquality": "192",
         }],
-        "quiet": False,
-        "no_warnings": False,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["tv_embedded", "mediaconnect", "android"]
-            }
-        },
+        "quiet": True,
+        "no_warnings": True,
         "http_headers": {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                           "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
         },
     }
 
+    # Add PO token if available
+    if po_token:
+        ydl_opts["extractor_args"] = {
+            "youtube": {
+                "player-client": ["web"],
+                "po_token": [f"web+{po_token}"]
+            }
+        }
+        logger.info("Using PO token for YouTube authentication")
+
+    # Add cookies if available
     if cookie_file:
         ydl_opts["cookiefile"] = cookie_file
 
@@ -151,15 +171,13 @@ def download_audio_from_url(url: str) -> dict:
             logger.info(f"Strategy 1 (yt-dlp): {url}")
             info = ydl.extract_info(url, download=True)
             title = info.get("title", "تسجيل صلاة")
-
-            # Check for any output file
             for ext in ("mp3", "wav", "m4a", "webm", "opus", "ogg"):
                 p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
                 if os.path.exists(p):
                     logger.info(f"yt-dlp OK: {title} ({os.path.getsize(p)/1048576:.1f} MB)")
                     return {"path": p, "title": title}
     except Exception as e:
-        logger.warning(f"yt-dlp failed: {e}")
+        logger.warning(f"Strategy 1 (yt-dlp) failed: {e}")
     finally:
         if cookie_file and os.path.exists(cookie_file):
             try:
@@ -167,13 +185,36 @@ def download_audio_from_url(url: str) -> dict:
             except OSError:
                 pass
 
-    # === Strategy 2: Invidious (YouTube proxy) ===
+    # ═══════════════════════════════════
+    #  Strategy 2: Piped API (proxy)
+    # ═══════════════════════════════════
     video_id = _extract_video_id(url)
     if video_id:
-        logger.info(f"Strategy 2 (Invidious): video_id={video_id}")
-        result = _download_invidious(video_id, safe_name)
+        logger.info(f"Strategy 2 (Piped): video_id={video_id}")
+        result = _download_piped(video_id, safe_name)
         if result:
             return result
+
+    # ═══════════════════════════════════
+    #  Strategy 3: yt-dlp raw (no filter)
+    # ═══════════════════════════════════
+    try:
+        raw_opts = {
+            "format": "best",
+            "outtmpl": out_tmpl,
+            "quiet": True,
+            "no_warnings": True,
+        }
+        with yt_dlp.YoutubeDL(raw_opts) as ydl:
+            logger.info(f"Strategy 3 (yt-dlp raw): {url}")
+            info = ydl.extract_info(url, download=True)
+            title = info.get("title", "تسجيل صلاة")
+            for ext in ("mp3", "wav", "m4a", "webm", "opus", "ogg", "mp4"):
+                p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
+                if os.path.exists(p):
+                    return {"path": p, "title": title}
+    except Exception as e:
+        logger.warning(f"Strategy 3 (yt-dlp raw) failed: {e}")
 
     logger.error("All download strategies failed.")
     return None
