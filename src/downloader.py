@@ -24,7 +24,9 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # ═══════════════════════════════════════
 def _download_pytubefix(url: str, safe_name: str) -> dict:
     try:
-        yt = YouTube(url, use_oauth=False, allow_oauth_cache=False)
+        # pytubefix can natively bypass the YouTube bot detection ('PO Token' captchas)
+        # by generating cryptographic proof via an embedded Node.js instance.
+        yt = YouTube(url, client='WEB', use_po_token=True, use_oauth=False, allow_oauth_cache=False)
         audio_stream = yt.streams.filter(only_audio=True).order_by('abr').desc().first()
         if not audio_stream:
             logger.warning("pytubefix: No audio stream found.")
