@@ -32,8 +32,8 @@ logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-MAX_CONCURRENT = 10
-RATE_SEC = 10
+MAX_CONCURRENT = 3 # Reduced to prevent OOM
+RATE_SEC = 20 # Increased wait time to prevent spam
 _sem = asyncio.Semaphore(MAX_CONCURRENT)
 _rate = defaultdict(float)
 _jobs = 0
@@ -397,33 +397,31 @@ async def _process(query, ctx, filepath, mode, uid, title):
     _cleanup()
 
 
-async def start_dummy_server():
-    """Start a dummy web server to keep Railway happy."""
+import http.server
+import socketserver
+import threading
+
+def run_dummy_server():
+    """Start a blocking dummy web server to keep Railway happy in a separate thread."""
     port_str = os.environ.get("PORT", "8000")
     try:
         port = int(port_str)
     except ValueError:
         port = 8000
-    
-    async def handle_client(reader, writer):
-        request_line = await reader.readline()
-        # Drain the rest of the request headers
-        while True:
-            line = await reader.readline()
-            if not line or line == b'\r\n':
-                break
-        
-        response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nOK"
-        writer.write(response.encode())
-        await writer.drain()
-        writer.close()
-        await writer.wait_closed()
 
-    server = await asyncio.start_server(handle_client, '0.0.0.0', port)
-    logger.info(f"Dummy web server started on port {port}")
-    async with server:
-        await server.serve_forever()
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header('Content-type', 'text/plain')
+            self.end_headers()
+            self.wfile.write(b"OK")
 
+    try:
+        with socketserver.TCPServer(("", port), Handler) as httpd:
+            logger.info(f"Dummy web server started on port {port}")
+            httpd.serve_forever()
+    except Exception as e:
+        logger.error(f"Failed to start dummy server: {e}")
 # ═══════════════════════════════════════
 #              MAIN
 # ═══════════════════════════════════════
@@ -455,12 +453,11 @@ def main():
     except Exception as e:
         logger.warning(f"Could not drop webhook: {e}")
         
-    loop = asyncio.get_event_loop()
-    
-    # Start the dummy web server as a background task
-    loop.create_task(start_dummy_server())
+    # Start the dummy web server as a background thread
+    threading.Thread(target=run_dummy_server, daemon=True).start()
 
     # Start long polling
+    logger.info("Starting long polling...")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True, close_loop=False)
 
 if __name__ == "__main__":

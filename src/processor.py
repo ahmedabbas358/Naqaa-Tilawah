@@ -72,13 +72,15 @@ class PrayerProcessor:
         silence_thresh = avg_dbfs - 15
 
         # Try to find segments — adjust threshold if too strict/lenient
-        for adjust in [0, 3, 6, 9, 12]:
+        # Only try twice to speed up and reduce memory usage
+        for adjust in [0, 6]:
             thresh = silence_thresh + adjust
+            logger.info(f"Detecting silence strictly (thresh={thresh:.0f}dBFS)")
             segments = detect_nonsilent(
                 audio,
-                min_silence_len=400,      # 400ms — short enough to catch takbeer gaps
+                min_silence_len=500,      # 500ms — short enough to catch takbeer gaps
                 silence_thresh=thresh,
-                seek_step=25,             # 25ms precision for accurate edges
+                seek_step=50,             # 50ms precision (saves CPU compared to 25ms)
             )
             logger.info(f"  thresh={thresh:.0f}dBFS → {len(segments)} segments")
             if 3 <= len(segments) <= 500:
