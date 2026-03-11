@@ -47,7 +47,7 @@ def _download_pytubefix(url: str, safe_name: str) -> dict:
     return None
 
 # ═══════════════════════════════════════
-#   Strategy 2: Cobalt API (Proxy Fallback)
+#   Strategy 2: Cobalt API (Proxy Fallback + DoH Bypass)
 # ═══════════════════════════════════════
 COBALT_INSTANCES = [
     "https://api.cobalt.tools",
@@ -58,6 +58,29 @@ COBALT_INSTANCES = [
     "https://api.cobalt.best",
     "https://co.wuk.sh",
 ]
+
+import requests
+import urllib3
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+def _resolve_doh_ip(hostname: str) -> str:
+    """Use Cloudflare's 1.1.1.1 DNS over HTTPS to bypass local DNS blocks."""
+    try:
+        req = urllib.request.Request(
+            f"https://cloudflare-dns.com/dns-query?name={hostname}&type=A",
+            headers={"accept": "application/dns-json"}
+        )
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with urllib.request.urlopen(req, context=ctx, timeout=5) as response:
+            data = json.loads(response.read().decode())
+            for ans in data.get("Answer", []):
+                if ans["type"] == 1:
+                    return ans["data"]
+    except Exception as e:
+        logger.warning(f"DoH failed for {hostname}: {e}")
+    return None
 
 def _download_cobalt(url: str, safe_name: str) -> dict:
     headers = {
@@ -73,54 +96,52 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
         {"url": url, "audioFormat": "mp3", "downloadMode": "audio", "isAudioOnly": True},
     ]
 
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-
     for instance in COBALT_INSTANCES:
-        api_url = f"{instance}"
-        if not api_url.endswith("/api/json") and not api_url.endswith("/"):
-             api_url += "/"
+        hostname = instance.replace("https://", "").replace("http://", "").split("/")[0]
+        
+        # Bypass Railway DNS Block via DoH
+        ip = _resolve_doh_ip(hostname)
+        if ip:
+            api_url = f"https://{ip}/api/json"
+            headers["Host"] = hostname
+            logger.info(f"Cobalt DoH: Resolved {hostname} -> {ip}")
+        else:
+            api_url = f"{instance}/api/json"
+            headers.pop("Host", None)
              
         for payload in payloads_to_try:
             try:
-                req_url = api_url if "api/json" in api_url else api_url + "api/json" if api_url.endswith("/") else api_url + "/api/json"
-                req = urllib.request.Request(
-                    req_url, 
-                    data=json.dumps(payload).encode("utf-8"), 
-                    headers=headers,
-                    method="POST"
-                )
+                resp = requests.post(api_url, json=payload, headers=headers, verify=False, timeout=15)
                 
-                with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
-                    data = json.loads(resp.read().decode())
-                    audio_url = data.get("url")
+                if resp.status_code != 200:
+                    continue
                     
-                    if not audio_url:
-                        continue
-                        
-                    out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
-                    logger.info(f"Cobalt ({instance}): downloading audio...")
+                data = resp.json()
+                audio_url = data.get("url")
+                
+                if not audio_url:
+                    continue
+                    
+                out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
+                logger.info(f"Cobalt ({hostname}): direct stream found, downloading...")
 
-                    dl_req = urllib.request.Request(audio_url, headers=headers)
-                    with urllib.request.urlopen(dl_req, timeout=300) as dl_resp:
-                        with open(out_path, 'wb') as f:
-                            while True:
-                                chunk = dl_resp.read(65536)
-                                if not chunk:
-                                    break
-                                f.write(chunk)
+                # Download using the retrieved URL (no Host spoofing needed here usually)
+                dl_resp = requests.get(audio_url, headers={"User-Agent": headers["User-Agent"]}, stream=True, timeout=30)
+                if dl_resp.status_code == 200:
+                    with open(out_path, 'wb') as f:
+                        for chunk in dl_resp.iter_content(chunk_size=65536):
+                            f.write(chunk)
 
-                    if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
-                        sz = os.path.getsize(out_path) / 1048576
-                        logger.info(f"Cobalt OK: ({sz:.1f} MB)")
-                        return {"path": out_path, "title": "تسجيل صلاة (تم التنزيل)"}
-                    else:
-                        if os.path.exists(out_path):
-                            os.remove(out_path)
+                if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
+                    sz = os.path.getsize(out_path) / 1048576
+                    logger.info(f"Cobalt OK ({hostname}): {sz:.1f} MB")
+                    return {"path": out_path, "title": "تسجيل صلاة (تم التنزيل)"}
+                else:
+                    if os.path.exists(out_path):
+                        os.remove(out_path)
 
             except Exception as e:
-                logger.warning(f"Cobalt {instance} with payload {payload} failed: {e}")
+                logger.warning(f"Cobalt {hostname} failed: {e}")
                 continue
 
     return None
