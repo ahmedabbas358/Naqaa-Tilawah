@@ -206,18 +206,21 @@ def _download_ytdlp(url: str, safe_name: str) -> dict:
         "http_headers": {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
             "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+            "Sec-Fetch-Mode": "navigate",
         },
         "socket_timeout": 30,
         "retries": 5,
         "sleep_interval_requests": 1,
         "sleep_interval": 1,
+        "source_address": "0.0.0.0",  # Force IPv4
+        "force_ipv4": True,           # Strongly prefer IPv4 to bypass YT block
     }
 
     # Modern extractor args — use clients that still work
     if _is_youtube(url):
         ext_args = {
             "youtube": {
-                "player_client": ["ios", "android_creator", "mweb", "web"],
+                "player_client": ["android", "ios", "mweb", "web"],
                 "player_skip": ["webpage", "configs"],
             }
         }
@@ -259,26 +262,40 @@ def _download_ytdlp(url: str, safe_name: str) -> dict:
 # ═══════════════════════════════════════
 
 def _download_pytubefix(url: str, safe_name: str) -> dict:
-    """Download audio via pytubefix with WEB client."""
+    """Download audio via pytubefix with multi-client fallback."""
     try:
         YouTube = _get_pytubefix()
-        # Use TV_EMBED client or ANDROID as WEB is heavily ratelimited
-        yt = YouTube(url, client='TV_EMBED', use_oauth=False, allow_oauth_cache=False)
-        audio_stream = yt.streams.filter(only_audio=True).order_by('abr').desc().first()
+        
+        # TV_EMBED and ANDROID_MUSIC are often blocked. Try these:
+        clients = ['ANDROID_VR', 'WEB', 'ANDROID']
+        audio_stream = None
+        yt_title = "تسجيل صلاة"
+        
+        for client in clients:
+            try:
+                logger.info(f"  pytubefix: trying client {client}...")
+                yt = YouTube(url, client=client, use_oauth=False, allow_oauth_cache=False)
+                audio_stream = yt.streams.filter(only_audio=True).order_by('abr').desc().first()
+                if audio_stream:
+                    yt_title = yt.title
+                    break
+            except Exception as e:
+                logger.debug(f"  pytubefix client {client} failed: {type(e).__name__}")
+                continue
 
 
         if not audio_stream:
-            logger.warning("  pytubefix: No audio stream found.")
+            logger.warning("  pytubefix: No audio stream found with any client.")
             return None
 
         out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
-        logger.info(f"  pytubefix: downloading {yt.title}...")
+        logger.info(f"  pytubefix: downloading {yt_title}...")
         audio_stream.download(output_path=DOWNLOADS_DIR, filename=f"{safe_name}.mp3")
 
         if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
             sz = os.path.getsize(out_path) / 1048576
-            logger.info(f"  ✅ pytubefix OK: {yt.title} ({sz:.1f} MB)")
-            return {"path": out_path, "title": yt.title}
+            logger.info(f"  ✅ pytubefix OK: {yt_title} ({sz:.1f} MB)")
+            return {"path": out_path, "title": yt_title}
         else:
             if os.path.exists(out_path):
                 os.remove(out_path)
