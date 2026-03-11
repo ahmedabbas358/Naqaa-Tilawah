@@ -94,56 +94,36 @@ class PrayerProcessor:
             else:
                 audio_path = filepath
 
-            # Call Groq Whisper API via urllib (no extra dependency)
-            import urllib.request
-            import ssl
-
-            ctx = ssl.create_default_context()
-
-            # Build multipart form data
-            boundary = f"----WebKitFormBoundary{uuid.uuid4().hex[:16]}"
+            import requests
 
             with open(audio_path, "rb") as f:
-                audio_data = f.read()
-
-            body = b""
-            # file field
-            body += f"--{boundary}\r\n".encode()
-            body += f'Content-Disposition: form-data; name="file"; filename="audio.mp3"\r\n'.encode()
-            body += b"Content-Type: audio/mpeg\r\n\r\n"
-            body += audio_data
-            body += b"\r\n"
-            # model field
-            body += f"--{boundary}\r\n".encode()
-            body += b'Content-Disposition: form-data; name="model"\r\n\r\n'
-            body += b"whisper-large-v3\r\n"
-            # language field
-            body += f"--{boundary}\r\n".encode()
-            body += b'Content-Disposition: form-data; name="language"\r\n\r\n'
-            body += b"ar\r\n"
-            # response_format field
-            body += f"--{boundary}\r\n".encode()
-            body += b'Content-Disposition: form-data; name="response_format"\r\n\r\n'
-            body += b"verbose_json\r\n"
-            # timestamp_granularities field
-            body += f"--{boundary}\r\n".encode()
-            body += b'Content-Disposition: form-data; name="timestamp_granularities[]"\r\n\r\n'
-            body += b"segment\r\n"
-            # end
-            body += f"--{boundary}--\r\n".encode()
-
-            req = urllib.request.Request(
-                "https://api.groq.com/openai/v1/audio/transcriptions",
-                data=body,
-                headers={
+                files = {
+                    "file": ("audio.mp3", f, "audio/mpeg")
+                }
+                data = {
+                    "model": "whisper-large-v3",
+                    "language": "ar",
+                    "response_format": "verbose_json",
+                    "timestamp_granularities[]": "segment"
+                }
+                headers = {
                     "Authorization": f"Bearer {api_key}",
-                    "Content-Type": f"multipart/form-data; boundary={boundary}",
-                },
-                method="POST"
-            )
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+                }
 
-            with urllib.request.urlopen(req, context=ctx, timeout=120) as resp:
-                result = json.loads(resp.read().decode())
+                resp = requests.post(
+                    "https://api.groq.com/openai/v1/audio/transcriptions",
+                    headers=headers,
+                    files=files,
+                    data=data,
+                    timeout=120
+                )
+
+                if resp.status_code != 200:
+                    logger.warning(f"  Groq API HTTP {resp.status_code}: {resp.text}")
+                    return []
+
+                result = resp.json()
 
             segments = result.get("segments", [])
             logger.info(f"  🤖 Whisper AI transcribed {len(segments)} segments")
