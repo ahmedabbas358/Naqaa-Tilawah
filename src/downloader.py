@@ -23,7 +23,6 @@ import ssl
 import urllib.request
 import urllib.error
 import requests
-from curl_cffi import requests as cffi_requests
 import socket
 
 logger = logging.getLogger(__name__)
@@ -84,6 +83,11 @@ COBALT_INSTANCES = [
     "https://cobalt.q-m.info",
     "https://cobalt-api.kwiatekit.com",
     "https://api.cobalt.kwiatekit.com",
+    "https://cobalt.catterall.info",
+    "https://cobalt.mind-overflow.net",
+    "https://dl.khk11x.dev",
+    "https://cobalt.canine.ly",
+    "https://api.rapidco.us",
 ]
 
 def _download_cobalt(url: str, safe_name: str) -> dict:
@@ -111,12 +115,12 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
         try:
             logger.info(f"  Cobalt ({instance}): requesting...")
             
-            # Try v11 (POST /) First using curl_cffi to bypass Cloudflare
-            resp = cffi_requests.post(f"{instance}/", json=payload_v11, headers=headers, timeout=15, impersonate="chrome")
+            # Try v11 (POST /) First using standard requests
+            resp = requests.post(f"{instance}/", json=payload_v11, headers=headers, timeout=10)
             
             if resp.status_code != 200:
                 # Fallback to v7/v10
-                resp = cffi_requests.post(f"{instance}/api/json", json=payload_v7, headers=headers, timeout=15, impersonate="chrome")
+                resp = requests.post(f"{instance}/api/json", json=payload_v7, headers=headers, timeout=10)
 
             if resp.status_code != 200:
                 logger.warning(f"  Cobalt HTTP {resp.status_code}: {resp.text[:100]}")
@@ -140,12 +144,11 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
             out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
             logger.info(f"  Cobalt: downloading audio...")
 
-            dl_resp = cffi_requests.get(
+            dl_resp = requests.get(
                 audio_url,
                 headers={"User-Agent": headers["User-Agent"]},
                 stream=True,
-                timeout=300,
-                impersonate="chrome"
+                timeout=60
             )
 
             if dl_resp.status_code == 200:
@@ -218,8 +221,6 @@ def _download_ytdlp(url: str, safe_name: str) -> dict:
                 "player_skip": ["webpage", "configs"],
             }
         }
-        # Add impersonation to bypass Cloudflare/Bot detection
-        ydl_opts["impersonate"] = "chrome"
         if po_token:
             ext_args["youtube"]["po_token"] = [f"web+{po_token}", f"mweb+{po_token}"]
         ydl_opts["extractor_args"] = ext_args
@@ -296,7 +297,11 @@ PIPED_INSTANCES = [
     'https://pipedapi.kavin.rocks',
     'https://pipedapi.smnz.de',
     'https://pipedapi.adminforge.de',
-    'https://api.piped.privacydev.net'
+    'https://api.piped.privacydev.net',
+    'https://pipedapi.in.projectsegfau.lt',
+    'https://watchapi.whatever.social',
+    'https://piped-api.garudalinux.org',
+    'https://pipedapi.lunar.icu'
 ]
 
 def _download_piped(url: str, safe_name: str) -> dict:
@@ -312,7 +317,7 @@ def _download_piped(url: str, safe_name: str) -> dict:
     for instance in PIPED_INSTANCES:
         try:
             logger.info(f"  Piped ({instance}): requesting...")
-            resp = cffi_requests.get(f"{instance}/streams/{video_id}", headers=headers, timeout=15, impersonate="chrome")
+            resp = requests.get(f"{instance}/streams/{video_id}", headers=headers, timeout=10)
             
             if resp.status_code != 200:
                 logger.warning(f"  Piped HTTP {resp.status_code}")
@@ -336,11 +341,10 @@ def _download_piped(url: str, safe_name: str) -> dict:
             out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
             logger.info(f"  Piped: downloading audio...")
 
-            dl_resp = cffi_requests.get(audio_url, headers=headers, stream=True, timeout=300, impersonate="chrome")
+            dl_resp = requests.get(audio_url, headers=headers, stream=True, timeout=60)
 
             if dl_resp.status_code == 200:
                 with open(out_path, 'wb') as f:
-                    # cffi_requests stream is a bit different, use iter_content if available, else plain content
                     for chunk in dl_resp.iter_content(chunk_size=65536):
                         if chunk:
                             f.write(chunk)
