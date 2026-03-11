@@ -85,7 +85,7 @@ class PrayerProcessor:
              logger.warning("ffprobe failed")
              return []
              
-        CHUNK_MS = 5 * 60 * 1000 # 5 minutes
+        CHUNK_MS = 20 * 60 * 1000 # 20 minutes chunks to minimize overhead
         all_loud_segments = []
         
         # We need a temp dir to be safe
@@ -101,23 +101,26 @@ class PrayerProcessor:
                 
                 temp_path = os.path.join(temp_dir, f"chunk_{start_t}.wav")
                 
-                # Extract 5-min chunk
+                # Extract chunk at extreme low quality (16kHz Mono) for lightning-fast analysis
                 cmd = [
                     "ffmpeg", "-hide_banner", "-y",
                     "-ss", str(start_s),
                     "-i", filepath,
                     "-t", str(dur_s),
-                    "-c", "pcm_s16le",
+                    "-ar", "16000",
+                    "-ac", "1",
+                    "-c:a", "pcm_s16le",
                     temp_path
                 ]
                 subprocess.run(cmd, capture_output=True, check=True)
                 
-                # Load exactly 5 minutes into Pydub (~50MB max RAM) and analyze
+                # Load the tiny lightweight WAV into Pydub 
+                logger.info(f"Analyzing chunk {start_s}s to {start_s+dur_s}s...")
                 chunk_audio = AudioSegment.from_file(temp_path)
                 
                 silence_thresh = chunk_audio.dBFS - 12
-                # min_silence_len=1200 keeps breaks between Surahs clean
-                chunk_segments = detect_nonsilent(chunk_audio, min_silence_len=1000, silence_thresh=silence_thresh)
+                # min_silence_len=1200 ensures Fatiha and Surah are accurately split during short Imam pauses
+                chunk_segments = detect_nonsilent(chunk_audio, min_silence_len=1200, silence_thresh=silence_thresh)
                 
                 for s, e in chunk_segments:
                     all_loud_segments.append((s + start_t, e + start_t))
@@ -178,35 +181,50 @@ class PrayerProcessor:
 
     def _identify_fatiha_surah(self, recitations: list) -> tuple:
         """
-        Smart heuristic to identify Fatiha vs Surah in noisy recordings without relying on parity.
-        Prevents repeating Fatiha bugs in long 10-hour Taraweeh recordings.
+        Group segments into Rak'ahs and intelligently identify Fatiha.
+        Uses 14-second gaps to split Rak'ahs, and duration to isolate Fatiha.
         """
         fatiha = []
         surah = []
+        
+        rakahs_segments = []
+        current_rakah = []
         prev_e = 0
-
-        for i, (s, e) in enumerate(recitations):
-            dur_sec = (e - s) / 1000.0
-            gap_sec = (s - prev_e) / 1000.0 if i > 0 else float('inf')
-            
-            if dur_sec > 85.0:
-                # Heuristic 1: If duration is massive (> 85s), it's definitely reciting Surah 
-                # (or a merged Fatiha+Surah block). Keep it.
-                surah.append((s, e))
-                logger.info(f"  📖 Surah (Long/Merged): {s/1000:.1f}s-{e/1000:.1f}s ({dur_sec:.1f}s) | gap: {gap_sec:.1f}s")
-            elif gap_sec > 14.0:
-                # Heuristic 2: Large gap (> 14s) means Ruku/Sujud happened. 
-                # This is a new Rak'ah and since duration <= 85s it's Fatiha.
-                fatiha.append((s, e))
-                logger.info(f"  📗 Fatiha (New Rakah): {s/1000:.1f}s-{e/1000:.1f}s ({dur_sec:.1f}s) | gap: {gap_sec:.1f}s")
+        
+        for s, e in recitations:
+            gap_sec = (s - prev_e) / 1000.0 if prev_e > 0 else float('inf')
+            if gap_sec > 14.0:
+                if current_rakah:
+                    rakahs_segments.append(current_rakah)
+                current_rakah = [(s, e)]
             else:
-                # Heuristic 3: It's short, but the gap is small (< 14s).
-                # This is a continuation of the previous recitation in the same Rak'ah.
-                surah.append((s, e))
-                logger.info(f"  📖 Surah (Continuation): {s/1000:.1f}s-{e/1000:.1f}s ({dur_sec:.1f}s) | gap: {gap_sec:.1f}s")
-
+                current_rakah.append((s, e))
             prev_e = e
-
+            
+        if current_rakah:
+            rakahs_segments.append(current_rakah)
+            
+        for i, r_segs in enumerate(rakahs_segments):
+            if not r_segs:
+                continue
+                
+            # Assume first segment is Fatiha if it's <= 95 seconds
+            first_dur = (r_segs[0][1] - r_segs[0][0]) / 1000.0
+            
+            if first_dur <= 95.0 and len(r_segs) > 1:
+                fatiha.append(r_segs[0])
+                logger.info(f"  📗 Fatiha (Rakah {i+1}): {r_segs[0][0]/1000:.1f}s ({first_dur:.1f}s)")
+                for s, e in r_segs[1:]:
+                    surah.append((s, e))
+                    logger.info(f"  📖 Surah (Rakah {i+1}): {s/1000:.1f}s-{(e-s)/1000:.1f}s")
+            elif first_dur <= 95.0 and len(r_segs) == 1:
+                fatiha.append(r_segs[0])
+                logger.info(f"  📗 Fatiha (Stand-alone): {r_segs[0][0]/1000:.1f}s ({first_dur:.1f}s)")
+            else:
+                for s, e in r_segs:
+                    surah.append((s, e))
+                    logger.info(f"  📖 Surah (Long Block): {s/1000:.1f}s-{(e-s)/1000:.1f}s")
+            
         return fatiha, surah
 
     # ══════════════════════════════════════════
@@ -231,13 +249,14 @@ class PrayerProcessor:
 
         fatiha_segs, surah_segs = self._identify_fatiha_surah(recitations)
 
-        if not surah_segs:
-            # Only found Fatiha? Maybe the entire audio is one recitation.
-            # Return all recitations as-is
-            logger.info("No Surah segments identified — keeping all recitations")
-            surah_segs = recitations
+        if self.remove_fatiha:
+            keep = surah_segs if surah_segs else recitations
+            logger.info("Removing Fatiha from merged recitation.")
+        else:
+            keep = recitations
+            logger.info("Keeping Fatiha in merged recitation.")
 
-        return self._build_output(filepath, surah_segs, title, output_dir, merged, "تلاوة")
+        return self._build_output(filepath, keep, title, output_dir, merged, "تلاوة")
 
     def process_full_auto(self, filepath: str, title: str,
                            output_dir: str, merged: bool = True) -> list:
@@ -277,7 +296,9 @@ class PrayerProcessor:
         if not recitations:
             return self._export_single(filepath, title, output_dir, "ركعة")
 
-        # Group segments into rakahs based on silence gaps
+        fatiha_segs, surah_segs = self._identify_fatiha_surah(recitations)
+        # Using the same gap-based logic but iterating through the unified identified lists
+        
         rakahs_segments = []
         current_rakah = []
         prev_e = 0
@@ -286,12 +307,10 @@ class PrayerProcessor:
             gap_sec = (s - prev_e) / 1000.0 if prev_e > 0 else float('inf')
             
             if gap_sec > 14.0:
-                # Start of a new Rakah
                 if current_rakah:
                     rakahs_segments.append(current_rakah)
                 current_rakah = [(s, e)]
             else:
-                # Continuation of current Rakah
                 current_rakah.append((s, e))
                 
             prev_e = e
@@ -301,20 +320,15 @@ class PrayerProcessor:
             
         rakahs = []
         for r_segs in rakahs_segments:
-            if not r_segs:
-                continue
-                
-            if self.remove_fatiha:
-                dur_first = (r_segs[0][1] - r_segs[0][0]) / 1000.0
-                if dur_first <= 85.0:
-                    keep_segs = r_segs[1:]
-                else:
-                    keep_segs = r_segs
-            else:
-                keep_segs = r_segs
-                
-            if not keep_segs:
-                continue
+            if not r_segs: continue
+            
+            keep_segs = []
+            for s, e in r_segs:
+                 if self.remove_fatiha and (s, e) in fatiha_segs:
+                     continue # Drop Fatiha
+                 keep_segs.append((s, e))
+                 
+            if not keep_segs: continue
                 
             start_ms = keep_segs[0][0]
             end_ms = keep_segs[-1][1]
@@ -353,15 +367,45 @@ class PrayerProcessor:
     # ══════════════════════════════════════════
 
     def _enforce_telegram_limit(self, filepath: str) -> list:
-        """Splits files larger than 48MB to comply with Telegram's 50MB API limit safely."""
+        """Compress or split files larger than 48MB to comply with Telegram's 50MB API limit safely."""
         try:
             sz_mb = os.path.getsize(filepath) / 1048576
             if sz_mb <= 48.0:
                 return [filepath]
                 
-            logger.info(f"File {filepath} is {sz_mb:.1f}MB, splitting for Telegram API limit...")
-            
             dur_ms = self._get_audio_duration_ms(filepath)
+            
+            if dur_ms:
+                dur_sec = dur_ms / 1000.0
+                # Calculate required bitrate to fit in 48MB (48 * 8192 kbps = 393216 kilobits)
+                target_kbps = int((48.0 * 8192) / dur_sec)
+                
+                # If target bitrate is 16kbps or higher, we can crush it into one file
+                if target_kbps >= 16:
+                    target_kbps = min(target_kbps, 64) # Cap max at 64k
+                    logger.info(f"File {filepath} is {sz_mb:.1f}MB, compressing to {target_kbps}kbps to fit 50MB limit without splitting.")
+                    
+                    compressed_path = filepath.replace(".mp3", "_compressed.mp3")
+                    cmd = [
+                        "ffmpeg", "-hide_banner", "-y",
+                        "-i", filepath,
+                        "-b:a", f"{target_kbps}k",
+                        "-ac", "1", # Mono saves space
+                        compressed_path
+                    ]
+                    subprocess.run(cmd, capture_output=True, check=True)
+                    
+                    new_sz_mb = os.path.getsize(compressed_path) / 1048576
+                    if new_sz_mb <= 48.0:
+                        os.remove(filepath)
+                        os.rename(compressed_path, filepath)
+                        return [filepath]
+                    else:
+                        logger.warning(f"Compression failed to reach target size ({new_sz_mb:.1f}MB). Falling back to split.")
+                        if os.path.exists(compressed_path):
+                            os.remove(compressed_path)
+            
+            logger.info(f"File {filepath} is {sz_mb:.1f}MB, splitting for Telegram API limit...")
             if not dur_ms:
                 seg_time = 1800 # fallback 30m
             else:
@@ -382,14 +426,13 @@ class PrayerProcessor:
             subprocess.run(cmd, capture_output=True, check=True)
             
             import glob
-            # Match strictly files generated like  _جزء00.mp3
             chunked = sorted(glob.glob(f"{base}_جزء*{ext}"))
             if chunked:
                 os.remove(filepath)
                 return chunked
             return [filepath]
         except Exception as e:
-            logger.error(f"Failed to split large file: {e}")
+            logger.error(f"Failed to split or compress large file: {e}")
             return [filepath]
 
     def _trim_segment_from_file(self, filepath: str, start_ms: int, end_ms: int) -> str:
