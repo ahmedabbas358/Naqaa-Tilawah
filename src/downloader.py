@@ -20,6 +20,9 @@ COBALT_INSTANCES = [
     "https://api.cobalt.tools",
     "https://cobalt-api.ayo.tf",
     "https://cobalt.canine.tools",
+    "https://api.cobalt.smaggel.com",
+    "https://cobalt.reze.lol",
+    "https://cobalt.api.timelessnesses.me",
 ]
 
 
@@ -33,65 +36,73 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
     }
 
-    # v10 payload format
-    payload = json.dumps({
-        "url": url,
-        "downloadMode": "audio",
-        "audioFormat": "mp3",
-    }).encode("utf-8")
-
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
 
+    # Try both v10 and legacy payload formats
+    payloads = [
+        # v10 format (official)
+        {"url": url, "downloadMode": "audio", "audioFormat": "mp3", "audioBitrate": "128"},
+        # Legacy v7/v8 format (some instances still use this)
+        {"url": url, "isAudioOnly": True, "aFormat": "mp3"},
+    ]
+
     for instance in COBALT_INSTANCES:
+      for payload_dict in payloads:
         try:
-            # Cobalt v10: POST to root endpoint /
-            api_url = instance.rstrip("/") + "/"
-            req = urllib.request.Request(
-                api_url,
-                data=payload,
-                headers=headers,
-                method="POST"
-            )
+            # Try root endpoint first, then /api/json for legacy
+            base = instance.rstrip("/")
+            endpoints = [base, base + "/api/json"]
+            
+            for api_url in endpoints:
+              try:
+                payload = json.dumps(payload_dict).encode("utf-8")
+                req = urllib.request.Request(
+                    api_url,
+                    data=payload,
+                    headers=headers,
+                    method="POST"
+                )
 
-            with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
-                data = json.loads(resp.read().decode())
+                with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+                    data = json.loads(resp.read().decode())
 
-            status = data.get("status")
+                status = data.get("status")
 
-            if status == "error":
-                logger.warning(f"Cobalt {instance}: {data.get('error', {}).get('code', 'unknown error')}")
+                if status == "error":
+                    err = data.get('error', {})
+                    code = err.get('code', '') if isinstance(err, dict) else str(err)
+                    logger.warning(f"Cobalt {api_url}: error {code}")
+                    continue
+
+                # v10 returns status="tunnel" or status="redirect" with url
+                audio_url = data.get("url")
+                if not audio_url:
+                    continue
+
+                out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
+                logger.info(f"Cobalt ({api_url}): downloading audio...")
+
+                dl_req = urllib.request.Request(audio_url, headers={"User-Agent": headers["User-Agent"]})
+                with urllib.request.urlopen(dl_req, context=ctx, timeout=300) as dl_resp:
+                    with open(out_path, 'wb') as f:
+                        while True:
+                            chunk = dl_resp.read(65536)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+
+                if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
+                    sz = os.path.getsize(out_path) / 1048576
+                    logger.info(f"Cobalt OK: ({sz:.1f} MB)")
+                    return {"path": out_path, "title": "تسجيل صلاة (تم التنزيل)"}
+                else:
+                    if os.path.exists(out_path):
+                        os.remove(out_path)
+              except Exception as inner_e:
+                logger.warning(f"Cobalt {api_url} failed: {inner_e}")
                 continue
-
-            # v10 returns status="tunnel" or status="redirect" with url
-            audio_url = data.get("url")
-            if not audio_url:
-                logger.warning(f"Cobalt {instance}: no URL in response")
-                continue
-
-            out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
-            logger.info(f"Cobalt ({instance}): downloading audio...")
-
-            dl_headers = {
-                "User-Agent": headers["User-Agent"],
-            }
-            dl_req = urllib.request.Request(audio_url, headers=dl_headers)
-            with urllib.request.urlopen(dl_req, context=ctx, timeout=300) as dl_resp:
-                with open(out_path, 'wb') as f:
-                    while True:
-                        chunk = dl_resp.read(65536)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
-                sz = os.path.getsize(out_path) / 1048576
-                logger.info(f"Cobalt OK: ({sz:.1f} MB)")
-                return {"path": out_path, "title": "تسجيل صلاة (تم التنزيل)"}
-            else:
-                if os.path.exists(out_path):
-                    os.remove(out_path)
 
         except Exception as e:
             logger.warning(f"Cobalt {instance} failed: {e}")
@@ -106,11 +117,13 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
 
 INVIDIOUS_INSTANCES = [
     "https://vid.puffyan.us",
-    "https://invidious.fdn.fr",
-    "https://invidious.nerdvpn.de",
     "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://iv.nbooo.com",
+    "https://invidious.materialio.us",
+    "https://invidious.perennialte.ch",
     "https://invidious.privacyredirect.com",
-    "https://invidious.protokoll.zone",
+    "https://inv.tux.pizza",
 ]
 
 
