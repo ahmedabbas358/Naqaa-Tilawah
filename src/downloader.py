@@ -16,63 +16,84 @@ logger = logging.getLogger(__name__)
 #   Cobalt API (Bypasses YouTube blocks)
 # ═══════════════════════════════════════
 
+COBALT_INSTANCES = [
+    "https://api.cobalt.tools",
+    "https://co.wuk.sh",
+    "https://cobalt.qewertyw.dev",
+    "https://api.cobalt.tools/api/json", # fallback to old path just in case
+]
+
 def _download_cobalt(url: str, safe_name: str) -> dict:
     """Download audio using Cobalt API."""
-    api_url = "https://api.cobalt.tools/api/json"
+    
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+        "Origin": "https://cobalt.tools",
+        "Referer": "https://cobalt.tools/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
     }
-    payload = {
-        "url": url,
-        "downloadMode": "audio",
-        "audioFormat": "mp3"
-    }
+    
+    payloads_to_try = [
+        # New v7/v8 API formats
+        {"url": url, "audioFormat": "mp3", "downloadMode": "audio", "isAudioOnly": True},
+        # Old format
+        {"url": url, "isAudioOnly": True, "aFormat": "mp3"},
+    ]
 
-    try:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
 
-        req = urllib.request.Request(
-            api_url, 
-            data=json.dumps(payload).encode("utf-8"), 
-            headers=headers,
-            method="POST"
-        )
-        
-        with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
-            data = json.loads(resp.read().decode())
-            audio_url = data.get("url")
-            
-            if not audio_url:
-                logger.warning(f"Cobalt api returned no URL: {data}")
-                return None
+    for instance in COBALT_INSTANCES:
+        api_url = f"{instance}"
+        if not api_url.endswith("/api/json") and not api_url.endswith("/"):
+             api_url += "/"
+             
+        for payload in payloads_to_try:
+            try:
+                # Some cobalt APIs use the naked domain as endpoint, some use /api/json, some use /
+                req_url = api_url if "api/json" in api_url else api_url + "api/json" if api_url.endswith("/") else api_url + "/api/json"
+                req = urllib.request.Request(
+                    req_url, 
+                    data=json.dumps(payload).encode("utf-8"), 
+                    headers=headers,
+                    method="POST"
+                )
                 
-            out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
-            logger.info("Cobalt: downloading audio...")
+                with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+                    data = json.loads(resp.read().decode())
+                    audio_url = data.get("url")
+                    
+                    if not audio_url:
+                        if data.get("status") == "error":
+                            logger.warning(f"Cobalt {instance} returned error: {data.get('text')}")
+                            continue # Try next payload or instance
+                        continue
+                        
+                    out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
+                    logger.info(f"Cobalt ({instance}): downloading audio...")
 
-            dl_req = urllib.request.Request(audio_url, headers=headers)
-            with urllib.request.urlopen(dl_req, timeout=300) as dl_resp:
-                with open(out_path, 'wb') as f:
-                    while True:
-                        chunk = dl_resp.read(65536)
-                        if not chunk:
-                            break
-                        f.write(chunk)
+                    dl_req = urllib.request.Request(audio_url, headers=headers)
+                    with urllib.request.urlopen(dl_req, timeout=300) as dl_resp:
+                        with open(out_path, 'wb') as f:
+                            while True:
+                                chunk = dl_resp.read(65536)
+                                if not chunk:
+                                    break
+                                f.write(chunk)
 
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
-                sz = os.path.getsize(out_path) / 1048576
-                # Getting title is tricky through standard Cobalt API if not provided in proxy response, fallback
-                logger.info(f"Cobalt OK: ({sz:.1f} MB)")
-                return {"path": out_path, "title": "تسجيل صلاة يوتيوب (Cobalt)"}
-            else:
-                if os.path.exists(out_path):
-                    os.remove(out_path)
+                    if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
+                        sz = os.path.getsize(out_path) / 1048576
+                        logger.info(f"Cobalt OK: ({sz:.1f} MB)")
+                        return {"path": out_path, "title": "تسجيل صلاة (تم التنزيل)"}
+                    else:
+                        if os.path.exists(out_path):
+                            os.remove(out_path)
 
-    except Exception as e:
-        logger.warning(f"Cobalt failed: {e}")
+            except Exception as e:
+                logger.warning(f"Cobalt {instance} with payload {payload} failed: {e}")
+                continue
 
     return None
 
@@ -84,6 +105,9 @@ PIPED_INSTANCES = [
     "https://api.piped.projectsegfau.lt",
     "https://pipedapi.in.projectsegfau.lt",
     "https://api.piped.yt",
+    "https://pipedapi.syncpundit.io",
+    "https://pipedapi.lunar.icu",
+    "https://pipedapi.smnz.de",
 ]
 
 
