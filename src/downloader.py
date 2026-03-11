@@ -212,8 +212,6 @@ def _download_ytdlp(url: str, safe_name: str) -> dict:
         "retries": 5,
         "sleep_interval_requests": 1,
         "sleep_interval": 1,
-        "source_address": "0.0.0.0",  # Force IPv4
-        "force_ipv4": True,           # Strongly prefer IPv4 to bypass YT block
     }
 
     # Modern extractor args — use clients that still work
@@ -381,6 +379,68 @@ def _download_piped(url: str, safe_name: str) -> dict:
     return None
 
 # ═══════════════════════════════════════
+#   Strategy 5: INVIDIOUS API
+# ═══════════════════════════════════════
+
+INVIDIOUS_INSTANCES = [
+    'https://invidious.flokinet.to',
+    'https://inv.tux.pizza',
+    'https://invidious.projectsegfau.lt',
+    'https://invidious.protokolla.fi',
+    'https://vid.priv.au',
+    'https://invidious.perennialte.ch',
+    'https://yt.artemislena.eu'
+]
+
+def _download_invidious(url: str, safe_name: str) -> dict:
+    video_id = _extract_video_id(url)
+    if not video_id:
+        return None
+
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    for instance in INVIDIOUS_INSTANCES:
+        try:
+            logger.info(f"  Invidious ({instance}): requesting...")
+            resp = requests.get(f"{instance}/api/v1/videos/{video_id}", headers=headers, timeout=10)
+            if resp.status_code != 200:
+                continue
+
+            data = resp.json()
+            title = data.get("title", "تسجيل صلاة")
+            fmts = data.get("adaptiveFormats", [])
+            audio_fmts = [f for f in fmts if f.get("type", "").startswith("audio/")]
+            
+            if not audio_fmts:
+                continue
+
+            best_fmt = audio_fmts[-1]  # Highest bitrate usually at the end
+            audio_url = best_fmt["url"]
+            out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
+
+            logger.info(f"  Invidious: downloading audio...")
+            dl_resp = requests.get(audio_url, headers=headers, stream=True, timeout=60)
+
+            if dl_resp.status_code == 200:
+                with open(out_path, 'wb') as f:
+                    for chunk in dl_resp.iter_content(chunk_size=65536):
+                        f.write(chunk)
+
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
+                sz = os.path.getsize(out_path) / 1048576
+                logger.info(f"  ✅ Invidious OK: {title[:20]} ({sz:.1f} MB)")
+                return {"path": out_path, "title": title}
+            else:
+                if os.path.exists(out_path):
+                    os.remove(out_path)
+
+        except Exception as e:
+            logger.warning(f"  Invidious {instance} failed: {type(e).__name__}")
+            continue
+
+    return None
+
+# ═══════════════════════════════════════
 #   MAIN ENTRY POINT
 # ═══════════════════════════════════════
 
@@ -419,6 +479,11 @@ def download_audio_from_url(url: str) -> dict:
 
         logger.info("Strategy 4: Piped API")
         result = _download_piped(url, safe_name)
+        if result:
+            return result
+        
+        logger.info("Strategy 5: Invidious API")
+        result = _download_invidious(url, safe_name)
         if result:
             return result
 
