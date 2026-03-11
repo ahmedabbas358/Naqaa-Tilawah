@@ -223,6 +223,7 @@ async def on_audio(u: Update, c: ContextTypes.DEFAULT_TYPE):
     elif msg.document:
         fid = msg.document.file_id
         fname = msg.document.file_name or ""
+        
     if not fid:
         return
 
