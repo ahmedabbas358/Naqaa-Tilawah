@@ -118,9 +118,9 @@ class PrayerProcessor:
                 logger.info(f"Analyzing chunk {start_s}s to {start_s+dur_s}s...")
                 chunk_audio = AudioSegment.from_file(temp_path)
                 
-                silence_thresh = chunk_audio.dBFS - 12
-                # min_silence_len=1200 ensures Fatiha and Surah are accurately split during short Imam pauses
-                chunk_segments = detect_nonsilent(chunk_audio, min_silence_len=1200, silence_thresh=silence_thresh)
+                silence_thresh = chunk_audio.max_dBFS - 28
+                # min_silence_len=1400 and max_dBFS threshold prevents noisy mosques from destroying silence flags
+                chunk_segments = detect_nonsilent(chunk_audio, min_silence_len=1400, silence_thresh=silence_thresh)
                 
                 for s, e in chunk_segments:
                     all_loud_segments.append((s + start_t, e + start_t))
@@ -182,7 +182,7 @@ class PrayerProcessor:
     def _identify_fatiha_surah(self, recitations: list) -> tuple:
         """
         Group segments into Rak'ahs and intelligently identify Fatiha.
-        Uses 14-second gaps to split Rak'ahs, and duration to isolate Fatiha.
+        Uses 8.0 second gaps to split Rak'ahs reliably, and handles fragmented Fatihas.
         """
         fatiha = []
         surah = []
@@ -193,7 +193,7 @@ class PrayerProcessor:
         
         for s, e in recitations:
             gap_sec = (s - prev_e) / 1000.0 if prev_e > 0 else float('inf')
-            if gap_sec > 14.0:
+            if gap_sec > 8.0:
                 if current_rakah:
                     rakahs_segments.append(current_rakah)
                 current_rakah = [(s, e)]
@@ -208,22 +208,36 @@ class PrayerProcessor:
             if not r_segs:
                 continue
                 
-            # Assume first segment is Fatiha if it's <= 95 seconds
             first_dur = (r_segs[0][1] - r_segs[0][0]) / 1000.0
             
-            if first_dur <= 95.0 and len(r_segs) > 1:
+            if first_dur <= 85.0 and len(r_segs) > 1:
                 fatiha.append(r_segs[0])
                 logger.info(f"  📗 Fatiha (Rakah {i+1}): {r_segs[0][0]/1000:.1f}s ({first_dur:.1f}s)")
-                for s, e in r_segs[1:]:
+                
+                f_idx = 1
+                while f_idx < len(r_segs):
+                    cur_s, cur_e = r_segs[f_idx]
+                    prev_s, prev_e = r_segs[f_idx-1]
+                    gap = (cur_s - prev_e) / 1000.0
+                    total_time = (cur_e - r_segs[0][0]) / 1000.0
+                    
+                    if gap < 2.0 and total_time < 50.0:
+                        fatiha.append(r_segs[f_idx])
+                        logger.info(f"  📗 Fatiha Fragment: {cur_s/1000:.1f}s ({gap:.1f}s gap)")
+                        f_idx += 1
+                    else:
+                        break
+                        
+                for s, e in r_segs[f_idx:]:
                     surah.append((s, e))
                     logger.info(f"  📖 Surah (Rakah {i+1}): {s/1000:.1f}s-{(e-s)/1000:.1f}s")
-            elif first_dur <= 95.0 and len(r_segs) == 1:
+            elif first_dur <= 85.0 and len(r_segs) == 1:
                 fatiha.append(r_segs[0])
                 logger.info(f"  📗 Fatiha (Stand-alone): {r_segs[0][0]/1000:.1f}s ({first_dur:.1f}s)")
             else:
                 for s, e in r_segs:
                     surah.append((s, e))
-                    logger.info(f"  📖 Surah (Long Block): {s/1000:.1f}s-{(e-s)/1000:.1f}s")
+                    logger.info(f"  📖 Surah (Merged Block): {s/1000:.1f}s-{(e-s)/1000:.1f}s")
             
         return fatiha, surah
 
