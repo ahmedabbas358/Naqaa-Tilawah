@@ -181,27 +181,34 @@ class PrayerProcessor:
 
     def _identify_fatiha_surah(self, recitations: list) -> tuple:
         """
-        Among recitation segments, identify Fatiha vs Surah.
-        
-        Pattern: segments alternate Fatiha→Surah→Fatiha→Surah...
-        because each rakah starts with Fatiha then a Surah.
-        
-        The FIRST recitation in the recording is Fatiha (rakah 1).
-        
-        Returns: (fatiha_list, surah_list)
+        Smart heuristic to identify Fatiha vs Surah in noisy recordings without relying on parity.
+        Prevents repeating Fatiha bugs in long 10-hour Taraweeh recordings.
         """
         fatiha = []
         surah = []
+        prev_e = 0
 
-        for i, seg in enumerate(recitations):
-            if i % 2 == 0:
-                fatiha.append(seg)
-                logger.info(f"  📗 Fatiha: {seg[0]/1000:.1f}s-{seg[1]/1000:.1f}s "
-                            f"({(seg[1]-seg[0])/1000:.1f}s)")
+        for i, (s, e) in enumerate(recitations):
+            dur_sec = (e - s) / 1000.0
+            gap_sec = (s - prev_e) / 1000.0 if i > 0 else float('inf')
+            
+            if dur_sec > 85.0:
+                # Heuristic 1: If duration is massive (> 85s), it's definitely reciting Surah 
+                # (or a merged Fatiha+Surah block). Keep it.
+                surah.append((s, e))
+                logger.info(f"  📖 Surah (Long/Merged): {s/1000:.1f}s-{e/1000:.1f}s ({dur_sec:.1f}s) | gap: {gap_sec:.1f}s")
+            elif gap_sec > 14.0:
+                # Heuristic 2: Large gap (> 14s) means Ruku/Sujud happened. 
+                # This is a new Rak'ah and since duration <= 85s it's Fatiha.
+                fatiha.append((s, e))
+                logger.info(f"  📗 Fatiha (New Rakah): {s/1000:.1f}s-{e/1000:.1f}s ({dur_sec:.1f}s) | gap: {gap_sec:.1f}s")
             else:
-                surah.append(seg)
-                logger.info(f"  📖 Surah:  {seg[0]/1000:.1f}s-{seg[1]/1000:.1f}s "
-                            f"({(seg[1]-seg[0])/1000:.1f}s)")
+                # Heuristic 3: It's short, but the gap is small (< 14s).
+                # This is a continuation of the previous recitation in the same Rak'ah.
+                surah.append((s, e))
+                logger.info(f"  📖 Surah (Continuation): {s/1000:.1f}s-{e/1000:.1f}s ({dur_sec:.1f}s) | gap: {gap_sec:.1f}s")
+
+            prev_e = e
 
         return fatiha, surah
 
@@ -273,24 +280,50 @@ class PrayerProcessor:
         if not recitations:
             return self._export_single(filepath, title, output_dir, "ركعة")
 
-        # Pair consecutive recitations: (Fatiha, Surah) per rakah
-        rakahs = []
-        for i in range(0, len(recitations) - 1, 2):
-            fatiha_seg = recitations[i]
-            surah_seg = recitations[i + 1]
-
-            if self.remove_fatiha:
-                rak = self._trim_segment_from_file(filepath, surah_seg[0], surah_seg[1])
+        # Group segments into rakahs based on silence gaps
+        rakahs_segments = []
+        current_rakah = []
+        prev_e = 0
+        
+        for s, e in recitations:
+            gap_sec = (s - prev_e) / 1000.0 if prev_e > 0 else float('inf')
+            
+            if gap_sec > 14.0:
+                # Start of a new Rakah
+                if current_rakah:
+                    rakahs_segments.append(current_rakah)
+                current_rakah = [(s, e)]
             else:
-                # Keep both but trim edges of the combined range
-                rak = self._trim_segment_from_file(filepath, fatiha_seg[0], surah_seg[1])
-
-            rakahs.append(rak)
-
-        # Handle odd last segment (incomplete rakah)
-        if len(recitations) % 2 == 1:
-            last = recitations[-1]
-            rakahs.append(self._trim_segment_from_file(filepath, last[0], last[1]))
+                # Continuation of current Rakah
+                current_rakah.append((s, e))
+                
+            prev_e = e
+            
+        if current_rakah:
+            rakahs_segments.append(current_rakah)
+            
+        rakahs = []
+        for r_segs in rakahs_segments:
+            if not r_segs:
+                continue
+                
+            if self.remove_fatiha:
+                dur_first = (r_segs[0][1] - r_segs[0][0]) / 1000.0
+                if dur_first <= 85.0:
+                    keep_segs = r_segs[1:]
+                else:
+                    keep_segs = r_segs
+            else:
+                keep_segs = r_segs
+                
+            if not keep_segs:
+                continue
+                
+            start_ms = keep_segs[0][0]
+            end_ms = keep_segs[-1][1]
+            rak = self._trim_segment_from_file(filepath, start_ms, end_ms)
+            if rak:
+                rakahs.append(rak)
 
         if not rakahs:
             return self._export_single(filepath, title, output_dir, "ركعة")
@@ -310,7 +343,7 @@ class PrayerProcessor:
             os.rename(rak, path)
             sz = os.path.getsize(path) / 1048576
             logger.info(f"Exported: {name} ({sz:.1f}MB)")
-            files.append(path)
+            files.extend(self._enforce_telegram_limit(path))
 
         return files
 
@@ -321,6 +354,46 @@ class PrayerProcessor:
     # ══════════════════════════════════════════
     #             HELPERS
     # ══════════════════════════════════════════
+
+    def _enforce_telegram_limit(self, filepath: str) -> list:
+        """Splits files larger than 48MB to comply with Telegram's 50MB API limit safely."""
+        try:
+            sz_mb = os.path.getsize(filepath) / 1048576
+            if sz_mb <= 48.0:
+                return [filepath]
+                
+            logger.info(f"File {filepath} is {sz_mb:.1f}MB, splitting for Telegram API limit...")
+            
+            dur_ms = self._get_audio_duration_ms(filepath)
+            if not dur_ms:
+                seg_time = 1800 # fallback 30m
+            else:
+                parts = int((sz_mb // 45.0) + 1)
+                seg_time = int((dur_ms / 1000.0) / parts) + 1
+                
+            base, ext = os.path.splitext(filepath)
+            pattern = f"{base}_جزء%02d{ext}"
+            
+            cmd = [
+                "ffmpeg", "-hide_banner", "-y",
+                "-i", filepath,
+                "-f", "segment",
+                "-segment_time", str(seg_time),
+                "-c", "copy",
+                pattern
+            ]
+            subprocess.run(cmd, capture_output=True, check=True)
+            
+            import glob
+            # Match strictly files generated like  _جزء00.mp3
+            chunked = sorted(glob.glob(f"{base}_جزء*{ext}"))
+            if chunked:
+                os.remove(filepath)
+                return chunked
+            return [filepath]
+        except Exception as e:
+            logger.error(f"Failed to split large file: {e}")
+            return [filepath]
 
     def _trim_segment_from_file(self, filepath: str, start_ms: int, end_ms: int) -> str:
         """Extract a segment by slicing via ffmpeg locally, returning the mp3 temp path."""
@@ -401,7 +474,7 @@ class PrayerProcessor:
 
             sz = os.path.getsize(path) / 1048576
             logger.info(f"Merged: {name} (size: {sz:.1f}MB)")
-            return [path]
+            return self._enforce_telegram_limit(path)
         else:
             files = []
             for i, (s, e) in enumerate(segments):
@@ -412,7 +485,7 @@ class PrayerProcessor:
                 final_path = os.path.join(output_dir, name)
                 if os.path.exists(final_path): os.remove(final_path)
                 os.rename(part, final_path)
-                files.append(final_path)
+                files.extend(self._enforce_telegram_limit(final_path))
             return files
 
     def _export_single(self, filepath: str, title: str,
@@ -431,7 +504,7 @@ class PrayerProcessor:
             path
         ]
         subprocess.run(cmd, capture_output=True, check=True)
-        return [path]
+        return self._enforce_telegram_limit(path)
 
     @staticmethod
     def _safe(text: str) -> str:
