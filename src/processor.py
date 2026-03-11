@@ -402,11 +402,9 @@ class PrayerProcessor:
                         has_internal_marker = True
 
             # Decision logic:
-            # - Internal marker (Tasmi'/Tasbih) near silence = definitely NOT a boundary
-            # - Takbeer near silence = likely a boundary
-            # - Long silence (>8s) with Takbeer = very likely boundary
-            # - Very long silence (>15s) even without clear Takbeer = probable boundary (Tashahhud)
             is_boundary = False
+            cut_start = sil["start_ms"]
+            cut_end = sil["end_ms"]
 
             if has_internal_marker and not (has_takbeer_before or has_takbeer_after):
                 # This is Ruku/Sujud — NOT a boundary
@@ -414,8 +412,22 @@ class PrayerProcessor:
             elif has_takbeer_before or has_takbeer_after:
                 if sil_dur_s >= 4.0:
                     is_boundary = True
+                    # Find exact Takbeer boundaries to trim them out of the audio
+                    if has_takbeer_before:
+                        # Cut right AFTER the preceding Takbeer
+                        for seg in all_segments:
+                            if seg.get("end", 0) >= sil_start_s - 5 and seg.get("end", 0) <= sil_start_s + 1:
+                                if self._classify_segment_text(seg.get("text", "")) == "takbeer":
+                                    cut_start = int(seg.get("end", 0) * 1000)
+                    if has_takbeer_after:
+                        # Cut right BEFORE the trailing Takbeer
+                        for seg in all_segments:
+                            if seg.get("start", 0) >= sil_end_s - 1 and seg.get("start", 0) <= sil_end_s + 5:
+                                if self._classify_segment_text(seg.get("text", "")) == "takbeer":
+                                    cut_end = int(seg.get("start", 0) * 1000)
+
                     logger.info(f"  Silence at {sil_start_s:.1f}s: ✅ RAKAH BOUNDARY "
-                               f"(Takbeer + {sil_dur_s:.1f}s silence)")
+                               f"(Takbeer + {sil_dur_s:.1f}s silence) | Trimmed: {cut_start/1000:.1f}s-{cut_end/1000:.1f}s")
                 else:
                     logger.info(f"  Silence at {sil_start_s:.1f}s: Short Takbeer gap ({sil_dur_s:.1f}s) — skip")
             elif sil_dur_s >= 15.0:
@@ -426,7 +438,7 @@ class PrayerProcessor:
                 logger.info(f"  Silence at {sil_start_s:.1f}s: Unknown ({sil_dur_s:.1f}s) — skip")
 
             if is_boundary:
-                rakah_boundaries.append((sil["start_ms"], sil["end_ms"]))
+                rakah_boundaries.append((cut_start, cut_end))
 
         # Build Rakahs from boundaries
         rakahs = []
