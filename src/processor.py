@@ -29,6 +29,8 @@ import uuid
 from datetime import datetime
 import subprocess
 import re
+from pydub import AudioSegment
+from pydub.silence import detect_nonsilent
 from config import QUALITY_PRESETS, DOWNLOADS_DIR
 
 logger = logging.getLogger(__name__)
@@ -72,48 +74,81 @@ class PrayerProcessor:
             logger.error(f"Duration ffprobe failed: {e}")
             return 0
 
-    def _get_mean_volume(self, filepath: str) -> float:
-        """Calculate the average volume of the recording using FFmpeg."""
-        cmd = [
-            "ffmpeg", "-hide_banner", "-i", filepath,
-            "-af", "volumedetect",
-            "-vn", "-sn", "-dn",
-            "-f", "null", "-"
-        ]
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            match = re.search(r"mean_volume:\s*([-.\d]+)\s*dB", res.stderr)
-            if match:
-                return float(match.group(1))
-        except Exception as e:
-            logger.error(f"Volume detect failed: {e}")
-        return -20.0 # Standard fallback
-
     def _find_segments(self, filepath: str) -> list:
         """
-        Find all non-silent segments dynamically matching Pydub's behavior.
-        Uses `mean_volume - 11dB` to perfectly slice Rak'ahs regardless of mic noise.
+        Find all non-silent segments dynamically matching Pydub's extremely accurate behavior.
+        To avoid OOM limits on Railway (max 500MB RAM), this function streams the audio
+        in safe 5-minute chunks, runs Pydub locally on each chunk, and aggregates them!
         """
         duration_ms = self._get_audio_duration_ms(filepath)
+        if not duration_ms:
+             logger.warning("ffprobe failed")
+             return []
+             
+        CHUNK_MS = 5 * 60 * 1000 # 5 minutes
+        all_loud_segments = []
         
-        mean_vol = self._get_mean_volume(filepath)
-        logger.info(f"Audio Mean Volume: {mean_vol:.1f}dB")
+        # We need a temp dir to be safe
+        import shutil
+        temp_dir = os.path.join(DOWNLOADS_DIR, f"chunks_{uuid.uuid4().hex[:8]}")
+        os.makedirs(temp_dir, exist_ok=True)
         
-        # Pydub used Audio.dBFS - 12. We do the identical logic:
-        # We try 12dB below average, if it fails we progressively ease it.
-        # Silence must be at least 1.2 seconds long to avoid cutting at "Ameen" or short breaths.
-        silence_thresholds = [
-            f"{mean_vol - 12.0:.1f}dB",
-            f"{mean_vol - 10.0:.1f}dB",
-            f"{mean_vol - 8.0:.1f}dB"
-        ]
+        try:
+            for start_t in range(0, int(duration_ms), CHUNK_MS):
+                end_t = min(start_t + CHUNK_MS, int(duration_ms))
+                start_s = start_t / 1000.0
+                dur_s = (end_t - start_t) / 1000.0
+                
+                temp_path = os.path.join(temp_dir, f"chunk_{start_t}.wav")
+                
+                # Extract 5-min chunk
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-y",
+                    "-ss", str(start_s),
+                    "-i", filepath,
+                    "-t", str(dur_s),
+                    "-c", "pcm_s16le",
+                    temp_path
+                ]
+                subprocess.run(cmd, capture_output=True, check=True)
+                
+                # Load exactly 5 minutes into Pydub (~50MB max RAM) and analyze
+                chunk_audio = AudioSegment.from_file(temp_path)
+                
+                silence_thresh = chunk_audio.dBFS - 12
+                # min_silence_len=1200 keeps breaks between Surahs clean
+                chunk_segments = detect_nonsilent(chunk_audio, min_silence_len=1000, silence_thresh=silence_thresh)
+                
+                for s, e in chunk_segments:
+                    all_loud_segments.append((s + start_t, e + start_t))
+                    
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+        except Exception as e:
+            logger.error(f"Chunked Find Segments Failed: {e}")
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+                    
+        if not all_loud_segments:
+            return []
+            
+        merged_segments = []
+        current_s, current_e = all_loud_segments[0]
         
-        for thresh in silence_thresholds:
-            cmd = [
-                "ffmpeg", "-hide_banner", "-i", filepath,
-                "-af", f"silencedetect=noise={thresh}:d=1.2",
-                "-f", "null", "-"
-            ]
+        for s, e in all_loud_segments[1:]:
+            # if segments are extremely close (less than 1 sec apart between chunks)
+            # they are the same segment split by our loop.
+            if s - current_e < 1200:
+                current_e = max(current_e, e)
+            else:
+                merged_segments.append((current_s, current_e))
+                current_s, current_e = s, e
+                
+        merged_segments.append((current_s, current_e))
+        
+        logger.info(f"Found {len(merged_segments)} segments via Chunked Pydub")
+        
+        return merged_segments
             
             logger.info(f"Running ffmpeg silencedetect with threshold {thresh}")
             res = subprocess.run(cmd, capture_output=True, text=True)
@@ -200,21 +235,34 @@ class PrayerProcessor:
 
     def _identify_fatiha_surah(self, recitations: list) -> tuple:
         """
-        Among recitation segments, identify Fatiha vs Surah based on paired parity alternating.
-        Because our silence detection is now dynamic, the segments perfectly represent
-        the Fatiha and Surah splits once again!
+        Smart heuristic to identify Fatiha vs Surah in noisy recordings without relying on parity.
+        Prevents repeating Fatiha bugs in long 10-hour Taraweeh recordings.
         """
         fatiha = []
         surah = []
+        prev_e = 0
 
-        for i, seg in enumerate(recitations):
-            dur_sec = (seg[1] - seg[0]) / 1000.0
-            if i % 2 == 0:
-                fatiha.append(seg)
-                logger.info(f"  📗 Fatiha/Rakah Start: {seg[0]/1000:.1f}s-{seg[1]/1000:.1f}s ({dur_sec:.1f}s)")
+        for i, (s, e) in enumerate(recitations):
+            dur_sec = (e - s) / 1000.0
+            gap_sec = (s - prev_e) / 1000.0 if i > 0 else float('inf')
+            
+            if dur_sec > 85.0:
+                # Heuristic 1: If duration is massive (> 85s), it's definitely reciting Surah 
+                # (or a merged Fatiha+Surah block). Keep it.
+                surah.append((s, e))
+                logger.info(f"  📖 Surah (Long/Merged): {s/1000:.1f}s-{e/1000:.1f}s ({dur_sec:.1f}s) | gap: {gap_sec:.1f}s")
+            elif gap_sec > 14.0:
+                # Heuristic 2: Large gap (> 14s) means Ruku/Sujud happened. 
+                # This is a new Rak'ah and since duration <= 85s it's Fatiha.
+                fatiha.append((s, e))
+                logger.info(f"  📗 Fatiha (New Rakah): {s/1000:.1f}s-{e/1000:.1f}s ({dur_sec:.1f}s) | gap: {gap_sec:.1f}s")
             else:
-                surah.append(seg)
-                logger.info(f"  📖 Surah: {seg[0]/1000:.1f}s-{seg[1]/1000:.1f}s ({dur_sec:.1f}s)")
+                # Heuristic 3: It's short, but the gap is small (< 14s).
+                # This is a continuation of the previous recitation in the same Rak'ah.
+                surah.append((s, e))
+                logger.info(f"  📖 Surah (Continuation): {s/1000:.1f}s-{e/1000:.1f}s ({dur_sec:.1f}s) | gap: {gap_sec:.1f}s")
+
+            prev_e = e
 
         return fatiha, surah
 
@@ -286,24 +334,50 @@ class PrayerProcessor:
         if not recitations:
             return self._export_single(filepath, title, output_dir, "ركعة")
 
-        # Pair consecutive recitations: (Fatiha, Surah) per rakah
-        rakahs = []
-        for i in range(0, len(recitations) - 1, 2):
-            fatiha_seg = recitations[i]
-            surah_seg = recitations[i + 1]
-
-            if self.remove_fatiha:
-                rak = self._trim_segment_from_file(filepath, surah_seg[0], surah_seg[1])
+        # Group segments into rakahs based on silence gaps
+        rakahs_segments = []
+        current_rakah = []
+        prev_e = 0
+        
+        for s, e in recitations:
+            gap_sec = (s - prev_e) / 1000.0 if prev_e > 0 else float('inf')
+            
+            if gap_sec > 14.0:
+                # Start of a new Rakah
+                if current_rakah:
+                    rakahs_segments.append(current_rakah)
+                current_rakah = [(s, e)]
             else:
-                # Keep both but trim edges of the combined range
-                rak = self._trim_segment_from_file(filepath, fatiha_seg[0], surah_seg[1])
-
-            rakahs.append(rak)
-
-        # Handle odd last segment (incomplete rakah)
-        if len(recitations) % 2 == 1:
-            last = recitations[-1]
-            rakahs.append(self._trim_segment_from_file(filepath, last[0], last[1]))
+                # Continuation of current Rakah
+                current_rakah.append((s, e))
+                
+            prev_e = e
+            
+        if current_rakah:
+            rakahs_segments.append(current_rakah)
+            
+        rakahs = []
+        for r_segs in rakahs_segments:
+            if not r_segs:
+                continue
+                
+            if self.remove_fatiha:
+                dur_first = (r_segs[0][1] - r_segs[0][0]) / 1000.0
+                if dur_first <= 85.0:
+                    keep_segs = r_segs[1:]
+                else:
+                    keep_segs = r_segs
+            else:
+                keep_segs = r_segs
+                
+            if not keep_segs:
+                continue
+                
+            start_ms = keep_segs[0][0]
+            end_ms = keep_segs[-1][1]
+            rak = self._trim_segment_from_file(filepath, start_ms, end_ms)
+            if rak:
+                rakahs.append(rak)
 
         if not rakahs:
             return self._export_single(filepath, title, output_dir, "ركعة")
