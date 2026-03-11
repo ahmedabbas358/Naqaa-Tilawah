@@ -149,9 +149,7 @@ class PrayerProcessor:
         logger.info(f"Found {len(merged_segments)} segments via Chunked Pydub")
         
         return merged_segments
-            logger.info(f"  {label} Seg {i+1}: {s/1000:.1f}s-{e/1000:.1f}s ({dur:.1f}s)")
 
-        return segments
 
     def _classify_segments(self, segments: list) -> dict:
         """
