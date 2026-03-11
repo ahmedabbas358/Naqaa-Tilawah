@@ -459,18 +459,29 @@ def download_audio_from_url(url: str) -> dict:
     is_yt = _is_youtube(url)
 
     if is_yt:
-        # YouTube: try Cobalt first (best for cloud), then yt-dlp, then pytubefix
         logger.info(f"=== YouTube Download: {url[:60]} ===")
+        # If user provided YouTube Cookies via env vars, yt-dlp is our MOST powerful
+        # and unblockable strategy since it simulates a real, logged-in user.
+        # Try it FIRST before any blocked public APIs.
+        has_cookies = bool(os.environ.get("YOUTUBE_COOKIES", "").strip())
+        
+        if has_cookies:
+            logger.info("YOUTUBE_COOKIES detected! Prioritizing authenticated yt-dlp...")
+            result = _download_ytdlp(url, safe_name)
+            if result:
+                return result
+            logger.warning("Authenticated yt-dlp failed, falling back to public APIs...")
 
         logger.info("Strategy 1: Cobalt API")
         result = _download_cobalt(url, safe_name)
         if result:
             return result
-
-        logger.info("Strategy 2: yt-dlp")
-        result = _download_ytdlp(url, safe_name)
-        if result:
-            return result
+            
+        if not has_cookies: # Only try anonymous yt-dlp if authenticated one wasn't attempted or failed
+            logger.info("Strategy 2: yt-dlp (Anonymous)")
+            result = _download_ytdlp(url, safe_name)
+            if result:
+                return result
 
         logger.info("Strategy 3: pytubefix")
         result = _download_pytubefix(url, safe_name)
