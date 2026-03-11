@@ -18,8 +18,12 @@ logger = logging.getLogger(__name__)
 
 COBALT_INSTANCES = [
     "https://api.cobalt.tools",
-    "https://co.wuk.sh",
-    "https://cobalt.qewertyw.dev",
+    "https://cobalt.api.kwiatekmiki.com",
+    "https://cobalt.seasi.dev",
+    "https://co.e-z.host",
+    "https://dl.ngn.tf",
+    "https://api.cobalt.best",
+    "https://co.wuk.sh",           # Fallback
 ]
 
 def _download_cobalt(url: str, safe_name: str) -> dict:
