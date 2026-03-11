@@ -277,6 +277,75 @@ def _download_pytubefix(url: str, safe_name: str) -> dict:
 
 
 # ═══════════════════════════════════════
+#   Strategy 4: PIPED API (YouTube Frontend alternative)
+# ═══════════════════════════════════════
+
+PIPED_INSTANCES = [
+    'https://pipedapi.kavin.rocks',
+    'https://pipedapi.smnz.de',
+    'https://pipedapi.adminforge.de',
+    'https://api.piped.privacydev.net'
+]
+
+def _download_piped(url: str, safe_name: str) -> dict:
+    """Download audio via Piped API."""
+    video_id = _extract_video_id(url)
+    if not video_id:
+        return None
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+    }
+
+    for instance in PIPED_INSTANCES:
+        try:
+            logger.info(f"  Piped ({instance}): requesting...")
+            resp = requests.get(f"{instance}/streams/{video_id}", headers=headers, timeout=15)
+            
+            if resp.status_code != 200:
+                logger.warning(f"  Piped HTTP {resp.status_code}")
+                continue
+
+            data = resp.json()
+            title = data.get('title', 'تسجيل صلاة')
+            audio_streams = data.get('audioStreams', [])
+            
+            if not audio_streams:
+                logger.warning("  Piped: no audio streams found")
+                continue
+
+            # Get best quality M4A or MP3
+            best_stream = max(audio_streams, key=lambda x: x.get('bitrate', 0))
+            audio_url = best_stream.get('url')
+            
+            if not audio_url:
+                continue
+
+            out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
+            logger.info(f"  Piped: downloading audio...")
+
+            dl_resp = requests.get(audio_url, headers=headers, stream=True, timeout=300)
+
+            if dl_resp.status_code == 200:
+                with open(out_path, 'wb') as f:
+                    for chunk in dl_resp.iter_content(chunk_size=65536):
+                        f.write(chunk)
+
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
+                sz = os.path.getsize(out_path) / 1048576
+                logger.info(f"  ✅ Piped OK: {title[:20]} ({sz:.1f} MB)")
+                return {"path": out_path, "title": title}
+            else:
+                if os.path.exists(out_path):
+                    os.remove(out_path)
+
+        except Exception as e:
+            logger.warning(f"  Piped {instance} failed: {type(e).__name__}")
+            continue
+
+    return None
+
+# ═══════════════════════════════════════
 #   MAIN ENTRY POINT
 # ═══════════════════════════════════════
 
@@ -310,6 +379,11 @@ def download_audio_from_url(url: str) -> dict:
 
         logger.info("Strategy 3: pytubefix")
         result = _download_pytubefix(url, safe_name)
+        if result:
+            return result
+
+        logger.info("Strategy 4: Piped API")
+        result = _download_piped(url, safe_name)
         if result:
             return result
 
