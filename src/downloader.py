@@ -72,9 +72,12 @@ def _is_youtube(url: str) -> bool:
 # This bypasses YouTube's cloud IP blocking entirely.
 
 COBALT_INSTANCES = [
+    "https://co.wuk.sh",
+    "https://cobalt.q-m.info",
+    "https://cobalt-api.kwiatekit.com",
+    "https://api.cobalt.kwiatekit.com",
     "https://api.cobalt.tools",
 ]
-
 
 def _download_cobalt(url: str, safe_name: str) -> dict:
     """Download audio via Cobalt API — works from cloud servers."""
@@ -84,7 +87,14 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
     }
 
-    payload = {
+    payload_v11 = {
+        "url": url,
+        "videoQuality": "audio",
+        "audioFormat": "mp3",
+        "isAudioOnly": True
+    }
+    
+    payload_v7 = {
         "url": url,
         "downloadMode": "audio",
         "audioFormat": "mp3",
@@ -92,19 +102,17 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
 
     for instance in COBALT_INSTANCES:
         try:
-            api_url = f"{instance}/api/json"
             logger.info(f"  Cobalt ({instance}): requesting...")
-
-            resp = requests.post(
-                api_url,
-                json=payload,
-                headers=headers,
-                timeout=30,
-                verify=True
-            )
+            
+            # Try v11 (POST /) First
+            resp = requests.post(f"{instance}/", json=payload_v11, headers=headers, timeout=15)
+            
+            if resp.status_code != 200:
+                # Fallback to v7/v10 (POST /api/json)
+                resp = requests.post(f"{instance}/api/json", json=payload_v7, headers=headers, timeout=15)
 
             if resp.status_code != 200:
-                logger.warning(f"  Cobalt HTTP {resp.status_code}: {resp.text[:200]}")
+                logger.warning(f"  Cobalt HTTP {resp.status_code}: {resp.text[:100]}")
                 continue
 
             data = resp.json()
@@ -146,7 +154,7 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
                     os.remove(out_path)
 
         except Exception as e:
-            logger.warning(f"  Cobalt {instance} failed: {e}")
+            logger.warning(f"  Cobalt {instance} failed: {type(e).__name__}")
             continue
 
     return None
@@ -241,9 +249,10 @@ def _download_pytubefix(url: str, safe_name: str) -> dict:
     """Download audio via pytubefix with WEB client."""
     try:
         YouTube = _get_pytubefix()
-        # Use WEB client — ANDROID_MUSIC is blocked
-        yt = YouTube(url, client='WEB', use_oauth=False, allow_oauth_cache=False)
+        # Use WEB client with PO token generation to bypass bot detection
+        yt = YouTube(url, client='WEB', use_oauth=False, allow_oauth_cache=False, use_po_token=True)
         audio_stream = yt.streams.filter(only_audio=True).order_by('abr').desc().first()
+
 
         if not audio_stream:
             logger.warning("  pytubefix: No audio stream found.")
