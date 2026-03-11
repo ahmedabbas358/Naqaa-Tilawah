@@ -149,61 +149,6 @@ class PrayerProcessor:
         logger.info(f"Found {len(merged_segments)} segments via Chunked Pydub")
         
         return merged_segments
-            
-            logger.info(f"Running ffmpeg silencedetect with threshold {thresh}")
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            
-            # Parse the stderr output which contains silencedetect tags like:
-            # [silencedetect @ 0x...] silence_start: 35.7
-            # [silencedetect @ 0x...] silence_end: 37.2 | silence_duration: 1.5
-            
-            silence_starts = []
-            silence_ends = []
-            
-            for line in res.stderr.split('\n'):
-                if "silence_start" in line:
-                    match = re.search(r"silence_start:\s*([\d.]+)", line)
-                    if match: echo = float(match.group(1)); silence_starts.append(echo * 1000)
-                elif "silence_end" in line:
-                    match = re.search(r"silence_end:\s*([\d.]+)", line)
-                    if match: echo = float(match.group(1)); silence_ends.append(echo * 1000)
-            
-            # Now invert the silences to get non-silent segments (loud parts)
-            # A loud segment is naturally between a silence_end and the next silence_start
-            
-            loud_segments = []
-            current_start = 0.0
-            
-            for s_start, s_end in zip(silence_starts, silence_ends):
-                if s_start > current_start:
-                    loud_segments.append((current_start, s_start))
-                current_start = s_end
-                
-            # Handle the last loud segment after the last silence
-            if current_start < duration_ms - 200:
-                loud_segments.append((current_start, duration_ms))
-
-            # Filter out tiny noise blips (< 200ms) that might arise from edge cases
-            merged_segments = []
-            for s, e in loud_segments:
-                if e - s > 200:
-                     merged_segments.append((s, e))
-
-            if len(merged_segments) >= 3:
-                segments = merged_segments
-                break
-            else:
-                logger.warning(f"Found too few segments ({len(merged_segments)}) with {thresh}, trying next.")
-                segments = merged_segments
-
-        if not segments:
-            logger.warning("No segments found by ffmpeg")
-            return []
-
-        logger.info(f"Found {len(segments)} segments:")
-        for i, (s, e) in enumerate(segments):
-            dur = (e - s) / 1000
-            label = "🔇" if dur < 3 else ("📖" if dur > 10 else "📌")
             logger.info(f"  {label} Seg {i+1}: {s/1000:.1f}s-{e/1000:.1f}s ({dur:.1f}s)")
 
         return segments
