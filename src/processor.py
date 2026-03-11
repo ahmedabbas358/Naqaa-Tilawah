@@ -1,22 +1,14 @@
 """
-Smart Prayer Audio Processor — Ultra-Smart Contextual Engine v5.0
+Smart Prayer Audio Processor — Ultra-Smart Contextual Engine v5.1
 
-Changes from v4 (The Breakthrough Algorithm):
-  - v4 had a flaw where it tagged short Fatiha fragments (bounded by long pauses) as Takbeers
-    causing false Rakah boundaries.
-  - v5 introduces Contextual Gap Analysis: A short segment (<4.5s) is ONLY tagged as a Takbeer
-    if it is bounded by a MASSIVE silence gap (>4.2s) which proves it's standalone (like Ruku/Sujud).
-  - v5 keeps ALL adjacent recitation fragments separate (no arbitrary merging), preserving the
-    natural pauses between Ayahs. It only groups them mathematically during output generation.
-  - v5 features a Multi-Pass elapsed-time Fatiha locator. Fatiha duration varies, so it hunts for
-    the exact structural boundary (the pause between Fatiha and Surah) by trying strict, medium,
-    and lenient gap thresholds based on elapsed time.
-
-Architecture:
-  Phase 1: DETECT — Chunked pydub silence detection with max_dBFS threshold (400ms precision)
-  Phase 2: CLASSIFY — Contextual Gap Analysis (Takbeer vs Recitation)
-  Phase 3: PARSE — State Machine counts Takbeers for structural Rakah boundaries
-  Phase 4: FATIHA — Multi-pass search for the Fatiha-Surah structural gap
+Changes from v5.0:
+  - CRITICAL BUG FIX: v5.0 fragmented the audio into tiny 0.1-1.5s micro-segments 
+    and erroneously tagged them ALL as Takbeers. This wrecked Rakah boundary mapping.
+  - FIX 1: Restored Pre-Merge phase. We now aggressively merge fragments separated by < 800ms 
+    silence, rebuilding complete continuous Ayahs before classifying.
+  - FIX 2: Loudness Threshold adjusted to max_dBFS - 18 (less sensitive to noise).
+  - FIX 3: Takbeer duration limit dropped from 4.5s to 3.2s. 
+  - Result: Only TRUE isolated Takbeers (Allahu Akbar) trigger the Rakah parser.
 """
 
 import logging
@@ -38,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 EDGE_TRIM_MS = 150            # Very gentle edge trim
 FADE_MS = 200                 # Subtle fade in/out
-CHUNK_DURATION_MS = 15 * 60 * 1000  # 15-minute analysis chunks for RAM safety
+CHUNK_DURATION_MS = 15 * 60 * 1000  # 15-minute chunks
 
 
 class PrayerProcessor:
@@ -50,11 +42,10 @@ class PrayerProcessor:
         self.bitrate = QUALITY_PRESETS.get(self.quality, QUALITY_PRESETS["high"])["bitrate"]
 
     # ══════════════════════════════════════════════════════════════
-    #   PHASE 1: DETECT — Find all non-silent fragments
+    #   PHASE 1: DETECT & MERGE — Intelligent Ayah Reconstruction
     # ══════════════════════════════════════════════════════════════
 
     def _get_audio_duration_ms(self, filepath: str) -> float:
-        """Get audio duration in milliseconds using ffprobe."""
         cmd = [
             "ffprobe", "-v", "error", "-show_entries",
             "format=duration", "-of",
@@ -68,18 +59,12 @@ class PrayerProcessor:
             return 0
 
     def _find_segments(self, filepath: str) -> list:
-        """
-        Phase 1: Find all non-silent fragments with high precision.
-        - min_silence_len=500ms to catch standard pauses between ayah pairs
-        - silence_thresh = max_dBFS - 15 (peak relative loudness)
-        """
         duration_ms = self._get_audio_duration_ms(filepath)
         if not duration_ms:
-            logger.warning("ffprobe failed to get duration")
             return []
 
-        logger.info(f"=== PHASE 1: DETECT (duration: {duration_ms/1000:.1f}s) ===")
-        all_segments = []
+        logger.info(f"=== PHASE 1: DETECT & MERGE (duration: {duration_ms/1000:.1f}s) ===")
+        raw_segments = []
         temp_dir = os.path.join(DOWNLOADS_DIR, f"chunks_{uuid.uuid4().hex[:8]}")
         os.makedirs(temp_dir, exist_ok=True)
 
@@ -88,82 +73,76 @@ class PrayerProcessor:
                 end_t = min(start_t + CHUNK_DURATION_MS, int(duration_ms))
                 start_s = start_t / 1000.0
                 dur_s = (end_t - start_t) / 1000.0
-
                 temp_path = os.path.join(temp_dir, f"chunk_{start_t}.wav")
 
-                cmd = [
+                subprocess.run([
                     "ffmpeg", "-hide_banner", "-y",
                     "-ss", str(start_s), "-i", filepath,
                     "-t", str(dur_s), "-ar", "16000", "-ac", "1",
                     "-c:a", "pcm_s16le", temp_path
-                ]
-                subprocess.run(cmd, capture_output=True, check=True)
+                ], capture_output=True, check=True)
 
-                chunk_audio = AudioSegment.from_file(temp_path)
+                chunk = AudioSegment.from_file(temp_path)
 
-                thresh = chunk_audio.max_dBFS - 15
-                logger.info(f"  Chunk {start_s:.0f}-{start_s+dur_s:.0f}s: "
-                           f"max_dBFS={chunk_audio.max_dBFS:.1f}, thresh={thresh:.1f}")
+                # Lower sensitivity to avoid detecting every background noise
+                thresh = chunk.max_dBFS - 18
+                logger.info(f"  Chunk {start_s:.0f}-{start_s+dur_s:.0f}s: max_dBFS={chunk.max_dBFS:.1f}, thresh={thresh:.1f}")
 
-                chunk_segs = detect_nonsilent(
-                    chunk_audio,
-                    min_silence_len=500,
-                    silence_thresh=thresh,
-                    seek_step=5
-                )
-
-                for s, e in chunk_segs:
-                    all_segments.append((s + start_t, e + start_t))
+                segs = detect_nonsilent(chunk, min_silence_len=500, silence_thresh=thresh, seek_step=5)
+                for s, e in segs:
+                    raw_segments.append((s + start_t, e + start_t))
 
                 if os.path.exists(temp_path):
                     os.remove(temp_path)
 
         except Exception as e:
-            logger.error(f"Segment detection failed: {e}")
+            logger.error(f"Detection failed: {e}")
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
-        if not all_segments:
+        if not raw_segments:
             return []
             
-        # Clean micro-pauses within a word (<300ms gap) just as a safety net
+        # CRITICAL FIX: Merge micro-fragments back into solid Ayahs!
+        # If segments are < 900ms apart, they belong to the same utterance
         merged = []
-        cur_s, cur_e = all_segments[0]
-        for s, e in all_segments[1:]:
-            if s - cur_e < 300:
+        cur_s, cur_e = raw_segments[0]
+        for s, e in raw_segments[1:]:
+            gap = s - cur_e
+            if gap < 900:
                 cur_e = max(cur_e, e)
             else:
                 merged.append((cur_s, cur_e))
                 cur_s, cur_e = s, e
         merged.append((cur_s, cur_e))
 
-        logger.info(f"  Fragments detected: {len(merged)}")
+        logger.info(f"  Fragments: {len(raw_segments)} raw merged down to {len(merged)} solid blocks")
         return merged
 
     # ══════════════════════════════════════════════════════════════
     #   PHASE 2: CLASSIFY — Smart Contextual Tagging
     # ══════════════════════════════════════════════════════════════
 
-    def _classify_segments(self, raw_segments: list) -> list:
+    def _classify_segments(self, reconstructed_segments: list) -> list:
         """
         Phase 2: Contextual Gap Analysis
-        A Takbeer is short (< 4.5s) AND isolated by massive structural silences (> 4.2s).
-        An Ayah fragment might be short, but it's close to other Ayahs (gap < 4.2s).
+        After merging close fragments, what remains are solid blocks.
+        A Takbeer is short (<= 3.2s) AND isolated by massive structural silences (> 4.8s).
+        Anything else is Recitation block.
         """
         logger.info(f"=== PHASE 2: CONTEXTUAL CLASSIFICATION ===")
         tagged = []
         
-        for i, (s, e) in enumerate(raw_segments):
+        for i, (s, e) in enumerate(reconstructed_segments):
             dur = (e - s) / 1000.0
             
-            # Find closest adjacent silence gaps
-            gap_before = (s - raw_segments[i-1][1]) / 1000.0 if i > 0 else 999.0
-            gap_after = (raw_segments[i+1][0] - e) / 1000.0 if i < len(raw_segments)-1 else 999.0
+            gap_before = (s - reconstructed_segments[i-1][1]) / 1000.0 if i > 0 else 999.0
+            gap_after = (reconstructed_segments[i+1][0] - e) / 1000.0 if i < len(reconstructed_segments)-1 else 999.0
             
             max_adj_gap = max(gap_before, gap_after)
             
-            # Ultra-smart logic
-            if dur <= 4.5 and max_adj_gap > 4.2:
+            # Ultra-smart logic (stricter Takbeer definitions)
+            if dur <= 3.2 and max_adj_gap > 4.8:
                 seg_type = "TAKBEER"
                 emoji = "🔔"
             else:
@@ -188,11 +167,6 @@ class PrayerProcessor:
     # ══════════════════════════════════════════════════════════════
 
     def _parse_rakahs(self, tagged: list) -> list:
-        """
-        Phase 3: Group RECITATION segments into Rakahs by counting Takbeers.
-        At least 2 Takbeers (Sujud/Qiyam/etc) confirm a new Rakah boundary.
-        Notice we drop Takbeers completely here — we only want the pure recitation.
-        """
         logger.info(f"=== PHASE 3: STRUCTURAL RAKAH MAPPING ===")
         rakahs = []
         current_rakah_recs = []
@@ -202,12 +176,11 @@ class PrayerProcessor:
             if item["type"] == "TAKBEER":
                 takbeer_streak += 1
             else:
-                # We hit a RECITATION segment
                 if takbeer_streak >= 2:
                     if current_rakah_recs:
                         rakahs.append(current_rakah_recs)
                         logger.info(f"  🔄 Rakah {len(rakahs)} bounded! "
-                                   f"({len(current_rakah_recs)} fragments)")
+                                   f"({len(current_rakah_recs)} blocks)")
                     current_rakah_recs = []
                     logger.info(f"  🆕 New Rakah identified! (Trigger: {takbeer_streak} Takbeers)")
                 
@@ -216,7 +189,7 @@ class PrayerProcessor:
                 
         if current_rakah_recs:
             rakahs.append(current_rakah_recs)
-            logger.info(f"  🔄 Rakah {len(rakahs)} bounded! ({len(current_rakah_recs)} fragments)")
+            logger.info(f"  🔄 Rakah {len(rakahs)} bounded! ({len(current_rakah_recs)} blocks)")
             
         return rakahs
 
@@ -225,50 +198,42 @@ class PrayerProcessor:
     # ══════════════════════════════════════════════════════════════
 
     def _find_fatiha_boundary(self, r_recs: list) -> int:
-        """Find the index where Fatiha ends and Surah begins."""
         if len(r_recs) <= 1:
             return -1
             
         r_start = r_recs[0]["start"]
         
-        # Pass 1: Strict (wait 18s, need massive 1.8s gap)
+        # Pass 1: Strict (wait 15s, need massive 2.5s gap)
         for i in range(len(r_recs)-1):
             curr = r_recs[i]
             nxt = r_recs[i+1]
             elapsed = (curr["end"] - r_start) / 1000.0
             gap = (nxt["start"] - curr["end"]) / 1000.0
-            if elapsed >= 18.0 and gap >= 1.8:
-                logger.info(f"      ↳ Found Boundary (Pass 1): elapsed {elapsed:.1f}s, gap {gap:.1f}s at frag {i+1}")
+            if elapsed >= 15.0 and gap >= 2.5:
+                logger.info(f"      ↳ Found Boundary (Pass 1): elapsed {elapsed:.1f}s, gap {gap:.1f}s at block {i+1}")
                 return i
                 
-        # Pass 2: Medium (wait 25s, need 1.4s gap)
+        # Pass 2: Medium (wait 25s, need 1.8s gap)
         for i in range(len(r_recs)-1):
-            curr = r_recs[i]
-            nxt = r_recs[i+1]
+            curr, nxt = r_recs[i], r_recs[i+1]
             elapsed = (curr["end"] - r_start) / 1000.0
             gap = (nxt["start"] - curr["end"]) / 1000.0
-            if elapsed >= 25.0 and gap >= 1.4:
-                logger.info(f"      ↳ Found Boundary (Pass 2): elapsed {elapsed:.1f}s, gap {gap:.1f}s at frag {i+1}")
+            if elapsed >= 25.0 and gap >= 1.8:
+                logger.info(f"      ↳ Found Boundary (Pass 2): elapsed {elapsed:.1f}s, gap {gap:.1f}s at block {i+1}")
                 return i
                 
-        # Pass 3: Lenient (wait 30s, need 1.0s gap)
+        # Pass 3: Lenient (wait 35s, need 1.2s gap)
         for i in range(len(r_recs)-1):
-            curr = r_recs[i]
-            nxt = r_recs[i+1]
+            curr, nxt = r_recs[i], r_recs[i+1]
             elapsed = (curr["end"] - r_start) / 1000.0
             gap = (nxt["start"] - curr["end"]) / 1000.0
-            if elapsed >= 30.0 and gap >= 1.0:
-                logger.info(f"      ↳ Found Boundary (Pass 3): elapsed {elapsed:.1f}s, gap {gap:.1f}s at frag {i+1}")
+            if elapsed >= 35.0 and gap >= 1.2:
+                logger.info(f"      ↳ Found Boundary (Pass 3): elapsed {elapsed:.1f}s, gap {gap:.1f}s at block {i+1}")
                 return i
                 
         return -1
 
     def _split_fatiha_surah(self, rakahs: list) -> tuple:
-        """
-        Phase 4: Split Fatiha and Surah for each Rakah.
-        Resulting spans represent continuous blocks [start_ms, end_ms] 
-        preserving the original natural pauses inside the block.
-        """
         logger.info(f"=== PHASE 4: FATIHA-SURAH PARTITION ===")
         all_fatiha_spans = []
         all_surah_spans = []
@@ -278,7 +243,6 @@ class PrayerProcessor:
             if not r_recs:
                 continue
                 
-            # Full Rakah continuous span
             r_span = {"start": r_recs[0]["start"], "end": r_recs[-1]["end"]}
             all_recitation_spans.append(r_span)
             
@@ -294,27 +258,25 @@ class PrayerProcessor:
                     all_surah_spans.append(r_span)
                 continue
                 
-            # Split fragments
             fatiha_frags = r_recs[:boundary_idx+1]
             surah_start_idx = boundary_idx + 1
             
-            # Automatically drop 'Ameen' if it exists right after Fatiha
+            # Identify 'Ameen' and drop it 
             if surah_start_idx < len(r_recs):
                 potential_ameen = r_recs[surah_start_idx]
-                if potential_ameen["dur"] <= 3.5:
+                if potential_ameen["dur"] <= 3.8:
                     logger.info(f"      ↳ Dropping 'Ameen' ({potential_ameen['dur']:.1f}s)")
                     surah_start_idx += 1
                     
             surah_frags = r_recs[surah_start_idx:]
             
-            # Map fragments back to continuous time spans
             if fatiha_frags:
                 all_fatiha_spans.append({"start": fatiha_frags[0]["start"], "end": fatiha_frags[-1]["end"]})
-                logger.info(f"  📗 FATIHA (Rak {i+1}): {len(fatiha_frags)} frags")
+                logger.info(f"  📗 FATIHA (Rak {i+1}): {len(fatiha_frags)} blocks")
                 
             if surah_frags:
                 all_surah_spans.append({"start": surah_frags[0]["start"], "end": surah_frags[-1]["end"]})
-                logger.info(f"  📖 SURAH  (Rak {i+1}): {len(surah_frags)} frags")
+                logger.info(f"  📖 SURAH  (Rak {i+1}): {len(surah_frags)} blocks")
 
         return all_fatiha_spans, all_surah_spans, all_recitation_spans
 
@@ -323,7 +285,6 @@ class PrayerProcessor:
     # ══════════════════════════════════════════════════════════════
 
     def _run_pipeline(self, filepath: str) -> tuple:
-        """Run the full 4-phase Ultra-Smart pipeline."""
         raw_segs = self._find_segments(filepath)
         if not raw_segs:
             return [], [], []
@@ -332,7 +293,6 @@ class PrayerProcessor:
         rakahs = self._parse_rakahs(tagged)
         f_spans, s_spans, r_spans = self._split_fatiha_surah(rakahs)
         
-        # Convert dict format to pure tuples (start_ms, end_ms) for exporters
         fatiha = [(x["start"], x["end"]) for x in f_spans]
         surah = [(x["start"], x["end"]) for x in s_spans]
         all_recs = [(x["start"], x["end"]) for x in r_spans]
@@ -341,7 +301,6 @@ class PrayerProcessor:
 
     def process_recitation_only(self, filepath: str, title: str,
                                   output_dir: str, merged: bool = True) -> list:
-        """📖 Merged/Separate: Extract pure recitation."""
         fatiha, surah, all_recs = self._run_pipeline(filepath)
 
         if not all_recs:
@@ -357,7 +316,6 @@ class PrayerProcessor:
 
     def process_full_auto(self, filepath: str, title: str,
                            output_dir: str, merged: bool = True) -> list:
-        """Auto mode."""
         fatiha, surah, all_recs = self._run_pipeline(filepath)
 
         if not all_recs:
@@ -372,7 +330,6 @@ class PrayerProcessor:
 
     def process_split_rakahs(self, filepath: str, title: str,
                                output_dir: str) -> list:
-        """✂️ Split into separate Rakah files."""
         fatiha, surah, all_recs = self._run_pipeline(filepath)
 
         if not all_recs:
@@ -402,7 +359,6 @@ class PrayerProcessor:
         return files
 
     def process_clean(self, filepath: str, title: str, output_dir: str) -> list:
-        """🔇 Clean: Just export."""
         return self._export_single(filepath, title, output_dir, "")
 
     # ══════════════════════════════════════════════════════════════
@@ -410,7 +366,6 @@ class PrayerProcessor:
     # ══════════════════════════════════════════════════════════════
 
     def _trim_segment(self, filepath: str, start_ms: int, end_ms: int) -> str:
-        """Extract a single time span via ffmpeg."""
         trim_s = max(0, start_ms + EDGE_TRIM_MS)
         trim_e = max(end_ms - EDGE_TRIM_MS, trim_s + 500)
 
@@ -436,7 +391,6 @@ class PrayerProcessor:
             return ""
 
     def _concat_parts(self, parts: list) -> str:
-        """Concatenate multiple audio parts seamlessly."""
         list_path = os.path.join(DOWNLOADS_DIR, f"concat_{uuid.uuid4().hex[:6]}.txt")
         with open(list_path, "w", encoding="utf-8") as f:
             for p in parts:
@@ -461,7 +415,6 @@ class PrayerProcessor:
     def _build_output(self, filepath: str, segments: list,
                        title: str, output_dir: str,
                        merged: bool, label: str) -> list:
-        """Build final output files."""
         safe_title = self._safe(title)
         date = datetime.now().strftime("%Y-%m-%d")
 
@@ -502,7 +455,6 @@ class PrayerProcessor:
 
     def _export_single(self, filepath: str, title: str,
                         output_dir: str, label: str) -> list:
-        """Export full audio as single file."""
         safe_title = self._safe(title)
         date = datetime.now().strftime("%Y-%m-%d")
         name = f"{safe_title}_{date}.mp3" if safe_title \
@@ -518,7 +470,6 @@ class PrayerProcessor:
         return self._enforce_telegram_limit(path)
 
     def _enforce_telegram_limit(self, filepath: str) -> list:
-        """Handle Telegram's 50MB limit: compress then split."""
         try:
             sz_mb = os.path.getsize(filepath) / 1048576
             if sz_mb <= 48.0:
@@ -570,7 +521,6 @@ class PrayerProcessor:
 
     @staticmethod
     def _safe(text: str) -> str:
-        """Sanitize for filenames."""
         safe = ""
         for ch in text:
             if ch.isalnum() or ch in " _-" or "\u0600" <= ch <= "\u06FF":
