@@ -179,6 +179,11 @@ def _get_cookie_file():
     cookies = os.environ.get("YOUTUBE_COOKIES", "").strip()
     if not cookies:
         return None
+        
+    # Railway dashboard often escapes literal newlines when pasting block text.
+    if "\\n" in cookies and "\n" not in cookies:
+        cookies = cookies.replace("\\n", "\n")
+        
     try:
         fd, path = tempfile.mkstemp(suffix=".txt", prefix="yt_cookies_")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -202,7 +207,7 @@ def _download_ytdlp(url: str, safe_name: str) -> dict:
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}
         ],
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
         "http_headers": {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
             "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
@@ -214,12 +219,13 @@ def _download_ytdlp(url: str, safe_name: str) -> dict:
         "sleep_interval": 1,
     }
 
-    # Modern extractor args — use clients that still work
+    # Modern extractor args — avoid web clients to prevent 
+    # "The page needs to be reloaded." (PoWeb detection block)
     if _is_youtube(url):
         ext_args = {
             "youtube": {
-                "player_client": ["android", "ios", "mweb", "web"],
-                "player_skip": ["webpage", "configs"],
+                "player_client": ["tv", "ios", "android"],
+                "player_skip": ["webpage", "configs", "js"],
             }
         }
         if po_token:
