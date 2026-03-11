@@ -113,6 +113,27 @@ COBALT_INSTANCES = [
     "https://cobalt.seasi.dev",
 ]
 
+import socket
+
+def _resolve_doh_ip(hostname: str) -> str:
+    """Use Cloudflare's 1.1.1.1 DNS over HTTPS to bypass local DNS blocks."""
+    try:
+        req = urllib.request.Request(
+            f"https://cloudflare-dns.com/dns-query?name={hostname}&type=A",
+            headers={"accept": "application/dns-json"}
+        )
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with urllib.request.urlopen(req, context=ctx, timeout=5) as response:
+            data = json.loads(response.read().decode())
+            for ans in data.get("Answer", []):
+                if ans["type"] == 1:
+                    return ans["data"]
+    except Exception as e:
+        logger.warning(f"DoH failed for {hostname}: {e}")
+    return None
+
 def _download_cobalt(url: str, safe_name: str) -> dict:
     headers = {
         "Accept": "application/json",
@@ -126,33 +147,52 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
     ]
 
     for instance in COBALT_INSTANCES:
-        api_url = f"{instance}/api/json" if not instance.endswith("/") else f"{instance}api/json"
-        for payload in payloads:
-            try:
-                resp = requests.post(api_url, json=payload, headers=headers, timeout=10)
-                if resp.status_code != 200: continue
-                data = resp.json()
-                audio_url = data.get("url")
-                if not audio_url: continue
+        hostname = instance.replace("https://", "").replace("http://", "").split("/")[0]
+        
+        # --- MAGIC SNI SPOOFING ---
+        ip = _resolve_doh_ip(hostname)
+        _orig_getaddrinfo = socket.getaddrinfo
+        if ip:
+            logger.info(f"Cobalt DoH: Resolved {hostname} -> {ip}")
+            def patched_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+                if host == hostname:
+                    return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (ip, port))]
+                return _orig_getaddrinfo(host, port, family, type, proto, flags)
+            socket.getaddrinfo = patched_getaddrinfo
+        # --------------------------
+
+        try:
+            api_url = f"{instance}/api/json" if not instance.endswith("/") else f"{instance}api/json"
+            for payload in payloads:
+                try:
+                    resp = requests.post(api_url, json=payload, headers=headers, timeout=10)
+                    if resp.status_code != 200: continue
+                    data = resp.json()
+                    audio_url = data.get("url")
+                    if not audio_url: continue
+                    
+                    out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
+                    logger.info(f"Cobalt ({instance}): downloading audio...")
+                    
+                    dl_resp = requests.get(audio_url, headers={"User-Agent": headers["User-Agent"]}, stream=True, timeout=300)
+                    if dl_resp.status_code == 200:
+                        with open(out_path, 'wb') as f:
+                            for chunk in dl_resp.iter_content(chunk_size=65536):
+                                f.write(chunk)
+                    
+                    if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
+                        sz = os.path.getsize(out_path) / 1048576
+                        logger.info(f"Cobalt OK: ({sz:.1f} MB)")
+                        return {"path": out_path, "title": "تسجيل صلاة (تم التنزيل)"}
+                    else:
+                        if os.path.exists(out_path): os.remove(out_path)
+                except Exception as e:
+                    logger.warning(f"Cobalt {instance} failed: {e}")
+                    continue
+        finally:
+            if ip:
+                socket.getaddrinfo = _orig_getaddrinfo
                 
-                out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
-                logger.info(f"Cobalt ({instance}): downloading audio...")
-                
-                dl_resp = requests.get(audio_url, headers={"User-Agent": headers["User-Agent"]}, stream=True, timeout=300)
-                if dl_resp.status_code == 200:
-                    with open(out_path, 'wb') as f:
-                        for chunk in dl_resp.iter_content(chunk_size=65536):
-                            f.write(chunk)
-                
-                if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
-                    sz = os.path.getsize(out_path) / 1048576
-                    logger.info(f"Cobalt OK: ({sz:.1f} MB)")
-                    return {"path": out_path, "title": "تسجيل صلاة (تم التنزيل)"}
-                else:
-                    if os.path.exists(out_path): os.remove(out_path)
-            except Exception as e:
-                logger.warning(f"Cobalt {instance} failed: {e}")
-                continue
     return None
 
 # ═══════════════════════════════════════
