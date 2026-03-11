@@ -3,3 +3,4 @@ python-dotenv
 pydub
 yt-dlp>=2025.2.19
 requests
+pytubefix
