@@ -29,8 +29,6 @@ import uuid
 from datetime import datetime
 import subprocess
 import re
-from pydub import AudioSegment
-from pydub.effects import normalize
 from config import QUALITY_PRESETS, DOWNLOADS_DIR
 
 logger = logging.getLogger(__name__)
@@ -303,13 +301,15 @@ class PrayerProcessor:
         date = datetime.now().strftime("%Y-%m-%d")
 
         for i, rak in enumerate(rakahs):
-            rak = normalize(rak)
+            if not rak: continue
             name = f"{safe_title}_الركعة_{i+1}_{date}.mp3" if safe_title \
                 else f"الركعة_{i+1}_{date}_{uuid.uuid4().hex[:6]}.mp3"
             path = os.path.join(output_dir, name)
-            rak.export(path, format=self.output_format, bitrate=self.bitrate)
+            if os.path.exists(path):
+                os.remove(path)
+            os.rename(rak, path)
             sz = os.path.getsize(path) / 1048576
-            logger.info(f"Exported: {name} ({len(rak)/1000:.0f}s, {sz:.1f}MB)")
+            logger.info(f"Exported: {name} ({sz:.1f}MB)")
             files.append(path)
 
         return files
@@ -322,84 +322,115 @@ class PrayerProcessor:
     #             HELPERS
     # ══════════════════════════════════════════
 
-    def _trim_segment_from_file(self, filepath: str, start_ms: int, end_ms: int) -> AudioSegment:
-        """Extract a segment by slicing via ffmpeg locally, then load it (Memory Efficient)."""
+    def _trim_segment_from_file(self, filepath: str, start_ms: int, end_ms: int) -> str:
+        """Extract a segment by slicing via ffmpeg locally, returning the mp3 temp path."""
         trimmed_start_ms = max(0, min(start_ms + EDGE_TRIM_MS, end_ms - 1000))
         trimmed_end_ms = max(end_ms - EDGE_TRIM_MS, trimmed_start_ms + 1000)
         
         start_s = trimmed_start_ms / 1000.0
         dur_s = (trimmed_end_ms - trimmed_start_ms) / 1000.0
+        fade_out_st = dur_s - (FADE_MS / 1000.0)
+        fade_d = FADE_MS / 1000.0
         
-        temp_path = os.path.join(DOWNLOADS_DIR, f"{uuid.uuid4().hex}.wav")
-        # Extremely fast copy subset without re-encoding to minimize RAM usage
-        # We extract to WAV because pydub loads WAV super safely and fast
+        temp_path = os.path.join(DOWNLOADS_DIR, f"seg_{uuid.uuid4().hex[:8]}.mp3")
+        
+        af_filter = f"afade=t=in:st=0:d={fade_d},afade=t=out:st={fade_out_st}:d={fade_d}"
+        
         cmd = [
             "ffmpeg", "-hide_banner", "-y",
             "-ss", str(start_s),
             "-i", filepath,
             "-t", str(dur_s),
-            "-c", "pcm_s16le", # Safe standard PCM
+            "-af", af_filter,
+            "-b:a", str(self.bitrate),
             temp_path
         ]
         
         try:
             subprocess.run(cmd, capture_output=True, check=True)
-            part = AudioSegment.from_file(temp_path)
-            part = part.fade_in(FADE_MS).fade_out(FADE_MS)
-            return part
-        finally:
-             if os.path.exists(temp_path):
-                 os.remove(temp_path)
+            return temp_path
+        except Exception as e:
+            logger.error(f"FFMPEG slice failed: {e}")
+            return ""
 
     def _build_output(self, filepath: str, segments: list,
                        title: str, output_dir: str,
                        merged: bool, label: str) -> list:
-        """Build output files from selected segments with clean edges."""
+        """Build output files using pure ffmpeg to avoid RAM exhaustion."""
         safe_title = self._safe(title)
         date = datetime.now().strftime("%Y-%m-%d")
-        gap = AudioSegment.silent(duration=MERGE_GAP_MS)
 
         if merged:
-            # Merge all segments into one file
+            # Merge all segments using ffmpeg concat demuxer
             parts = [self._trim_segment_from_file(filepath, s, e) for s, e in segments]
+            parts = [p for p in parts if p]
             if not parts:
                 return []
 
-            combined = parts[0]
-            for p in parts[1:]:
-                combined += gap + p
-
-            combined = normalize(combined)
             name = f"{safe_title}_{label}_{date}.mp3" if safe_title \
                 else f"{label}_{date}_{uuid.uuid4().hex[:6]}.mp3"
             path = os.path.join(output_dir, name)
-            combined.export(path, format=self.output_format, bitrate=self.bitrate)
+            
+            gap_path = os.path.join(DOWNLOADS_DIR, "gap_2s.mp3")
+            if not os.path.exists(gap_path):
+                subprocess.run([
+                    "ffmpeg", "-hide_banner", "-y", "-f", "lavfi",
+                    "-i", "anullsrc=r=44100:cl=stereo", "-t", str(MERGE_GAP_MS/1000.0),
+                    "-b:a", str(self.bitrate), gap_path
+                ], capture_output=True, check=True)
+                
+            list_path = os.path.join(DOWNLOADS_DIR, f"concat_{uuid.uuid4().hex[:6]}.txt")
+            with open(list_path, "w", encoding="utf-8") as f:
+                for i, p in enumerate(parts):
+                    # For windows safety, replace backslashes in path
+                    safe_p = os.path.abspath(p).replace("\\", "/")
+                    f.write(f"file '{safe_p}'\n")
+                    if i < len(parts) - 1:
+                        safe_g = os.path.abspath(gap_path).replace("\\", "/")
+                        f.write(f"file '{safe_g}'\n")
+                        
+            subprocess.run([
+                "ffmpeg", "-hide_banner", "-y", "-f", "concat",
+                "-safe", "0", "-i", list_path,
+                "-c", "copy", path
+            ], capture_output=True, check=True)
+            
+            for p in parts:
+                if os.path.exists(p): os.remove(p)
+            if os.path.exists(list_path): os.remove(list_path)
+
             sz = os.path.getsize(path) / 1048576
-            logger.info(f"Merged: {name} ({len(combined)/1000:.0f}s, {sz:.1f}MB)")
+            logger.info(f"Merged: {name} (size: {sz:.1f}MB)")
             return [path]
         else:
-            # Separate files
             files = []
             for i, (s, e) in enumerate(segments):
-                part = normalize(self._trim_segment_from_file(filepath, s, e))
+                part = self._trim_segment_from_file(filepath, s, e)
+                if not part: continue
                 name = f"{safe_title}_{label}_{i+1}_{date}.mp3" if safe_title \
                     else f"{label}_{i+1}_{date}_{uuid.uuid4().hex[:6]}.mp3"
-                path = os.path.join(output_dir, name)
-                part.export(path, format=self.output_format, bitrate=self.bitrate)
-                files.append(path)
+                final_path = os.path.join(output_dir, name)
+                if os.path.exists(final_path): os.remove(final_path)
+                os.rename(part, final_path)
+                files.append(final_path)
             return files
 
     def _export_single(self, filepath: str, title: str,
                         output_dir: str, label: str) -> list:
         """Export full audio as single file (Memory safe logic)"""
-        audio = AudioSegment.from_file(filepath)
-        audio = normalize(audio)
         safe_title = self._safe(title)
         date = datetime.now().strftime("%Y-%m-%d")
         name = f"{safe_title}_{date}.mp3" if safe_title \
             else f"{label}_{date}_{uuid.uuid4().hex[:6]}.mp3"
         path = os.path.join(output_dir, name)
-        audio.export(path, format=self.output_format, bitrate=self.bitrate)
+        
+        cmd = [
+            "ffmpeg", "-hide_banner", "-y",
+            "-i", filepath,
+            "-b:a", str(self.bitrate),
+            path
+        ]
+        subprocess.run(cmd, capture_output=True, check=True)
         return [path]
 
     @staticmethod

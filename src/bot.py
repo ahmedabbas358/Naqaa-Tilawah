@@ -22,7 +22,6 @@ from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     CallbackQueryHandler, filters, ContextTypes
 )
-from pydub import AudioSegment
 from config import TELEGRAM_BOT_TOKEN, DOWNLOADS_DIR, OUTPUT_DIR
 from downloader import download_audio_from_url
 from processor import PrayerProcessor
