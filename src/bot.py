@@ -416,6 +416,7 @@ def run_dummy_server():
             self.wfile.write(b"OK")
 
     try:
+        socketserver.TCPServer.allow_reuse_address = True
         with socketserver.TCPServer(("", port), Handler) as httpd:
             logger.info(f"Dummy web server started on port {port}")
             httpd.serve_forever()
