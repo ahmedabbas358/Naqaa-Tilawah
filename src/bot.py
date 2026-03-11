@@ -330,27 +330,25 @@ async def _process(query, ctx, filepath, mode, uid, title):
 
     try:
         async with _sem:
-            audio = await asyncio.to_thread(AudioSegment.from_file, filepath)
-
             if mode == "merged":
                 files = await asyncio.to_thread(
-                    processor.process_recitation_only, audio, title, OUTPUT_DIR, True
+                    processor.process_recitation_only, filepath, title, OUTPUT_DIR, True
                 )
             elif mode == "separate":
                 files = await asyncio.to_thread(
-                    processor.process_recitation_only, audio, title, OUTPUT_DIR, False
+                    processor.process_recitation_only, filepath, title, OUTPUT_DIR, False
                 )
             elif mode == "rakahs":
                 files = await asyncio.to_thread(
-                    processor.process_split_rakahs, audio, title, OUTPUT_DIR
+                    processor.process_split_rakahs, filepath, title, OUTPUT_DIR
                 )
             elif mode == "clean":
                 files = await asyncio.to_thread(
-                    processor.process_clean, audio, title, OUTPUT_DIR
+                    processor.process_clean, filepath, title, OUTPUT_DIR
                 )
             else:
                 files = await asyncio.to_thread(
-                    processor.process_recitation_only, audio, title, OUTPUT_DIR, True
+                    processor.process_recitation_only, filepath, title, OUTPUT_DIR, True
                 )
     except Exception as e:
         _jobs -= 1
