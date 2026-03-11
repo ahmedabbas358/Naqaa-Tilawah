@@ -7,9 +7,74 @@ import json
 import tempfile
 import urllib.request
 import urllib.error
+import ssl
 from config import DOWNLOADS_DIR
 
 logger = logging.getLogger(__name__)
+
+# ═══════════════════════════════════════
+#   Cobalt API (Bypasses YouTube blocks)
+# ═══════════════════════════════════════
+
+def _download_cobalt(url: str, safe_name: str) -> dict:
+    """Download audio using Cobalt API."""
+    api_url = "https://api.cobalt.tools/api/json"
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+    }
+    payload = {
+        "url": url,
+        "downloadMode": "audio",
+        "audioFormat": "mp3"
+    }
+
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+
+        req = urllib.request.Request(
+            api_url, 
+            data=json.dumps(payload).encode("utf-8"), 
+            headers=headers,
+            method="POST"
+        )
+        
+        with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
+            data = json.loads(resp.read().decode())
+            audio_url = data.get("url")
+            
+            if not audio_url:
+                logger.warning(f"Cobalt api returned no URL: {data}")
+                return None
+                
+            out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
+            logger.info("Cobalt: downloading audio...")
+
+            dl_req = urllib.request.Request(audio_url, headers=headers)
+            with urllib.request.urlopen(dl_req, timeout=300) as dl_resp:
+                with open(out_path, 'wb') as f:
+                    while True:
+                        chunk = dl_resp.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
+                sz = os.path.getsize(out_path) / 1048576
+                # Getting title is tricky through standard Cobalt API if not provided in proxy response, fallback
+                logger.info(f"Cobalt OK: ({sz:.1f} MB)")
+                return {"path": out_path, "title": "تسجيل صلاة يوتيوب (Cobalt)"}
+            else:
+                if os.path.exists(out_path):
+                    os.remove(out_path)
+
+    except Exception as e:
+        logger.warning(f"Cobalt failed: {e}")
+
+    return None
 
 # ═══════════════════════════════════════
 #   Piped API instances (YouTube proxy)
@@ -112,9 +177,10 @@ def _download_piped(video_id: str, safe_name: str) -> dict:
 def download_audio_from_url(url: str) -> dict:
     """
     Download audio from URL with multiple fallback strategies:
-    1. yt-dlp with specific iOS client impersonation (bypasses bot detection best)
-    2. Piped public API instances
-    3. yt-dlp raw (last resort)
+    1. Cobalt API (fastest, bypasses datacenter blocks beautifully)
+    2. yt-dlp with specific iOS client impersonation (bypasses bot detection best)
+    3. Piped public API instances
+    4. yt-dlp raw (last resort)
     """
     safe_name = uuid.uuid4().hex
     out_tmpl = os.path.join(DOWNLOADS_DIR, f"{safe_name}.%(ext)s")
@@ -122,7 +188,16 @@ def download_audio_from_url(url: str) -> dict:
     po_token = os.environ.get("YT_PO_TOKEN", "").strip()
 
     # ════════════════════════════════
-    #  Strategy 1: yt-dlp (ios + po_token)
+    #  Strategy 1: Cobalt API
+    # ════════════════════════════════
+    if "youtu" in url:
+        logger.info("Strategy 1 (Cobalt API)")
+        result = _download_cobalt(url, safe_name)
+        if result:
+            return result
+
+    # ════════════════════════════════
+    #  Strategy 2: yt-dlp (ios + po_token)
     # ════════════════════════════════
     ydl_opts = {
         "format": "ba/b",
@@ -153,7 +228,7 @@ def download_audio_from_url(url: str) -> dict:
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            logger.info(f"Strategy 1 (yt-dlp ios/tv): {url}")
+            logger.info(f"Strategy 2 (yt-dlp ios/tv): {url}")
             info = ydl.extract_info(url, download=True)
             title = info.get("title", "تسجيل صلاة")
             for ext in ("mp3", "wav", "m4a", "webm", "opus", "ogg"):
@@ -162,7 +237,7 @@ def download_audio_from_url(url: str) -> dict:
                     logger.info(f"yt-dlp OK: {title} ({os.path.getsize(p)/1048576:.1f} MB)")
                     return {"path": p, "title": title}
     except Exception as e:
-        logger.warning(f"Strategy 1 failed: {e}")
+        logger.warning(f"Strategy 2 failed: {e}")
     finally:
         if cookie_file and os.path.exists(cookie_file):
             try:
@@ -171,17 +246,17 @@ def download_audio_from_url(url: str) -> dict:
                 pass
 
     # ════════════════════════════════
-    #  Strategy 2: Piped API (proxy)
+    #  Strategy 3: Piped API (proxy)
     # ════════════════════════════════
     video_id = _extract_video_id(url)
     if video_id:
-        logger.info(f"Strategy 2 (Piped): video_id={video_id}")
+        logger.info(f"Strategy 3 (Piped): video_id={video_id}")
         result = _download_piped(video_id, safe_name)
         if result:
             return result
 
     # ════════════════════════════════
-    #  Strategy 3: yt-dlp raw
+    #  Strategy 4: yt-dlp raw
     # ════════════════════════════════
     try:
         raw_opts = {
@@ -190,7 +265,7 @@ def download_audio_from_url(url: str) -> dict:
             "quiet": True,
         }
         with yt_dlp.YoutubeDL(raw_opts) as ydl:
-            logger.info(f"Strategy 3 (yt-dlp raw): {url}")
+            logger.info(f"Strategy 4 (yt-dlp raw): {url}")
             info = ydl.extract_info(url, download=True)
             title = info.get("title", "تسجيل صلاة")
             for ext in ("mp3", "wav", "m4a", "webm", "opus", "ogg", "mp4"):
@@ -198,7 +273,7 @@ def download_audio_from_url(url: str) -> dict:
                 if os.path.exists(p):
                     return {"path": p, "title": title}
     except Exception as e:
-        logger.warning(f"Strategy 3 failed: {e}")
+        logger.warning(f"Strategy 4 failed: {e}")
 
     logger.error("All download strategies failed.")
     return None

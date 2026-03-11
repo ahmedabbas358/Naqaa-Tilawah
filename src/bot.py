@@ -397,6 +397,33 @@ async def _process(query, ctx, filepath, mode, uid, title):
     _cleanup()
 
 
+async def start_dummy_server():
+    """Start a dummy web server to keep Railway happy."""
+    port_str = os.environ.get("PORT", "8000")
+    try:
+        port = int(port_str)
+    except ValueError:
+        port = 8000
+    
+    async def handle_client(reader, writer):
+        request_line = await reader.readline()
+        # Drain the rest of the request headers
+        while True:
+            line = await reader.readline()
+            if not line or line == b'\r\n':
+                break
+        
+        response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nOK"
+        writer.write(response.encode())
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, '0.0.0.0', port)
+    logger.info(f"Dummy web server started on port {port}")
+    async with server:
+        await server.serve_forever()
+
 # ═══════════════════════════════════════
 #              MAIN
 # ═══════════════════════════════════════
@@ -424,9 +451,16 @@ def main():
     import requests
     try:
         requests.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteWebhook?drop_pending_updates=True", timeout=10)
+        logger.info("Webhook deleted and pending updates dropped.")
     except Exception as e:
         logger.warning(f"Could not drop webhook: {e}")
         
+    loop = asyncio.get_event_loop()
+    
+    # Start the dummy web server as a background task
+    loop.create_task(start_dummy_server())
+
+    # Start long polling
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True, close_loop=False)
 
 if __name__ == "__main__":
