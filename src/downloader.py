@@ -197,17 +197,21 @@ def _download_ytdlp(url: str, safe_name: str) -> dict:
             "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
         },
         "socket_timeout": 30,
-        "retries": 3,
+        "retries": 5,
+        "sleep_interval_requests": 1,
+        "sleep_interval": 1,
     }
 
     # Modern extractor args — use clients that still work
     if _is_youtube(url):
         ext_args = {
             "youtube": {
-                "player_client": ["mweb", "web"],
+                "player_client": ["ios", "android_creator", "mweb", "web"],
                 "player_skip": ["webpage", "configs"],
             }
         }
+        # Add impersonation to bypass Cloudflare/Bot detection
+        ydl_opts["impersonate"] = "chrome"
         if po_token:
             ext_args["youtube"]["po_token"] = [f"web+{po_token}", f"mweb+{po_token}"]
         ydl_opts["extractor_args"] = ext_args
@@ -249,8 +253,8 @@ def _download_pytubefix(url: str, safe_name: str) -> dict:
     """Download audio via pytubefix with WEB client."""
     try:
         YouTube = _get_pytubefix()
-        # Use WEB client with PO token generation to bypass bot detection
-        yt = YouTube(url, client='WEB', use_oauth=False, allow_oauth_cache=False, use_po_token=True)
+        # Use TV_EMBED client or ANDROID as WEB is heavily ratelimited
+        yt = YouTube(url, client='TV_EMBED', use_oauth=False, allow_oauth_cache=False)
         audio_stream = yt.streams.filter(only_audio=True).order_by('abr').desc().first()
 
 
