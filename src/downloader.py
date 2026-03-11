@@ -10,8 +10,7 @@ import urllib.request
 import urllib.error
 import urllib3
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.ssl_ import create_urllib3_context
+import socket
 from pytubefix import YouTube
 from config import DOWNLOADS_DIR
 
@@ -20,13 +19,73 @@ logger = logging.getLogger(__name__)
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ═══════════════════════════════════════
-#   Strategy 1: pytubefix (Direct & Cookie-less)
+#   GLOBAL DNS OVER HTTPS (DoH) PATCH
+# ═══════════════════════════════════════
+# Bypasses internal Railway DNS blocks for all Python libraries
+_orig_getaddrinfo = socket.getaddrinfo
+_dns_cache = {}
+
+def global_doh_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if host in _dns_cache:
+        ip = _dns_cache[host]
+        if ip: return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (ip, port))]
+    
+    ip = None
+    try:
+        # Step 1: Query Cloudflare DoH (1.1.1.1)
+        req = urllib.request.Request(
+            f"https://cloudflare-dns.com/dns-query?name={host}&type=A",
+            headers={"accept": "application/dns-json"}
+        )
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with urllib.request.urlopen(req, context=ctx, timeout=3) as response:
+            data = json.loads(response.read().decode())
+            # First look for standard A records
+            for ans in data.get("Answer", []):
+                if ans["type"] == 1:
+                    ip = ans["data"]
+                    break
+            
+            # Step 2: Handle CNAME recursion if standard A record wasn't found
+            if not ip:
+                for ans in data.get("Answer", []):
+                    if ans["type"] == 5: # CNAME
+                        cname = ans["data"]
+                        req2 = urllib.request.Request(
+                            f"https://cloudflare-dns.com/dns-query?name={cname}&type=A",
+                            headers={"accept": "application/dns-json"}
+                        )
+                        with urllib.request.urlopen(req2, context=ctx, timeout=3) as resp2:
+                            d2 = json.loads(resp2.read().decode())
+                            for a2 in d2.get("Answer", []):
+                                if a2["type"] == 1:
+                                    ip = a2["data"]
+                                    break
+                        break
+    except Exception:
+        pass
+
+    if ip:
+        logger.info(f"Global DoH: Resolved {host} -> {ip}")
+        _dns_cache[host] = ip
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (ip, port))]
+        
+    return _orig_getaddrinfo(host, port, family, type, proto, flags)
+
+# Enable globally to bypass Railway DNS across Piped, Cobalt, and yt-dlp
+socket.getaddrinfo = global_doh_getaddrinfo
+
+
+# ═══════════════════════════════════════
+#   Strategy 1: pytubefix (Direct Native)
 # ═══════════════════════════════════════
 def _download_pytubefix(url: str, safe_name: str) -> dict:
     try:
-        # pytubefix can natively bypass the YouTube bot detection ('PO Token' captchas)
-        # by generating cryptographic proof via an embedded Node.js instance.
-        yt = YouTube(url, client='WEB', use_po_token=True, use_oauth=False, allow_oauth_cache=False)
+        # Note: use_po_token is currently breaking with EOF interactive stdin prompts on servers.
+        # We explicitly disable it and use typical ANDROID/IOS spoofing.
+        yt = YouTube(url, client='ANDROID_MUSIC', use_oauth=False, allow_oauth_cache=False)
         audio_stream = yt.streams.filter(only_audio=True).order_by('abr').desc().first()
         if not audio_stream:
             logger.warning("pytubefix: No audio stream found.")
@@ -48,10 +107,10 @@ def _download_pytubefix(url: str, safe_name: str) -> dict:
 #   Strategy 2: PIPED API (YouTube Alternative Proxy)
 # ═══════════════════════════════════════
 PIPED_INSTANCES = [
+    "https://api.piped.yt",
     "https://pipedapi.kavin.rocks",
     "https://api.piped.projectsegfau.lt",
     "https://pipedapi.in.projectsegfau.lt",
-    "https://api.piped.yt",
 ]
 
 def _extract_video_id(url: str) -> str:
@@ -110,31 +169,11 @@ def _download_piped(video_id: str, safe_name: str) -> dict:
 # ═══════════════════════════════════════
 COBALT_INSTANCES = [
     "https://co.wuk.sh",
-    "https://api.cobalt.tools",
+    "https://cobalt.catboy.de",
+    "https://api.cobalt.tools",           # Discontinued youtube, but kept as proxy test
     "https://cobalt.api.kwiatekmiki.com",
     "https://cobalt.seasi.dev",
 ]
-
-import socket
-
-def _resolve_doh_ip(hostname: str) -> str:
-    """Use Cloudflare's 1.1.1.1 DNS over HTTPS to bypass local DNS blocks."""
-    try:
-        req = urllib.request.Request(
-            f"https://cloudflare-dns.com/dns-query?name={hostname}&type=A",
-            headers={"accept": "application/dns-json"}
-        )
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        with urllib.request.urlopen(req, context=ctx, timeout=5) as response:
-            data = json.loads(response.read().decode())
-            for ans in data.get("Answer", []):
-                if ans["type"] == 1:
-                    return ans["data"]
-    except Exception as e:
-        logger.warning(f"DoH failed for {hostname}: {e}")
-    return None
 
 def _download_cobalt(url: str, safe_name: str) -> dict:
     headers = {
@@ -149,20 +188,6 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
     ]
 
     for instance in COBALT_INSTANCES:
-        hostname = instance.replace("https://", "").replace("http://", "").split("/")[0]
-        
-        # --- MAGIC SNI SPOOFING ---
-        ip = _resolve_doh_ip(hostname)
-        _orig_getaddrinfo = socket.getaddrinfo
-        if ip:
-            logger.info(f"Cobalt DoH: Resolved {hostname} -> {ip}")
-            def patched_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-                if host == hostname:
-                    return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (ip, port))]
-                return _orig_getaddrinfo(host, port, family, type, proto, flags)
-            socket.getaddrinfo = patched_getaddrinfo
-        # --------------------------
-
         try:
             api_url = f"{instance}/api/json" if not instance.endswith("/") else f"{instance}api/json"
             for payload in payloads:
@@ -191,9 +216,8 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
                 except Exception as e:
                     logger.warning(f"Cobalt {instance} failed: {e}")
                     continue
-        finally:
-            if ip:
-                socket.getaddrinfo = _orig_getaddrinfo
+        except Exception as e:
+            continue
                 
     return None
 
