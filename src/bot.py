@@ -451,6 +451,12 @@ def main():
         logger.info("Webhook deleted and pending updates dropped.")
     except Exception as e:
         logger.warning(f"Could not drop webhook: {e}")
+    
+    # Wait 5 seconds for old Railway container to fully shut down before we start polling.
+    # This eliminates the "Conflict: terminated by other getUpdates request" error.
+    import time as _time
+    logger.info("Waiting 5s for old container to shut down...")
+    _time.sleep(5)
         
     # Start the dummy web server as a background thread
     threading.Thread(target=run_dummy_server, daemon=True).start()
