@@ -1,21 +1,22 @@
 """
-Smart Prayer Audio Processor — v7.0 (AI-Powered with Groq Whisper)
-
-BREAKTHROUGH: Uses Groq's free Whisper API to TRANSCRIBE Arabic Quran recitation
-and find exact Fatiha/Takbeer positions by searching for known text patterns.
-
-This gives PERFECT accuracy because the AI literally READS the Quran text
-and tells us exactly where "الله أكبر" (Takbeer) is and where Fatiha ends.
+Smart Prayer Audio Processor — v8.0 (Hybrid AI + Silence Detection)
 
 Architecture:
   Phase 1: ffmpeg silencedetect for MACRO structure (find Ruku/Sujud gaps > 4s)
-  Phase 2: Groq Whisper AI transcribes each Rakah's recitation
-  Phase 3: Search transcript for known prayer text patterns:
-           - "الله أكبر" = Takbeer (Rakah boundary)
-           - End of Fatiha text = Fatiha/Surah split point
-  Phase 4: Cut audio at exact AI-determined timestamps
+  Phase 2: Groq Whisper AI transcribes audio chunks
+  Phase 3: HYBRID analysis:
+           - Use silence gaps as structural skeleton
+           - Use AI text to CONFIRM gap classification:
+             * Silence + Takbeer before/after = Rakah boundary
+             * Silence without Takbeer = internal (Ruku/Sujud)
+           - Use AI text to find Fatiha end precisely
+  Phase 4: Cut audio at determined timestamps
 
-Fallback: If no GROQ_API_KEY, uses ffmpeg silencedetect heuristics.
+Key fixes over v7:
+  - "سمع الله لمن حمده" removed from Takbeer markers (it's Tasmi', not a boundary)
+  - Hybrid silence+AI for Rakah boundaries instead of text-only
+  - Smarter Fatiha detection using text markers + silence fallback
+  - Proper handling when GROQ_API_KEY is missing
 """
 
 import logging
@@ -33,22 +34,50 @@ logger = logging.getLogger(__name__)
 EDGE_TRIM_MS = 100
 FADE_MS = 150
 
-# Known text patterns for Fatiha detection
-# Last verse of Al-Fatiha (multiple possible transcriptions)
-FATIHA_END_MARKERS = [
-    "ولا الضالين",
-    "ولا الضآلين",
-    "غير المغضوب عليهم",
-    "الضالين",
-    "آمين",
-    "امين",
+# ═══════════════════════════════════════════════
+#   TEXT MARKERS for prayer structure detection
+# ═══════════════════════════════════════════════
+
+# Fatiha START markers (beginning of recitation)
+FATIHA_START_MARKERS = [
+    "بسم الله الرحمن الرحيم",
+    "الحمد لله رب العالمين",
 ]
 
-TAKBEER_MARKERS = [
-    "الله أكبر",
-    "الله اكبر",
-    "اللهأكبر",
+# Fatiha END markers (last verse = "ولا الضالين")
+FATIHA_END_MARKERS = [
+    "ولا الضالين",
+    "ولضالين",
+    "غير المغضوب عليهم ولا الضالين",
+    "الضالين",
 ]
+
+# ONLY real Takbeer — NOT "سمع الله لمن حمده" (that's Tasmi', happens WITHIN a Rakah)
+TAKBEER_MARKERS = [
+    "الله اكبر",
+    "الله أكبر",
+]
+
+# Markers that indicate we're inside a Rakah (NOT a boundary)
+INTERNAL_MARKERS = [
+    "سمع الله لمن حمده",
+    "ربنا ولك الحمد",
+    "سبحان ربي العظيم",
+    "سبحان ربي الاعلى",
+    "سبحان ربي الأعلى",
+]
+
+
+def normalize_arabic(text: str) -> str:
+    """Normalize Arabic text for robust matching."""
+    if not text:
+        return ""
+    text = re.sub(r'[\u064B-\u065F\u0670]', '', text)  # Remove tashkeel
+    text = re.sub(r'[أإآا]', 'ا', text)  # Normalize alef
+    text = re.sub(r'ة', 'ه', text)  # Normalize ta marbuta
+    text = re.sub(r'[يى]', 'ي', text)  # Normalize ya
+    text = text.replace('\u0640', '')  # Remove tatweel
+    return text
 
 
 def _has_groq_key():
@@ -71,14 +100,12 @@ class PrayerProcessor:
                               end_ms: int = 0) -> list:
         """
         Transcribe a segment of audio using Groq Whisper API.
-        Returns list of segments with timestamps:
-        [{"text": "...", "start": 0.0, "end": 2.5}, ...]
+        Returns list of segments: [{"text": "...", "start": 0.0, "end": 2.5}, ...]
         """
         api_key = os.environ.get("GROQ_API_KEY", "").strip()
         if not api_key:
             return []
 
-        # Extract the segment to a temp file
         temp_path = os.path.join(DOWNLOADS_DIR, f"whisper_{uuid.uuid4().hex[:8]}.mp3")
 
         try:
@@ -97,18 +124,16 @@ class PrayerProcessor:
             import requests
 
             with open(audio_path, "rb") as f:
-                files = {
-                    "file": ("audio.mp3", f, "audio/mpeg")
-                }
+                files = {"file": ("audio.mp3", f, "audio/mpeg")}
                 data = {
                     "model": "whisper-large-v3",
                     "language": "ar",
                     "response_format": "verbose_json",
-                    "timestamp_granularities[]": "segment"
+                    "timestamp_granularities[]": "segment",
+                    "prompt": "بسم الله الرحمن الرحيم الحمد لله رب العالمين الرحمن الرحيم مالك يوم الدين الله أكبر"
                 }
                 headers = {
                     "Authorization": f"Bearer {api_key}",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
                 }
 
                 resp = requests.post(
@@ -120,18 +145,17 @@ class PrayerProcessor:
                 )
 
                 if resp.status_code != 200:
-                    logger.warning(f"  Groq API HTTP {resp.status_code}: {resp.text}")
+                    logger.warning(f"  Groq API HTTP {resp.status_code}: {resp.text[:300]}")
                     return []
 
                 result = resp.json()
 
             segments = result.get("segments", [])
-            logger.info(f"  🤖 Whisper AI transcribed {len(segments)} segments")
+            logger.info(f"  🤖 Whisper: {len(segments)} segments transcribed")
 
-            # Log first few segments for debugging
             for seg in segments[:5]:
                 logger.info(f"     [{seg.get('start', 0):.1f}-{seg.get('end', 0):.1f}s] "
-                           f"{seg.get('text', '')[:60]}")
+                           f"{seg.get('text', '')[:80]}")
 
             return segments
 
@@ -142,43 +166,77 @@ class PrayerProcessor:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
 
+    # ══════════════════════════════════════════════════════════════
+    #   TEXT ANALYSIS HELPERS
+    # ══════════════════════════════════════════════════════════════
+
     def _find_fatiha_end_in_transcript(self, segments: list) -> float:
-        """
-        Search transcript segments for the end of Fatiha.
-        Returns the timestamp (in seconds) where Fatiha ends, or -1.
-        """
+        """Find the timestamp where Fatiha ends in transcript segments."""
         for seg in segments:
             text = seg.get("text", "")
             end_time = seg.get("end", 0)
+            norm_text = normalize_arabic(text)
 
             for marker in FATIHA_END_MARKERS:
-                if marker in text:
-                    logger.info(f"  🎯 AI found Fatiha end marker '{marker}' at {end_time:.1f}s")
+                norm_marker = normalize_arabic(marker)
+                if norm_marker in norm_text:
+                    logger.info(f"  🎯 Found Fatiha end '{marker}' at {end_time:.1f}s")
                     return end_time
 
         return -1
 
+    def _classify_segment_text(self, text: str) -> str:
+        """
+        Classify a transcript segment's text.
+        Returns: 'takbeer', 'internal', 'fatiha_start', 'fatiha_end', or 'recitation'
+        """
+        norm = normalize_arabic(text)
+
+        # Check Takbeer (ONLY "الله أكبر")
+        for marker in TAKBEER_MARKERS:
+            nm = normalize_arabic(marker)
+            if nm in norm:
+                # Make sure it's primarily a takbeer (short text)
+                # If the segment has lots of other text, it's recitation containing the phrase
+                if len(norm.strip()) < 30:
+                    return "takbeer"
+
+        # Check internal prayer markers (Tasmi', Tasbih)
+        for marker in INTERNAL_MARKERS:
+            nm = normalize_arabic(marker)
+            if nm in norm:
+                return "internal"
+
+        # Check Fatiha end
+        for marker in FATIHA_END_MARKERS:
+            nm = normalize_arabic(marker)
+            if nm in norm:
+                return "fatiha_end"
+
+        # Check Fatiha start
+        for marker in FATIHA_START_MARKERS:
+            nm = normalize_arabic(marker)
+            if nm in norm:
+                return "fatiha_start"
+
+        return "recitation"
+
     def _find_takbeers_in_transcript(self, segments: list) -> list:
-        """Find all Takbeer positions in the transcript."""
+        """Find Takbeer positions that are actual Rakah boundaries."""
         positions = []
         for seg in segments:
             text = seg.get("text", "")
-            start_time = seg.get("start", 0)
-            end_time = seg.get("end", 0)
-
-            for marker in TAKBEER_MARKERS:
-                if marker in text:
-                    positions.append({
-                        "start": start_time,
-                        "end": end_time,
-                        "text": text.strip()
-                    })
-                    break
-
+            cls = self._classify_segment_text(text)
+            if cls == "takbeer":
+                positions.append({
+                    "start": seg.get("start", 0),
+                    "end": seg.get("end", 0),
+                    "text": text.strip()
+                })
         return positions
 
     # ══════════════════════════════════════════════════════════════
-    #   PHASE 1: MACRO STRUCTURE — Find major silence gaps
+    #   PHASE 1: SILENCE DETECTION (ffmpeg)
     # ══════════════════════════════════════════════════════════════
 
     def _get_duration_ms(self, filepath: str) -> float:
@@ -215,7 +273,12 @@ class PrayerProcessor:
         for i in range(min(len(starts), len(ends))):
             s_ms = int(float(starts[i]) * 1000)
             e_ms = int(float(ends[i]) * 1000)
-            silences.append((s_ms, e_ms))
+            dur_ms = e_ms - s_ms
+            silences.append({
+                "start_ms": s_ms,
+                "end_ms": e_ms,
+                "dur_ms": dur_ms,
+            })
 
         logger.info(f"  silencedetect: {len(silences)} silences (>{min_dur}s, <{noise_db}dB)")
         return silences
@@ -226,22 +289,22 @@ class PrayerProcessor:
             return [(0, total_ms)]
 
         blocks = []
-        if silences[0][0] > 500:
-            blocks.append((0, silences[0][0]))
+        if silences[0]["start_ms"] > 500:
+            blocks.append((0, silences[0]["start_ms"]))
 
         for i in range(len(silences) - 1):
-            block_start = silences[i][1]
-            block_end = silences[i + 1][0]
+            block_start = silences[i]["end_ms"]
+            block_end = silences[i + 1]["start_ms"]
             if block_end - block_start > 500:
                 blocks.append((block_start, block_end))
 
-        if total_ms - silences[-1][1] > 500:
-            blocks.append((silences[-1][1], total_ms))
+        if total_ms - silences[-1]["end_ms"] > 500:
+            blocks.append((silences[-1]["end_ms"], total_ms))
 
         return blocks
 
     # ══════════════════════════════════════════════════════════════
-    #   FULL AI PIPELINE
+    #   MAIN PIPELINE
     # ══════════════════════════════════════════════════════════════
 
     def _run_pipeline(self, filepath: str) -> tuple:
@@ -253,19 +316,36 @@ class PrayerProcessor:
         logger.info(f"=== PIPELINE START (duration: {total_ms/1000:.1f}s, AI: {'YES' if use_ai else 'NO'}) ===")
 
         if use_ai:
-            return self._run_ai_pipeline(filepath, total_ms)
+            return self._run_hybrid_pipeline(filepath, total_ms)
         else:
             return self._run_fallback_pipeline(filepath, total_ms)
 
-    def _run_ai_pipeline(self, filepath: str, total_ms: int) -> tuple:
+    def _run_hybrid_pipeline(self, filepath: str, total_ms: int) -> tuple:
         """
-        AI-powered pipeline using Groq Whisper.
-        Strategy: Transcribe the FULL audio, then use text analysis.
-        """
-        logger.info("=== PHASE 1: AI TRANSCRIPTION ===")
+        HYBRID pipeline: silence detection + AI text confirmation.
 
-        # For long recordings (> 25 min), process in chunks
-        # Groq accepts up to ~25MB files, so we chunk at 10-min intervals
+        Strategy:
+        1. Find ALL silences > 3s (structural skeleton)
+        2. Transcribe the audio with Whisper
+        3. For each silence gap, check if Takbeer text appears near it
+           - Silence + preceding/following Takbeer = Rakah boundary
+           - Silence without Takbeer = internal (Ruku/Sujud) — SKIP
+        4. Within each Rakah, use AI text to find exact Fatiha end
+        """
+        # === STEP 1: Find silences ===
+        logger.info("=== STEP 1: SILENCE DETECTION ===")
+        silences = self._detect_silences(filepath, min_dur=3.0, noise_db=-35)
+        if not silences:
+            silences = self._detect_silences(filepath, min_dur=2.5, noise_db=-30)
+        if not silences:
+            silences = self._detect_silences(filepath, min_dur=2.0, noise_db=-25)
+
+        for s in silences:
+            logger.info(f"  Silence: {s['start_ms']/1000:.1f}-{s['end_ms']/1000:.1f}s "
+                       f"(dur={s['dur_ms']/1000:.1f}s)")
+
+        # === STEP 2: AI TRANSCRIPTION ===
+        logger.info("=== STEP 2: AI TRANSCRIPTION ===")
         chunk_duration_ms = 10 * 60 * 1000  # 10 minutes
         all_segments = []
 
@@ -275,7 +355,6 @@ class PrayerProcessor:
 
             segments = self._transcribe_segment(filepath, chunk_start, chunk_end)
 
-            # Offset timestamps by chunk_start
             for seg in segments:
                 seg["start"] = seg.get("start", 0) + chunk_start / 1000.0
                 seg["end"] = seg.get("end", 0) + chunk_start / 1000.0
@@ -285,66 +364,104 @@ class PrayerProcessor:
             logger.warning("  AI transcription returned no segments, falling back...")
             return self._run_fallback_pipeline(filepath, total_ms)
 
-        logger.info(f"  Total AI segments: {len(all_segments)}")
+        logger.info(f"  Total segments: {len(all_segments)}")
 
-        # === PHASE 2: Find Takbeers in transcript ===
-        logger.info("=== PHASE 2: AI TAKBEER DETECTION ===")
-        takbeers = self._find_takbeers_in_transcript(all_segments)
-        logger.info(f"  Found {len(takbeers)} Takbeers in transcript")
-        for t in takbeers:
-            logger.info(f"    🔔 Takbeer at {t['start']:.1f}-{t['end']:.1f}s: {t['text'][:40]}")
+        # === STEP 3: CLASSIFY SILENCES using AI text ===
+        logger.info("=== STEP 3: HYBRID RAKAH DETECTION ===")
 
-        # === PHASE 3: Find Rakah boundaries ===
-        logger.info("=== PHASE 3: AI RAKAH MAPPING ===")
+        # Build a text timeline: for each second, what text is there?
+        rakah_boundaries = []  # List of (boundary_start_ms, boundary_end_ms)
 
-        # Build recitation blocks (between Takbeers)
-        rakahs = []
-        recitation_segments = []
+        for sil in silences:
+            sil_start_s = sil["start_ms"] / 1000.0
+            sil_end_s = sil["end_ms"] / 1000.0
+            sil_dur_s = sil["dur_ms"] / 1000.0
 
-        for seg in all_segments:
-            text = seg.get("text", "")
-            is_takbeer = any(m in text for m in TAKBEER_MARKERS)
+            # Look for Takbeer in segments near this silence (within 5s before/after)
+            has_takbeer_before = False
+            has_takbeer_after = False
+            has_internal_marker = False
 
-            if is_takbeer:
-                if recitation_segments:
-                    # Check if this is a real Rakah (recitation > 10s)
-                    rec_start = recitation_segments[0]["start"]
-                    rec_end = recitation_segments[-1]["end"]
-                    if rec_end - rec_start > 10.0:
-                        rakahs.append({
-                            "start_ms": int(rec_start * 1000),
-                            "end_ms": int(rec_end * 1000),
-                            "segments": recitation_segments
-                        })
-                        logger.info(f"  🔄 Rakah {len(rakahs)}: "
-                                   f"{rec_start:.1f}-{rec_end:.1f}s "
-                                   f"({rec_end - rec_start:.0f}s)")
-                    recitation_segments = []
+            for seg in all_segments:
+                seg_start = seg.get("start", 0)
+                seg_end = seg.get("end", 0)
+                cls = self._classify_segment_text(seg.get("text", ""))
+
+                # Check 5s window before silence
+                if seg_end >= sil_start_s - 5 and seg_end <= sil_start_s + 1:
+                    if cls == "takbeer":
+                        has_takbeer_before = True
+                    if cls == "internal":
+                        has_internal_marker = True
+
+                # Check 5s window after silence
+                if seg_start >= sil_end_s - 1 and seg_start <= sil_end_s + 5:
+                    if cls == "takbeer":
+                        has_takbeer_after = True
+                    if cls == "internal":
+                        has_internal_marker = True
+
+            # Decision logic:
+            # - Internal marker (Tasmi'/Tasbih) near silence = definitely NOT a boundary
+            # - Takbeer near silence = likely a boundary
+            # - Long silence (>8s) with Takbeer = very likely boundary
+            # - Very long silence (>15s) even without clear Takbeer = probable boundary (Tashahhud)
+            is_boundary = False
+
+            if has_internal_marker and not (has_takbeer_before or has_takbeer_after):
+                # This is Ruku/Sujud — NOT a boundary
+                logger.info(f"  Silence at {sil_start_s:.1f}s: INTERNAL (Ruku/Sujud)")
+            elif has_takbeer_before or has_takbeer_after:
+                if sil_dur_s >= 4.0:
+                    is_boundary = True
+                    logger.info(f"  Silence at {sil_start_s:.1f}s: ✅ RAKAH BOUNDARY "
+                               f"(Takbeer + {sil_dur_s:.1f}s silence)")
+                else:
+                    logger.info(f"  Silence at {sil_start_s:.1f}s: Short Takbeer gap ({sil_dur_s:.1f}s) — skip")
+            elif sil_dur_s >= 15.0:
+                is_boundary = True
+                logger.info(f"  Silence at {sil_start_s:.1f}s: ✅ LONG BOUNDARY "
+                           f"({sil_dur_s:.1f}s — likely Tashahhud/Salam)")
             else:
-                recitation_segments.append(seg)
+                logger.info(f"  Silence at {sil_start_s:.1f}s: Unknown ({sil_dur_s:.1f}s) — skip")
+
+            if is_boundary:
+                rakah_boundaries.append((sil["start_ms"], sil["end_ms"]))
+
+        # Build Rakahs from boundaries
+        rakahs = []
+        last_end = 0
+
+        for bnd_start, bnd_end in rakah_boundaries:
+            if bnd_start - last_end > 10000:  # Rakah must be > 10s
+                rakahs.append({
+                    "start_ms": last_end,
+                    "end_ms": bnd_start,
+                    "segments": [s for s in all_segments
+                                 if s["start"] >= last_end / 1000.0
+                                 and s["end"] <= bnd_start / 1000.0]
+                })
+            last_end = bnd_end
 
         # Last Rakah
-        if recitation_segments:
-            rec_start = recitation_segments[0]["start"]
-            rec_end = recitation_segments[-1]["end"]
-            if rec_end - rec_start > 10.0:
-                rakahs.append({
-                    "start_ms": int(rec_start * 1000),
-                    "end_ms": int(rec_end * 1000),
-                    "segments": recitation_segments
-                })
-                logger.info(f"  🔄 Rakah {len(rakahs)}: "
-                           f"{rec_start:.1f}-{rec_end:.1f}s "
-                           f"({rec_end - rec_start:.0f}s)")
+        if int(total_ms) - last_end > 10000:
+            rakahs.append({
+                "start_ms": last_end,
+                "end_ms": int(total_ms),
+                "segments": [s for s in all_segments
+                             if s["start"] >= last_end / 1000.0]
+            })
 
-        logger.info(f"  Total Rakahs: {len(rakahs)}")
+        logger.info(f"  Total Rakahs detected: {len(rakahs)}")
+        for i, r in enumerate(rakahs):
+            dur = (r["end_ms"] - r["start_ms"]) / 1000.0
+            logger.info(f"    Rak {i+1}: {r['start_ms']/1000:.1f}-{r['end_ms']/1000:.1f}s ({dur:.0f}s)")
 
         if not rakahs:
-            # Fallback: treat entire audio as one Rakah
             rakahs = [{"start_ms": 0, "end_ms": int(total_ms), "segments": all_segments}]
 
-        # === PHASE 4: AI FATIHA DETECTION ===
-        logger.info("=== PHASE 4: AI FATIHA DETECTION ===")
+        # === STEP 4: FATIHA DETECTION within each Rakah ===
+        logger.info("=== STEP 4: FATIHA DETECTION ===")
         all_fatiha = []
         all_surah = []
         all_full = []
@@ -352,32 +469,50 @@ class PrayerProcessor:
         for i, rakah in enumerate(rakahs):
             r_start = rakah["start_ms"]
             r_end = rakah["end_ms"]
+            r_dur = (r_end - r_start) / 1000.0
             all_full.append((r_start, r_end))
 
-            # Search for Fatiha end in this Rakah's segments
+            # Try AI-based Fatiha detection first
             fatiha_end_s = self._find_fatiha_end_in_transcript(rakah["segments"])
 
             if fatiha_end_s > 0:
                 fatiha_end_ms = int(fatiha_end_s * 1000)
-                # Add a small buffer after "ولا الضالين" for the pause
-                fatiha_end_ms = min(fatiha_end_ms + 2000, r_end)
 
-                all_fatiha.append((r_start, fatiha_end_ms))
-                if fatiha_end_ms < r_end:
-                    all_surah.append((fatiha_end_ms, r_end))
-                    logger.info(f"  📗 FATIHA (Rak {i+1}): {r_start/1000:.1f}-{fatiha_end_ms/1000:.1f}s")
-                    logger.info(f"  📖 SURAH  (Rak {i+1}): {fatiha_end_ms/1000:.1f}-{r_end/1000:.1f}s")
+                # Find the NEXT silence after Fatiha end marker (the pause between Fatiha and Surah)
+                # This is more accurate than a fixed 2s buffer
+                next_silence_end = fatiha_end_ms
+                for sil in silences:
+                    if sil["start_ms"] >= fatiha_end_ms - 500 and sil["start_ms"] <= fatiha_end_ms + 5000:
+                        next_silence_end = sil["end_ms"]
+                        logger.info(f"  Found pause after Fatiha at {sil['end_ms']/1000:.1f}s")
+                        break
+
+                if next_silence_end == fatiha_end_ms:
+                    # No silence found, add a small buffer
+                    next_silence_end = min(fatiha_end_ms + 1500, r_end)
+
+                all_fatiha.append((r_start, next_silence_end))
+                if next_silence_end < r_end - 5000:  # Surah must be > 5s
+                    all_surah.append((next_silence_end, r_end))
+                    logger.info(f"  📗 FATIHA (Rak {i+1}): {r_start/1000:.1f}-{next_silence_end/1000:.1f}s")
+                    logger.info(f"  📖 SURAH  (Rak {i+1}): {next_silence_end/1000:.1f}-{r_end/1000:.1f}s")
                 else:
-                    logger.info(f"  📗 Rak {i+1}: ALL FATIHA (short)")
+                    logger.info(f"  📗 Rak {i+1}: ALL FATIHA (very short surah)")
             else:
-                # No Fatiha end found — treat entire Rakah as Surah
-                total_s = (r_end - r_start) / 1000.0
-                if total_s < 60:
-                    logger.info(f"  📗 Rak {i+1}: Short ({total_s:.0f}s) → FATIHA only")
-                    all_fatiha.append((r_start, r_end))
+                # Fallback: use silence detection to find Fatiha boundary
+                fatiha_split = self._find_fatiha_split_ffmpeg(filepath, r_start, r_end)
+                if fatiha_split > 0:
+                    all_fatiha.append((r_start, fatiha_split))
+                    all_surah.append((fatiha_split, r_end))
+                    logger.info(f"  📗 FATIHA (Rak {i+1}) [fallback]: {r_start/1000:.1f}-{fatiha_split/1000:.1f}s")
+                    logger.info(f"  📖 SURAH  (Rak {i+1}) [fallback]: {fatiha_split/1000:.1f}-{r_end/1000:.1f}s")
                 else:
-                    logger.info(f"  📖 Rak {i+1}: No Fatiha marker found → ALL SURAH")
-                    all_surah.append((r_start, r_end))
+                    if r_dur < 60:
+                        logger.info(f"  📗 Rak {i+1}: Short ({r_dur:.0f}s) → FATIHA only")
+                        all_fatiha.append((r_start, r_end))
+                    else:
+                        logger.info(f"  📖 Rak {i+1}: No Fatiha marker → ALL SURAH")
+                        all_surah.append((r_start, r_end))
 
         return all_fatiha, all_surah, all_full
 
@@ -391,55 +526,102 @@ class PrayerProcessor:
         if not silences:
             silences = self._detect_silences(filepath, min_dur=2.5, noise_db=-25)
 
+        sil_tuples = [(s["start_ms"], s["end_ms"]) for s in silences]
         blocks = self._silences_to_blocks(silences, int(total_ms))
         logger.info(f"  Sound blocks: {len(blocks)}")
 
         if not blocks:
             return [], [], []
 
-        # Classify: long blocks = recitation, short = takbeer
-        rakahs = []
-        current_rakah = []
-        saw_short = False
+        # Estimate rakahs from duration
+        minutes = total_ms / 60000
+        if minutes < 5:
+            expected_rakahs = 1
+        elif minutes < 15:
+            expected_rakahs = 2
+        elif minutes < 30:
+            expected_rakahs = 4
+        elif minutes < 50:
+            expected_rakahs = 6
+        else:
+            expected_rakahs = max(1, int(minutes / 8))
 
-        for s, e in blocks:
-            dur = (e - s) / 1000.0
-            if dur < 5.0:
-                saw_short = True
-                logger.info(f"  🔔 Short block: {s/1000:.1f}-{e/1000:.1f}s ({dur:.1f}s)")
+        max_boundaries = expected_rakahs - 1
+        logger.info(f"  Expected {expected_rakahs} rakahs → looking for {max_boundaries} boundaries")
+
+        if max_boundaries <= 0 or not silences:
+            # Single rakah
+            all_full = [(0, int(total_ms))]
+            all_fatiha = []
+            all_surah = []
+
+            split = self._find_fatiha_split_ffmpeg(filepath, 0, int(total_ms))
+            if split > 0:
+                all_fatiha.append((0, split))
+                all_surah.append((split, int(total_ms)))
             else:
-                if saw_short and current_rakah:
-                    rakahs.append(current_rakah)
-                    logger.info(f"  🔄 Rakah {len(rakahs)}: {current_rakah[0][0]/1000:.1f}-{current_rakah[-1][1]/1000:.1f}s")
-                    current_rakah = []
-                current_rakah.append((s, e))
-                saw_short = False
-                logger.info(f"  📖 Recitation: {s/1000:.1f}-{e/1000:.1f}s ({dur:.1f}s)")
+                all_surah.append((0, int(total_ms)))
 
-        if current_rakah:
-            rakahs.append(current_rakah)
+            return all_fatiha, all_surah, all_full
 
-        logger.info(f"  Rakahs found: {len(rakahs)}")
+        # Select top N deepest/longest silences as boundaries
+        margin = 30000
+        candidates = [s for s in silences
+                      if s["start_ms"] > margin and s["end_ms"] < total_ms - margin]
 
-        # Split Fatiha/Surah using fine-grained silence detection
+        candidates.sort(key=lambda s: (s["dur_ms"], s.get("depth", 0)), reverse=True)
+
+        selected = []
+        for s in candidates:
+            if len(selected) >= max_boundaries:
+                break
+            mid = (s["start_ms"] + s["end_ms"]) / 2
+            too_close = any(abs(mid - (x["start_ms"] + x["end_ms"]) / 2) < 30000 for x in selected)
+            if not too_close:
+                selected.append(s)
+
+        selected.sort(key=lambda s: s["start_ms"])
+        logger.info(f"  Selected {len(selected)} boundaries")
+
+        # Build rakahs
         all_fatiha = []
         all_surah = []
         all_full = []
 
-        for i, rakah_blocks in enumerate(rakahs):
-            r_start = rakah_blocks[0][0]
-            r_end = rakah_blocks[-1][1]
+        last_end = 0
+        boundary_list = [(s["start_ms"], s["end_ms"]) for s in selected]
+
+        for bnd_s, bnd_e in boundary_list:
+            if bnd_s - last_end > 5000:
+                r_start = last_end
+                r_end = bnd_s
+                all_full.append((r_start, r_end))
+
+                split = self._find_fatiha_split_ffmpeg(filepath, r_start, r_end)
+                if split > 0:
+                    all_fatiha.append((r_start, split))
+                    all_surah.append((split, r_end))
+                else:
+                    r_dur = (r_end - r_start) / 1000.0
+                    if r_dur < 60:
+                        all_fatiha.append((r_start, r_end))
+                    else:
+                        all_surah.append((r_start, r_end))
+            last_end = bnd_e
+
+        # Last rakah
+        if int(total_ms) - last_end > 5000:
+            r_start = last_end
+            r_end = int(total_ms)
             all_full.append((r_start, r_end))
 
             split = self._find_fatiha_split_ffmpeg(filepath, r_start, r_end)
             if split > 0:
                 all_fatiha.append((r_start, split))
                 all_surah.append((split, r_end))
-                logger.info(f"  📗 FATIHA (Rak {i+1}): {r_start/1000:.1f}-{split/1000:.1f}s")
-                logger.info(f"  📖 SURAH  (Rak {i+1}): {split/1000:.1f}-{r_end/1000:.1f}s")
             else:
-                total_s = (r_end - r_start) / 1000.0
-                if total_s < 60:
+                r_dur = (r_end - r_start) / 1000.0
+                if r_dur < 60:
                     all_fatiha.append((r_start, r_end))
                 else:
                     all_surah.append((r_start, r_end))
@@ -457,7 +639,7 @@ class PrayerProcessor:
             "-ss", str(start_ms / 1000.0),
             "-i", filepath,
             "-t", str(dur_s),
-            "-af", "silencedetect=noise=-30dB:d=1.2",
+            "-af", "silencedetect=noise=-30dB:d=1.0",
             "-f", "null", "-"
         ]
         try:
@@ -469,17 +651,14 @@ class PrayerProcessor:
         starts = re.findall(r'silence_start:\s*([\d.]+)', stderr)
         ends = re.findall(r'silence_end:\s*([\d.]+)', stderr)
 
+        # Look for first silence gap after 15s and before 70s
+        # This is the pause between Fatiha and Surah
         for i in range(min(len(starts), len(ends))):
             sil_start = float(starts[i])
             sil_dur = float(ends[i]) - sil_start
-            if sil_start >= 18.0 and sil_dur >= 1.2:
-                return start_ms + int(sil_start * 1000)
-
-        for i in range(min(len(starts), len(ends))):
-            sil_start = float(starts[i])
-            sil_dur = float(ends[i]) - sil_start
-            if sil_start >= 25.0 and sil_dur >= 0.8:
-                return start_ms + int(sil_start * 1000)
+            if 15.0 <= sil_start <= 70.0 and sil_dur >= 0.8:
+                logger.info(f"  Fatiha split at {sil_start:.1f}s (silence {sil_dur:.1f}s)")
+                return start_ms + int(float(ends[i]) * 1000)
 
         return -1
 
@@ -606,10 +785,14 @@ class PrayerProcessor:
             path = os.path.join(output_dir, name)
 
             if len(parts) == 1:
+                if os.path.exists(path):
+                    os.remove(path)
                 os.rename(parts[0], path)
             else:
                 merged_path = self._concat_parts(parts)
                 if merged_path:
+                    if os.path.exists(path):
+                        os.remove(path)
                     os.rename(merged_path, path)
                 else:
                     return []

@@ -1,0 +1,20 @@
+============================================================
+TEST: Synthetic 2-Rakah Prayer Processing
+============================================================
+
+Generated: 95.2s (1.6min)
+
+--- Test 1: Merged recitation (should get 1 file with ~30s) ---
+Traceback (most recent call last):
+  File "c:\Users\A7med Abbas\.gemini\antigravity\scratch\prayer_bot\test_processor.py", line 137, in <module>
+    main()
+    ~~~~^^
+  File "c:\Users\A7med Abbas\.gemini\antigravity\scratch\prayer_bot\test_processor.py", line 79, in main
+    files = proc.process_recitation_only(test_file, "test", "output", merged=True)
+  File "c:\Users\A7med Abbas\.gemini\antigravity\scratch\prayer_bot\src\processor.py", line 681, in process_recitation_only
+    return self._build_output(filepath, keep, title, output_dir, merged, "╪¬┘ä╪º┘ê╪⌐")
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "c:\Users\A7med Abbas\.gemini\antigravity\scratch\prayer_bot\src\processor.py", line 788, in _build_output
+    os.rename(parts[0], path)
+    ~~~~~~~~~^^^^^^^^^^^^^^^^
+FileExistsError: [WinError 183] Cannot create a file when that file already exists: 'downloads\\seg_2440a522.mp3' -> 'output\\test_╪¬┘ä╪º┘ê╪⌐_2026-03-11.mp3'

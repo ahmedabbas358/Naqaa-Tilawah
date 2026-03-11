@@ -263,17 +263,17 @@ async def on_link(u: Update, c: ContextTypes.DEFAULT_TYPE):
         await u.message.reply_text(f"⏳ انتظر {wait} ثانية.")
         return
 
-    status = await u.message.reply_text("🔗 جاري التنزيل...")
+    status = await u.message.reply_text("🔗 جاري التنزيل من الرابط...")
     try:
         result = await asyncio.to_thread(download_audio_from_url, url)
     except Exception as e:
-        logger.error(f"Download: {e}")
-        await status.edit_text("❌ فشل التنزيل.")
+        logger.error(f"Download error: {e}", exc_info=True)
+        await status.edit_text(f"❌ *خطأ في التنزيل:*\n`{str(e)[:200]}`", parse_mode="Markdown")
         return
     if not result:
         await status.edit_text(
             "❌ *فشل تنزيل الرابط*\n\n"
-            "يوتيوب يحظر التنزيل من السيرفرات السحابية.\n\n"
+            "جميع طرق التنزيل فشلت.\n\n"
             "💡 *الحل البديل:*\n"
             "1️⃣ حمّل الملف الصوتي على جهازك\n"
             "2️⃣ أرسله مباشرة كملف للبوت\n\n"
