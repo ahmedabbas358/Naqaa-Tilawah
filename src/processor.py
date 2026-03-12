@@ -288,14 +288,23 @@ class PrayerProcessor:
 
         logger.info(f"  Found {len(fatiha_ends)} Fatiha instances")
 
-        # Find all Takbeer positions (الله + أكبر consecutive)
+        # Find all Takbeer positions (الله + أكبر consecutive or merged)
         takbeers = []  # list of {"start_ms": ms, "end_ms": ms}
-        for i in range(len(all_words) - 1):
-            if _is_takbeer_word1(all_words[i].get("word", "")):
-                if _is_takbeer_word2(all_words[i + 1].get("word", "")):
-                    t_start = int(all_words[i]["start"] * 1000)
-                    t_end = int(all_words[i + 1]["end"] * 1000)
-                    takbeers.append({"start_ms": t_start, "end_ms": t_end})
+        for i in range(len(all_words)):
+            w_text = normalize_arabic(all_words[i].get("word", ""))
+            
+            # Single-word takbeer (Whisper merged "الله أكبر" into one token)
+            if "الله" in w_text and "اكبر" in w_text:
+                t_start = int(all_words[i]["start"] * 1000)
+                t_end = int(all_words[i]["end"] * 1000)
+                takbeers.append({"start_ms": t_start, "end_ms": t_end})
+            # Two-word takbeer (الله + أكبر as separate words)
+            elif i < len(all_words) - 1:
+                if _is_takbeer_word1(all_words[i].get("word", "")):
+                    if _is_takbeer_word2(all_words[i + 1].get("word", "")):
+                        t_start = int(all_words[i]["start"] * 1000)
+                        t_end = int(all_words[i + 1]["end"] * 1000)
+                        takbeers.append({"start_ms": t_start, "end_ms": t_end})
 
         logger.info(f"  Found {len(takbeers)} Takbeers")
         for t in takbeers[:10]:
@@ -309,8 +318,10 @@ class PrayerProcessor:
         all_full = []
 
         for idx, fe in enumerate(fatiha_ends):
-            # Surah starts right after Amin (or after Fatiha end if no Amin)
-            surah_start_ms = fe["amin_end_ms"]
+            # Surah starts right after Amin (or Fatiha end)
+            # Subtract 300ms safety buffer to prevent eating into the start of the Surah recitation
+            # (Whisper word timestamps can be slightly late)
+            surah_start_ms = max(0, fe["amin_end_ms"] - 300)
 
             # Find the FIRST Takbeer after surah starts (this marks Ruku = end of Surah)
             surah_end_ms = int(total_ms)  # Default: until end
