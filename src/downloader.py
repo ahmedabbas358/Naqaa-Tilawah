@@ -219,76 +219,53 @@ def _download_ytdlp(url: str, safe_name: str) -> dict:
         "sleep_interval": 1,
     }
 
+    # Modern extractor args — avoid web clients to prevent 
+    # "The page needs to be reloaded." (PoWeb detection block)
     if _is_youtube(url):
-        # 1. Verify Node.js
-        try:
-            nodes_ver = subprocess.run(["node", "--version"], capture_output=True, text=True).stdout.strip()
-            logger.info(f"  Node.js detected: {nodes_ver}")
-        except Exception:
-            logger.warning("  Node.js NOT DETECTED! JS challenge solving might fail.")
-
-    def _get_ydl_opts(use_web: bool):
-        opts = ydl_opts.copy()
-        if _is_youtube(url):
-            if use_web and cookie_file:
-                clients = ["web", "tv", "ios", "android"]
-                skip = ["configs"]
-            else:
-                clients = ["tv", "ios", "android"]
-                skip = ["webpage", "configs", "js"]
-
-            ext_args = {
-                "youtube": {
-                    "player_client": clients,
-                    "player_skip": skip,
-                }
+        ext_args = {
+            "youtube": {
+                "player_client": ["tv", "ios", "android"],
+                "player_skip": ["webpage", "configs", "js"],
             }
-            if po_token:
-                ext_args["youtube"]["po_token"] = [f"web+{po_token}"]
-            opts["extractor_args"] = ext_args
-
+        }
+        
+        # If authenticated, we can use "web" safely but NOT "mweb".
         if cookie_file:
-            opts["cookiefile"] = cookie_file
-        return opts
+            ext_args["youtube"]["player_client"] = ["web", "tv", "ios", "android"]
+            ext_args["youtube"]["player_skip"] = ["configs"] # Allow webpage and js for auth
+
+        if po_token:
+            ext_args["youtube"]["po_token"] = [f"web+{po_token}"]
+            
+        ydl_opts["extractor_args"] = ext_args
+
+    if cookie_file:
+        ydl_opts["cookiefile"] = cookie_file
 
     try:
-        # Strategy 2.1: Try with Web client (authenticated)
-        try:
-            with yt_dlp.YoutubeDL(_get_ydl_opts(use_web=True)) as ydl:
-                logger.info(f"  yt-dlp: trying authenticated download (web)...")
-                info = ydl.extract_info(url, download=True)
-                title = info.get("title", "تسجيل صلاة")
-                
-                for ext in ("mp3", "m4a", "wav", "webm", "opus", "ogg"):
-                    p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
-                    if os.path.exists(p) and os.path.getsize(p) > 10240:
-                        return {"path": p, "title": title}
-        except Exception as e:
-            err_msg = str(e)
-            logger.warning(f"  yt-dlp (web) failed: {err_msg[:100]}...")
-            
-            # If blocked by PoWeb reload challenge, try NON-WEB clients immediately
-            if "The page needs to be reloaded" in err_msg or "Challenge solving failed" in err_msg:
-                logger.info("  ⚠️ PoWeb challenge detected! Retrying with TV/Mobile clients only...")
-                try:
-                    with yt_dlp.YoutubeDL(_get_ydl_opts(use_web=False)) as ydl:
-                        info = ydl.extract_info(url, download=True)
-                        title = info.get("title", "تسجيل صلاة")
-                        for ext in ("mp3", "m4a", "wav", "webm", "opus", "ogg"):
-                            p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
-                            if os.path.exists(p) and os.path.getsize(p) > 10240:
-                                return {"path": p, "title": title}
-                except Exception as e2:
-                    logger.warning(f"  yt-dlp (no-web) also failed: {e2}")
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            logger.info(f"  yt-dlp: downloading {url[:60]}...")
+            info = ydl.extract_info(url, download=True)
+            title = info.get("title", "تسجيل صلاة")
 
-        return None
+            # Find the output file
+            for ext in ("mp3", "m4a", "wav", "webm", "opus", "ogg"):
+                p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
+                if os.path.exists(p) and os.path.getsize(p) > 10240:
+                    sz = os.path.getsize(p) / 1048576
+                    logger.info(f"  ✅ yt-dlp OK: {title} ({sz:.1f} MB)")
+                    return {"path": p, "title": title}
 
+    except Exception as e:
+        logger.warning(f"  yt-dlp failed: {e}")
     finally:
         if cookie_file and os.path.exists(cookie_file):
             try:
                 os.remove(cookie_file)
             except OSError:
                 pass
+
+    return None
 
 
 # ═══════════════════════════════════════

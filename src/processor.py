@@ -213,15 +213,8 @@ class PrayerProcessor:
 
     def _find_nearest_silence(self, filepath: str, target_ms: int,
                               search_window_ms: int = 4000,
-                              min_dur: float = 0.3, noise_db: int = -30,
-                              mode: str = "end") -> dict:
-        """
-        Find the silence gap closest to the AI target with directional biasing.
-        
-        Modes:
-        - "end": For segment STARTS. Finds silence that ENDS closest to target.
-        - "start": For segment ENDS. Finds silence that STARTS closest to target.
-        """
+                              min_dur: float = 0.4, noise_db: int = -30) -> dict:
+        """Find the silence gap closest to the AI target within a time window."""
         s_s = max(0, (target_ms - search_window_ms) / 1000.0)
         dur_s = (search_window_ms * 2) / 1000.0
 
@@ -244,23 +237,21 @@ class PrayerProcessor:
                 sil_start = int((s_s + float(starts[i])) * 1000)
                 sil_end = int((s_s + float(ends[i])) * 1000)
                 
-                # Biasing: 
-                # If mode is "end" (Start of clip), we prefer silences that end BEFORE target
-                # If mode is "start" (End of clip), we prefer silences that start AFTER target
-                anchor = sil_end if mode == "end" else sil_start
-                dist = abs(anchor - target_ms)
+                # Center-based distance check to find the 'nearest' gap
+                sil_mid = (sil_start + sil_end) / 2
+                dist = abs(sil_mid - target_ms)
                 
-                # Penalize "wrong side" slightly to prefer clean gaps
-                if mode == "end" and sil_end > target_ms + 200: dist += 500
-                if mode == "start" and sil_start < target_ms - 200: dist += 500
-
                 if dist < min_dist:
                     min_dist = dist
-                    best_silence = {"start_ms": sil_start, "end_ms": sil_end, "dur_ms": sil_end - sil_start}
+                    best_silence = {
+                        "start_ms": sil_start,
+                        "end_ms": sil_end,
+                        "dur_ms": sil_end - sil_start,
+                        "mid_ms": int(sil_mid)
+                    }
             
             return best_silence
-        except Exception as e:
-            logger.warning(f"  Acoustic Snap failed: {e}")
+        except Exception:
             return None
 
     # ══════════════════════════════════════════════════════════════
@@ -370,58 +361,62 @@ class PrayerProcessor:
         all_full = []
 
         for idx, fe in enumerate(fatiha_ends):
-            # ACOUSTIC SNAP: Surah Start
-            silence = self._find_nearest_silence(filepath, ai_surah_start, search_window_ms=4000, mode="end")
+            ai_surah_start = fe["amin_end_ms"]
+
+            # ACOUSTIC SNAP: Find actual physical silence near the AI Amin timestamp
+            # We snap to the END of the silence gap to start the Surah
+            silence = self._find_nearest_silence(filepath, ai_surah_start, search_window_ms=3000, min_dur=0.3)
             if silence:
-                surah_start_ms = silence["end_ms"] + 30
-                logger.info(f"  🎙️ Surah start snap: {ai_surah_start/1000:.1f}s -> {surah_start_ms/1000:.1f}s")
+                surah_start_ms = silence["end_ms"]
+                logger.info(f"  🎙️ Acoustic Sync (Surah Start): {ai_surah_start/1000:.1f}s -> {surah_start_ms/1000:.1f}s")
             else:
                 surah_start_ms = max(0, ai_surah_start - 300)
 
-            # ACOUSTIC SNAP: Surah End
+            # Find the FIRST Takbeer after surah starts (this marks Ruku = end of Surah)
             surah_end_ms = int(total_ms)
             for t in takbeers:
                 if t["start_ms"] > surah_start_ms + 2000:
                     ai_surah_end = t["start_ms"]
-                    silence = self._find_nearest_silence(filepath, ai_surah_end, search_window_ms=3500, mode="start")
+                    # We snap to the START of the silence gap to end the Surah (before Takbeer)
+                    silence = self._find_nearest_silence(filepath, ai_surah_end, search_window_ms=2500, min_dur=0.3)
                     if silence:
-                        surah_end_ms = max(surah_start_ms + 500, silence["start_ms"] - 30)
-                        logger.info(f"  🎙️ Surah end snap: {ai_surah_end/1000:.1f}s -> {surah_end_ms/1000:.1f}s")
+                        surah_end_ms = silence["start_ms"]
+                        logger.info(f"  🎙️ Acoustic Sync (Surah End): {ai_surah_end/1000:.1f}s -> {surah_end_ms/1000:.1f}s")
                     else:
                         surah_end_ms = max(surah_start_ms + 1000, ai_surah_end - 200)
                     break
 
-            # ACOUSTIC SNAP: Fatiha Start
+            # Find Fatiha start (after the standing Takbeer)
             fatiha_start_ms = 0
             if idx > 0:
                 prev_surah_end = all_surah[idx - 1][1] if all_surah else 0
                 fatiha_start_ms = prev_surah_end
+                
                 for t in reversed(takbeers):
                     if t["end_ms"] < fe["fatiha_end_ms"] and t["end_ms"] > prev_surah_end:
                         ai_fatiha_start = t["end_ms"]
-                        silence = self._find_nearest_silence(filepath, ai_fatiha_start, search_window_ms=3000, mode="end")
+                        # We snap to the END of the silence gap after the Takbeer
+                        silence = self._find_nearest_silence(filepath, ai_fatiha_start, search_window_ms=2500, min_dur=0.3)
                         if silence:
-                            fatiha_start_ms = silence["end_ms"] + 30
-                            logger.info(f"  🎙️ Fatiha start snap: {ai_fatiha_start/1000:.1f}s -> {fatiha_start_ms/1000:.1f}s")
+                            fatiha_start_ms = silence["end_ms"]
+                            logger.info(f"  🎙️ Acoustic Sync (Fatiha Start): {ai_fatiha_start/1000:.1f}s -> {fatiha_start_ms/1000:.1f}s")
                         else:
                             fatiha_start_ms = ai_fatiha_start + 100
                         break
 
-            # ACOUSTIC SNAP: Fatiha End (Independently snapped for zero-bleed)
-            ai_fatiha_end = fe["fatiha_end_ms"]
-            silence = self._find_nearest_silence(filepath, ai_fatiha_end, search_window_ms=3000, mode="start")
-            if silence:
-                actual_fatiha_end = max(fatiha_start_ms + 500, silence["start_ms"] - 30)
-                logger.info(f"  🎙️ Fatiha end snap: {ai_fatiha_end/1000:.1f}s -> {actual_fatiha_end/1000:.1f}s")
-            else:
-                actual_fatiha_end = surah_start_ms
+            # Ensure minimum durations and sanity checks
+            if surah_end_ms <= surah_start_ms:
+                surah_end_ms = min(surah_start_ms + 15000, int(total_ms))
 
-            all_fatiha.append((fatiha_start_ms, actual_fatiha_end))
+            all_fatiha.append((fatiha_start_ms, surah_start_ms))
             all_surah.append((surah_start_ms, surah_end_ms))
             all_full.append((fatiha_start_ms, surah_end_ms))
 
-            logger.info(f"  📗 FATIHA Rak {idx+1}: {fatiha_start_ms/1000:.1f}-{actual_fatiha_end/1000:.1f}s")
-            logger.info(f"  📖 SURAH  Rak {idx+1}: {surah_start_ms/1000:.1f}-{surah_end_ms/1000:.1f}s")
+
+            logger.info(f"  📗 FATIHA (Rak {idx+1}): {fatiha_start_ms/1000:.1f}-{surah_start_ms/1000:.1f}s "
+                        f"({(surah_start_ms-fatiha_start_ms)/1000:.0f}s)")
+            logger.info(f"  📖 SURAH  (Rak {idx+1}): {surah_start_ms/1000:.1f}-{surah_end_ms/1000:.1f}s "
+                        f"({(surah_end_ms-surah_start_ms)/1000:.0f}s)")
 
         logger.info(f"=== RESULT: {len(all_fatiha)} Fatiha, {len(all_surah)} Surah, {len(all_full)} Full ===")
         return all_fatiha, all_surah, all_full
