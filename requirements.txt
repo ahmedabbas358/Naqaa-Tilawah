@@ -1,7 +1,7 @@
 python-telegram-bot[ext]==21.*
 python-dotenv
 pydub
-yt-dlp>=2025.2.19
+yt-dlp[default]>=2025.3.10
 requests
 pytubefix
 nodejs-wheel-binaries
