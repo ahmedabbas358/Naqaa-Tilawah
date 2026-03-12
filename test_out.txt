@@ -1,0 +1,24 @@
+============================================================
+TEST: Synthetic 2-Rakah Prayer Processing
+============================================================
+
+Generated: 95.2s (1.6min)
+
+--- Test 1: Merged recitation (should get 1 file with ~30s) ---
+  Files: 1
+  test_تلاوة_2026-03-11.mp3: 65.0s
+  ✅ Got 1 file(s), duration 65.0s
+
+--- Test 2: Separate recitations (should get 2 files) ---
+  Files: 1
+  test_تلاوة_1_2026-03-11.mp3: 65.0s
+  ✅ Got 1 file(s)
+
+--- Test 3: Split rakahs (should get 2 rakah files) ---
+  Files: 1
+  test_الركعة_1_2026-03-11.mp3: 65.0s
+  ✅ Got 1 file(s)
+
+============================================================
+DONE
+============================================================

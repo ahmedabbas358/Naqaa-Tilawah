@@ -1,0 +1,26 @@
+INFO: === PIPELINE START (duration: 95.2s, AI: NO) ===
+INFO: === FALLBACK: ffmpeg silencedetect pipeline ===
+INFO:   silencedetect: 5 silences (>3.0s, <-35dB)
+INFO:   Expected 2 rakahs \u2192 looking for 1 boundaries
+INFO:   Selected 1 boundaries
+INFO:   Fatiha split at 25.0s (silence 5.0s)
+INFO:   Fatiha split at 17.6s (silence 1.2s)
+============================================================
+TEST: Synthetic 2-Rakah Prayer Processing
+============================================================
+
+Generated: 95.2s (1.6min)
+
+--- Test 1: Merged recitation (should get 1 file with ~30s) ---
+  Files: 1
+Traceback (most recent call last):
+  File "C:\Users\A7med Abbas\.gemini\antigravity\scratch\prayer_bot\test_processor.py", line 139, in <module>
+    main()
+    ~~~~^^
+  File "C:\Users\A7med Abbas\.gemini\antigravity\scratch\prayer_bot\test_processor.py", line 85, in main
+    print(f"  {os.path.basename(f)}: {len(a)/1000:.1f}s")
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\A7med Abbas\AppData\Local\Programs\Python\Python313\Lib\encodings\cp1252.py", line 19, in encode
+    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
+           ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+UnicodeEncodeError: 'charmap' codec can't encode characters in position 7-11: character maps to <undefined>

@@ -237,18 +237,11 @@ class PrayerProcessor:
                 sil_start = int((s_s + float(starts[i])) * 1000)
                 sil_end = int((s_s + float(ends[i])) * 1000)
                 
-                # Center-based distance check to find the 'nearest' gap
-                sil_mid = (sil_start + sil_end) / 2
-                dist = abs(sil_mid - target_ms)
-                
+                # Check distance from the silence end to our target
+                dist = abs(sil_end - target_ms)
                 if dist < min_dist:
                     min_dist = dist
-                    best_silence = {
-                        "start_ms": sil_start,
-                        "end_ms": sil_end,
-                        "dur_ms": sil_end - sil_start,
-                        "mid_ms": int(sil_mid)
-                    }
+                    best_silence = {"start_ms": sil_start, "end_ms": sil_end, "dur_ms": sil_end - sil_start}
             
             return best_silence
         except Exception:
@@ -364,54 +357,63 @@ class PrayerProcessor:
             ai_surah_start = fe["amin_end_ms"]
 
             # ACOUSTIC SNAP: Find actual physical silence near the AI Amin timestamp
-            # We snap to the END of the silence gap to start the Surah
-            silence = self._find_nearest_silence(filepath, ai_surah_start, search_window_ms=3000, min_dur=0.3)
+            # This prevents cutting into the recitation if the AI timestamp is slightly off
+            silence = self._find_nearest_silence(filepath, ai_surah_start, search_window_ms=4000, min_dur=0.4)
             if silence:
                 surah_start_ms = silence["end_ms"]
-                logger.info(f"  🎙️ Acoustic Sync (Surah Start): {ai_surah_start/1000:.1f}s -> {surah_start_ms/1000:.1f}s")
+                logger.info(f"  🎙️ Acoustic sync: adjusted surah start {ai_surah_start/1000:.1f}s -> {surah_start_ms/1000:.1f}s")
             else:
                 surah_start_ms = max(0, ai_surah_start - 300)
 
             # Find the FIRST Takbeer after surah starts (this marks Ruku = end of Surah)
-            surah_end_ms = int(total_ms)
+            surah_end_ms = int(total_ms)  # Default: until end
             for t in takbeers:
-                if t["start_ms"] > surah_start_ms + 2000:
+                if t["start_ms"] > surah_start_ms + 2000:  # At least 2s after surah starts
                     ai_surah_end = t["start_ms"]
-                    # We snap to the START of the silence gap to end the Surah (before Takbeer)
-                    silence = self._find_nearest_silence(filepath, ai_surah_end, search_window_ms=2500, min_dur=0.3)
+                    silence = self._find_nearest_silence(filepath, ai_surah_end, search_window_ms=3000, min_dur=0.4)
                     if silence:
                         surah_end_ms = silence["start_ms"]
-                        logger.info(f"  🎙️ Acoustic Sync (Surah End): {ai_surah_end/1000:.1f}s -> {surah_end_ms/1000:.1f}s")
+                        logger.info(f"  🎙️ Acoustic sync: adjusted surah end {ai_surah_end/1000:.1f}s -> {surah_end_ms/1000:.1f}s")
                     else:
                         surah_end_ms = max(surah_start_ms + 1000, ai_surah_end - 200)
+                        
+                    logger.info(f"  🔔 Rak {idx+1} Surah ends near Takbeer")
                     break
 
-            # Find Fatiha start (after the standing Takbeer)
+            # If next Fatiha exists, don't go past it
+            if idx < len(fatiha_ends) - 1:
+                next_fatiha_approx = fatiha_ends[idx + 1]["fatiha_end_ms"] - 40000  # ~40s before next fatiha end
+                if surah_end_ms > next_fatiha_approx and next_fatiha_approx > surah_start_ms:
+                    surah_end_ms = next_fatiha_approx
+
+            # Find Fatiha start (scan backward from Fatiha end word)
             fatiha_start_ms = 0
             if idx > 0:
+                # After previous surah end
                 prev_surah_end = all_surah[idx - 1][1] if all_surah else 0
                 fatiha_start_ms = prev_surah_end
                 
+                # Find the last Takbeer before this Fatiha (the Qiyam Takbeer)
                 for t in reversed(takbeers):
                     if t["end_ms"] < fe["fatiha_end_ms"] and t["end_ms"] > prev_surah_end:
                         ai_fatiha_start = t["end_ms"]
-                        # We snap to the END of the silence gap after the Takbeer
-                        silence = self._find_nearest_silence(filepath, ai_fatiha_start, search_window_ms=2500, min_dur=0.3)
+                        silence = self._find_nearest_silence(filepath, ai_fatiha_start, search_window_ms=3000, min_dur=0.4)
                         if silence:
                             fatiha_start_ms = silence["end_ms"]
-                            logger.info(f"  🎙️ Acoustic Sync (Fatiha Start): {ai_fatiha_start/1000:.1f}s -> {fatiha_start_ms/1000:.1f}s")
+                            logger.info(f"  🎙️ Acoustic sync: adjusted fatiha start {ai_fatiha_start/1000:.1f}s -> {fatiha_start_ms/1000:.1f}s")
                         else:
                             fatiha_start_ms = ai_fatiha_start + 100
+                            
+                        logger.info(f"  📗 Rak {idx+1} Fatiha starts near Takbeer")
                         break
 
-            # Ensure minimum durations and sanity checks
-            if surah_end_ms <= surah_start_ms:
-                surah_end_ms = min(surah_start_ms + 15000, int(total_ms))
+            # Ensure minimum durations
+            if surah_end_ms - surah_start_ms < 3000:
+                surah_end_ms = min(surah_start_ms + 10000, int(total_ms))
 
             all_fatiha.append((fatiha_start_ms, surah_start_ms))
             all_surah.append((surah_start_ms, surah_end_ms))
             all_full.append((fatiha_start_ms, surah_end_ms))
-
 
             logger.info(f"  📗 FATIHA (Rak {idx+1}): {fatiha_start_ms/1000:.1f}-{surah_start_ms/1000:.1f}s "
                         f"({(surah_start_ms-fatiha_start_ms)/1000:.0f}s)")
