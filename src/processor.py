@@ -171,17 +171,32 @@ class PrayerProcessor:
     # ══════════════════════════════════════════════════════════════
 
     def _find_fatiha_end_in_transcript(self, segments: list) -> float:
-        """Find the timestamp where Fatiha ends in transcript segments."""
-        for seg in segments:
+        """Find the timestamp where Fatiha ends (including Amin if present)."""
+        for i, seg in enumerate(segments):
             text = seg.get("text", "")
             end_time = seg.get("end", 0)
             norm_text = normalize_arabic(text)
 
+            is_fatiha_end = False
             for marker in FATIHA_END_MARKERS:
-                norm_marker = normalize_arabic(marker)
-                if norm_marker in norm_text:
-                    logger.info(f"  🎯 Found Fatiha end '{marker}' at {end_time:.1f}s")
-                    return end_time
+                if normalize_arabic(marker) in norm_text:
+                    is_fatiha_end = True
+                    break
+                    
+            if is_fatiha_end:
+                logger.info(f"  🎯 Found Fatiha end verse at {end_time:.1f}s")
+                final_end_time = end_time
+                
+                # Look ahead a few segments for "Amin"
+                for j in range(i, min(len(segments), i + 4)):
+                    ahead_text = normalize_arabic(segments[j].get("text", ""))
+                    words = ahead_text.split()
+                    if any("امين" in w for w in words):
+                        final_end_time = segments[j].get("end", 0)
+                        logger.info(f"  🎯 Found 'Amin' at {final_end_time:.1f}s")
+                        break
+                        
+                return final_end_time
 
         return -1
 
@@ -414,17 +429,17 @@ class PrayerProcessor:
                     is_boundary = True
                     # Find exact Takbeer boundaries to trim them out of the audio
                     if has_takbeer_before:
-                        # Cut right AFTER the preceding Takbeer
+                        # Cut right BEFORE the preceding Takbeer so it's EXCLUDED from the first rakah
                         for seg in all_segments:
                             if seg.get("end", 0) >= sil_start_s - 5 and seg.get("end", 0) <= sil_start_s + 1:
                                 if self._classify_segment_text(seg.get("text", "")) == "takbeer":
-                                    cut_start = int(seg.get("end", 0) * 1000)
+                                    cut_start = int(seg.get("start", 0) * 1000)
                     if has_takbeer_after:
-                        # Cut right BEFORE the trailing Takbeer
+                        # Cut right AFTER the trailing Takbeer so it's EXCLUDED from the next rakah
                         for seg in all_segments:
                             if seg.get("start", 0) >= sil_end_s - 1 and seg.get("start", 0) <= sil_end_s + 5:
                                 if self._classify_segment_text(seg.get("text", "")) == "takbeer":
-                                    cut_end = int(seg.get("start", 0) * 1000)
+                                    cut_end = int(seg.get("end", 0) * 1000)
 
                     logger.info(f"  Silence at {sil_start_s:.1f}s: ✅ RAKAH BOUNDARY "
                                f"(Takbeer + {sil_dur_s:.1f}s silence) | Trimmed: {cut_start/1000:.1f}s-{cut_end/1000:.1f}s")
@@ -545,18 +560,17 @@ class PrayerProcessor:
         if not blocks:
             return [], [], []
 
-        # Estimate rakahs from duration
+        # Estimate rakahs from duration (A typical rakah is 1-3 minutes)
         minutes = total_ms / 60000
-        if minutes < 5:
+        if minutes < 1.5:
             expected_rakahs = 1
-        elif minutes < 15:
+        elif minutes < 4.0:
+            # 2 to 3 mins is typically a 2-rakah prayer (e.g Fajr or short recording)
             expected_rakahs = 2
-        elif minutes < 30:
+        elif minutes < 10.0:
             expected_rakahs = 4
-        elif minutes < 50:
-            expected_rakahs = 6
         else:
-            expected_rakahs = max(1, int(minutes / 8))
+            expected_rakahs = max(1, int(minutes / 2.5))
 
         max_boundaries = expected_rakahs - 1
         logger.info(f"  Expected {expected_rakahs} rakahs → looking for {max_boundaries} boundaries")
@@ -577,7 +591,8 @@ class PrayerProcessor:
             return all_fatiha, all_surah, all_full
 
         # Select top N deepest/longest silences as boundaries
-        margin = 30000
+        # Margin is how close to the edges we allow a boundary (e.g 10s minimum)
+        margin = 10000
         candidates = [s for s in silences
                       if s["start_ms"] > margin and s["end_ms"] < total_ms - margin]
 
@@ -734,8 +749,8 @@ class PrayerProcessor:
     # ══════════════════════════════════════════════════════════════
 
     def _trim_segment(self, filepath: str, start_ms: int, end_ms: int) -> str:
-        trim_s = max(0, start_ms + EDGE_TRIM_MS)
-        trim_e = max(end_ms - EDGE_TRIM_MS, trim_s + 500)
+        trim_s = max(0, start_ms)
+        trim_e = max(end_ms, trim_s + 500)
 
         start_s = trim_s / 1000.0
         dur_s = (trim_e - trim_s) / 1000.0
