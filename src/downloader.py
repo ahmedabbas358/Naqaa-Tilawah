@@ -228,6 +228,13 @@ def _download_ytdlp(url: str, safe_name: str) -> dict:
                 "player_skip": ["webpage", "configs", "js"],
             }
         }
+        
+        # If authenticated, the web clients actually work and don't get the PoWeb reload error
+        # In fact, ios and android clients don't support cookies natively in yt-dlp.
+        if cookie_file:
+            ext_args["youtube"]["player_client"] = ["mweb", "web", "tv", "ios", "android"]
+            ext_args["youtube"]["player_skip"] = ["configs"] # Allow webpage and js for auth
+
         if po_token:
             ext_args["youtube"]["po_token"] = [f"web+{po_token}", f"mweb+{po_token}"]
         ydl_opts["extractor_args"] = ext_args
