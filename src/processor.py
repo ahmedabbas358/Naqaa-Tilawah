@@ -44,12 +44,18 @@ FATIHA_START_MARKERS = [
     "الحمد لله رب العالمين",
 ]
 
-# Fatiha END markers (last verse = "ولا الضالين")
+# Fatiha END markers (last verse)
 FATIHA_END_MARKERS = [
     "ولا الضالين",
     "ولضالين",
     "غير المغضوب عليهم ولا الضالين",
     "الضالين",
+    "والضالين",
+    "ولا الظالين",
+    "ولظالين",
+    "غير المغضوب عليهم ولا الظالين",
+    "الظالين",
+    "والظالين",
 ]
 
 # ONLY real Takbeer — NOT "سمع الله لمن حمده" (that's Tasmi', happens WITHIN a Rakah)
@@ -203,7 +209,8 @@ class PrayerProcessor:
     def _classify_segment_text(self, text: str) -> str:
         """
         Classify a transcript segment's text.
-        Returns: 'takbeer', 'internal', 'fatiha_start', 'fatiha_end', or 'recitation'
+        Returns: 'takbeer_clean', 'takbeer_start', 'takbeer_end', 'takbeer_embedded', 
+                 'internal', 'fatiha_start', 'fatiha_end', or 'recitation'
         """
         norm = normalize_arabic(text)
 
@@ -211,10 +218,15 @@ class PrayerProcessor:
         for marker in TAKBEER_MARKERS:
             nm = normalize_arabic(marker)
             if nm in norm:
-                # Make sure it's primarily a takbeer (short text)
-                # If the segment has lots of other text, it's recitation containing the phrase
-                if len(norm.strip()) < 30:
-                    return "takbeer"
+                words = norm.split()
+                if len(words) <= 6:
+                    return "takbeer_clean"
+                elif norm.endswith(nm) or norm.endswith(nm + " "):
+                    return "takbeer_end"
+                elif norm.startswith(nm) or norm.startswith(" " + nm):
+                    return "takbeer_start"
+                else:
+                    return "takbeer_embedded"
 
         # Check internal prayer markers (Tasmi', Tasbih)
         for marker in INTERNAL_MARKERS:
@@ -404,9 +416,22 @@ class PrayerProcessor:
             next_takbeer_ms = 0
             for seg in all_segments:
                 s_ms = int(seg.get("start", 0) * 1000)
-                if s_ms > surah_start and self._classify_segment_text(seg.get("text", "")) == "takbeer":
-                    next_takbeer_ms = s_ms
-                    break
+                e_ms = int(seg.get("end", 0) * 1000)
+                
+                if s_ms >= surah_start - 1000: # allow slight overlap
+                    cls = self._classify_segment_text(seg.get("text", ""))
+                    if cls.startswith("takbeer"):
+                        if cls in ["takbeer_end", "takbeer_embedded"]:
+                            # The takbeer is at the END of a recitation sentence (Whisper merged them)
+                            # E.g. "ولم يكن له كفوا أحد الله أكبر"
+                            # We must trim right before the appended Takbeer (roughly 1.5s before end)
+                            next_takbeer_ms = max(s_ms, e_ms - 1500)
+                        else:
+                            # It's a clean take or at the start ("الله أكبر سبحان ربي العظيم")
+                            next_takbeer_ms = s_ms
+                        
+                        logger.info(f"  🔍 Found Ruku Takbeer ({cls}) at {next_takbeer_ms/1000:.1f}s")
+                        break
                     
             if next_takbeer_ms > 0:
                 surah_end = next_takbeer_ms
@@ -432,7 +457,7 @@ class PrayerProcessor:
                 e_ms = int(seg.get("end", 0) * 1000)
                 if e_ms <= f["end_ms"] and s_ms >= prev_surah_end:
                     cls = self._classify_segment_text(seg.get("text", ""))
-                    if cls == "takbeer" or cls == "internal":
+                    if cls.startswith("takbeer") or cls == "internal":
                         fatiha_start = e_ms # Stop scanning back at the Takbeer that starts the rakah
                         break
                     if cls == "fatiha_start":
