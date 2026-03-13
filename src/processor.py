@@ -25,6 +25,10 @@ import glob
 import json
 import subprocess
 from datetime import datetime
+import onnxruntime
+import soundfile as sf
+import numpy as np
+import urllib.request
 from config import QUALITY_PRESETS, DOWNLOADS_DIR
 
 logger = logging.getLogger(__name__)
@@ -166,6 +170,122 @@ class PrayerProcessor:
         finally:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
+
+    # ══════════════════════════════════════════════════════════════
+    #   SILERO VAD — Millisecond-accurate voice activity detection
+    # ══════════════════════════════════════════════════════════════
+
+    def _detect_speech_vad(self, filepath: str) -> list:
+        """
+        Uses Silero VAD (ONNX) to find exact speech boundaries.
+        Returns: [{"start_ms": 1200, "end_ms": 4500}, ...]
+        """
+        vad_model_path = os.path.join(DOWNLOADS_DIR, "silero_vad.onnx")
+        if not os.path.exists(vad_model_path):
+            logger.info("  Downloading Silero VAD model...")
+            url = "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
+            try:
+                urllib.request.urlretrieve(url, vad_model_path)
+            except Exception as e:
+                logger.error(f"  Failed to download VAD model: {e}")
+                return []
+
+        # Convert to 16kHz mono WAV for VAD
+        wav_path = os.path.join(DOWNLOADS_DIR, f"vad_{uuid.uuid4().hex[:8]}.wav")
+        try:
+            subprocess.run([
+                "ffmpeg", "-hide_banner", "-y", "-i", filepath,
+                "-ar", "16000", "-ac", "1", "-f", "wav", wav_path
+            ], capture_output=True, check=True)
+            
+            data, samplerate = sf.read(wav_path)
+        except Exception as e:
+            logger.error(f"  VAD audio conversion failed: {e}")
+            if os.path.exists(wav_path): os.remove(wav_path)
+            return []
+
+        # Initialize ONNX Runtime
+        opts = onnxruntime.SessionOptions()
+        opts.log_severity_level = 4
+        sess = onnxruntime.InferenceSession(vad_model_path, providers=['CPUExecutionProvider'])
+        
+        # VAD Parameters
+        window_size_samples = 512 # 32ms window
+        threshold = 0.5
+        min_silence_duration_ms = 400
+        min_speech_duration_ms = 250
+        
+        min_silence_samples = min_silence_duration_ms * (samplerate / 1000)
+        min_speech_samples = min_speech_duration_ms * (samplerate / 1000)
+
+        # Loop through audio chunks
+        h = np.zeros((2, 1, 64), dtype=np.float32)
+        c = np.zeros((2, 1, 64), dtype=np.float32)
+
+        speech_segments = []
+        triggered = False
+        start_samples = 0
+        end_samples = 0
+
+        logger.info(f"  Analyzing VAD for {len(data)/samplerate:.1f}s of audio...")
+
+        for i in range(0, len(data) - window_size_samples, window_size_samples):
+            chunk = data[i: i + window_size_samples]
+            if len(chunk) < window_size_samples:
+                break
+                
+            ort_inputs = {
+                'input': np.expand_dims(chunk, axis=0).astype(np.float32),
+                'sr': np.array(samplerate, dtype=np.int64),
+                'h': h,
+                'c': c
+            }
+            ort_outs = sess.run(None, ort_inputs)
+            prob = ort_outs[0][0][0]
+            h, c = ort_outs[1], ort_outs[2]
+
+            if prob >= threshold and not triggered:
+                start_samples = i
+                triggered = True
+            elif prob < threshold - 0.15 and triggered:
+                end_samples = i
+                
+                if end_samples - start_samples > min_speech_samples:
+                    # Found a valid speech segment
+                    
+                    # Merge if too close to previous segment
+                    if len(speech_segments) > 0 and (start_samples - speech_segments[-1]["end_samp"]) < min_silence_samples:
+                        speech_segments[-1]["end_samp"] = end_samples
+                        speech_segments[-1]["end_ms"] = int(end_samples * 1000 / samplerate)
+                    else:
+                        speech_segments.append({
+                            "start_samp": start_samples,
+                            "end_samp": end_samples,
+                            "start_ms": int(start_samples * 1000 / samplerate),
+                            "end_ms": int(end_samples * 1000 / samplerate)
+                        })
+                triggered = False
+
+        if triggered:
+            # Reached end while triggered
+            end_samples = len(data)
+            if end_samples - start_samples > min_speech_samples:
+                if len(speech_segments) > 0 and (start_samples - speech_segments[-1]["end_samp"]) < min_silence_samples:
+                    speech_segments[-1]["end_samp"] = end_samples
+                    speech_segments[-1]["end_ms"] = int(end_samples * 1000 / samplerate)
+                else:
+                    speech_segments.append({
+                        "start_samp": start_samples,
+                        "end_samp": end_samples,
+                        "start_ms": int(start_samples * 1000 / samplerate),
+                        "end_ms": int(end_samples * 1000 / samplerate)
+                    })
+
+        if os.path.exists(wav_path):
+            os.remove(wav_path)
+            
+        logger.info(f"  VAD detected {len(speech_segments)} distinct speech segments")
+        return speech_segments
 
     # ══════════════════════════════════════════════════════════════
     #   SILENCE DETECTION (ffmpeg) — used as fallback
@@ -327,66 +447,96 @@ class PrayerProcessor:
 
     def _run_word_pipeline(self, filepath: str, total_ms: int) -> tuple:
         """
-        SEGMENT-BASED pipeline for prayer audio segmentation.
+        VAD-BASED pipeline for prayer audio segmentation.
         
-        Instead of finding individual word timestamps (imprecise),
-        this classifies each Whisper SEGMENT by its text content and
-        cuts at SEGMENT BOUNDARIES (which align with acoustic pauses).
+        Uses Silero VAD for millisecond-perfect acoustic boundaries.
+        Uses Whisper ONLY to map text onto those rigid VAD boundaries.
+        Cuts are made exclusively at VAD boundaries.
         
         Returns: (fatiha_segments, surah_segments, full_segments)
         """
-        # === STEP 1: Get dual transcription ===
-        logger.info("=== STEP 1: DUAL TRANSCRIPTION (segments + words) ===")
+        # === STEP 1: Get VAD Acoustic Boundaries ===
+        logger.info("=== STEP 1: VAD ACOUSTIC MAPPING ===")
+        vad_segments = self._detect_speech_vad(filepath)
+        
+        if not vad_segments:
+            logger.warning("  VAD returned no segments, falling back...")
+            return self._run_fallback_pipeline(filepath, total_ms)
+            
+        for s in vad_segments:
+            s["text"] = ""
+            s["words"] = []
+
+        # === STEP 2: Get Whisper Transcription ===
+        logger.info("=== STEP 2: WHISPER TEXT TRANSCRIPTION ===")
         chunk_duration_ms = 10 * 60 * 1000
-        all_segments = []
         all_words = []
 
         for chunk_start in range(0, int(total_ms), chunk_duration_ms):
             chunk_end = min(chunk_start + chunk_duration_ms, int(total_ms))
             logger.info(f"  Transcribing chunk {chunk_start/1000:.0f}-{chunk_end/1000:.0f}s...")
-
+            # We still use _transcribe_dual to fetch word lists
             result = self._transcribe_dual(filepath, chunk_start, chunk_end)
             offset = chunk_start / 1000.0
-            for s in result["segments"]:
-                s["start"] = s.get("start", 0) + offset
-                s["end"] = s.get("end", 0) + offset
-                all_segments.append(s)
             for w in result["words"]:
                 w["start"] = w.get("start", 0) + offset
                 w["end"] = w.get("end", 0) + offset
                 all_words.append(w)
 
-        if not all_segments:
-            if all_words:
-                logger.info("  No segments, building pseudo-segments from words...")
-                all_segments = [{"start": all_words[0]["start"], "end": all_words[-1]["end"], "text": " ".join(w.get("word","") for w in all_words)}]
-            else:
-                logger.warning("  No transcription data, falling back...")
-                return self._run_fallback_pipeline(filepath, total_ms)
+        if not all_words:
+            logger.warning("  No text transcription, falling back...")
+            return self._run_fallback_pipeline(filepath, total_ms)
 
-        logger.info(f"  Total: {len(all_segments)} segments, {len(all_words)} words")
+        # === STEP 3: Align Text to VAD ===
+        logger.info("=== STEP 3: TEXT-TO-VAD ALIGNMENT ===")
+        for w in all_words:
+            w_mid = (w["start"] + w["end"]) / 2 * 1000
+            
+            # Find best segment matching this word's midpoint
+            best_idx = -1
+            min_dist = 9999999
+            
+            for idx, s in enumerate(vad_segments):
+                if s["start_ms"] <= w_mid <= s["end_ms"]:
+                    best_idx = idx
+                    break
+                
+                # If outside, find closest
+                dist = min(abs(s["start_ms"] - w_mid), abs(s["end_ms"] - w_mid))
+                if dist < min_dist:
+                    min_dist = dist
+                    best_idx = idx
 
-        # === STEP 2: Classify each segment by content ===
-        logger.info("=== STEP 2: SEGMENT CLASSIFICATION ===")
+            if best_idx != -1:
+                vad_segments[best_idx]["words"].append(w.get("word", ""))
+
+        # Join words
+        for s in vad_segments:
+            s["text"] = " ".join(s["words"])
+
+        # === STEP 4: Classify VAD Segments ===
+        logger.info("=== STEP 4: VAD SEGMENT CLASSIFICATION ===")
 
         FATIHA_KEYWORDS = ["الحمد", "رب العالمين", "مالك يوم", "اياك نعبد", "الصراط المستقيم", "المغضوب", "الضالين"]
         
-        for seg in all_segments:
+        for seg in vad_segments:
             text = seg.get("text", "")
+            if not text:
+                seg["_type"] = "silence" 
+                continue
+                
             n_text = normalize_arabic(text)
             
             has_fatiha = sum(1 for kw in FATIHA_KEYWORDS if normalize_arabic(kw) in n_text)
             has_dhaallin = any(normalize_arabic(m) in n_text for m in FATIHA_END_WORDS)
             has_amin = any(normalize_arabic(m) in n_text for m in AMIN_WORDS)
             
-            # Takbeer detection (allow single word "الله اكبر" or separate)
             has_takbeer = False
             if "الله" in n_text and "اكبر" in n_text:
                 has_takbeer = True
             elif any(normalize_arabic(m) in n_text for m in TAKBEER_WORD_1) and any(normalize_arabic(m) in n_text for m in TAKBEER_WORD_2):
                 has_takbeer = True
             elif "الله" in n_text and len(n_text.split()) < 3:
-                # Sometimes just "Allahu" is caught in a short segment
                 has_takbeer = True
             
             if has_fatiha >= 2:
@@ -402,15 +552,16 @@ class PrayerProcessor:
             else:
                 seg["_type"] = "surah"
 
-            dur = seg["end"] - seg["start"]
-            logger.info(f"  [{seg['_type']:>12}] {seg['start']:.1f}-{seg['end']:.1f}s ({dur:.1f}s) {text[:50]}")
+            dur = (seg["end_ms"] - seg["start_ms"]) / 1000.0
+            logger.info(f"  [{seg['_type']:>12}] {seg['start_ms']/1000:.1f}-{seg['end_ms']/1000:.1f}s ({dur:.1f}s) {text[:50]}")
 
-        # === STEP 3: Extract Rakah boundaries ===
-        logger.info("=== STEP 3: SEGMENT-BOUNDARY EXTRACTION ===")
+        # === STEP 5: Extract Rakah boundaries ===
+        logger.info("=== STEP 5: VAD-BOUNDARY EXTRACTION ===")
 
         all_fatiha = []
         all_surah = []
         all_full = []
+        all_segments = vad_segments # Map for logic portability
 
         i = 0
         rakah_num = 0
@@ -421,7 +572,7 @@ class PrayerProcessor:
                 rakah_num += 1
                 logger.info(f"  --- Rakah {rakah_num} ---")
                 
-                fatiha_start_ms = int(seg["start"] * 1000)
+                fatiha_start_ms = seg["start_ms"]
                 
                 # Advance through fatiha block
                 j = i
@@ -436,10 +587,10 @@ class PrayerProcessor:
                         break
                 
                 if surah_start_idx != -1:
-                    surah_start_ms = int(all_segments[surah_start_idx]["start"] * 1000)
+                    surah_start_ms = all_segments[surah_start_idx]["start_ms"]
                 else:
                     # Fallback
-                    surah_start_ms = int(all_segments[j-1]["end"] * 1000) if j > 0 else 0
+                    surah_start_ms = all_segments[j-1]["end_ms"] if j > 0 else 0
 
                 # Now find the END of the Surah
                 # It is the END of the LAST surah segment before the next Takbeer
@@ -453,11 +604,11 @@ class PrayerProcessor:
                         surah_end_idx = k
                 
                 if surah_end_idx != -1:
-                    surah_end_ms = int(all_segments[surah_end_idx]["end"] * 1000)
+                    surah_end_ms = all_segments[surah_end_idx]["end_ms"]
                 elif takbeer_found:
-                    surah_end_ms = int(all_segments[k]["start"] * 1000)
+                    surah_end_ms = all_segments[k]["start_ms"]
                 else:
-                    surah_end_ms = int(total_ms)
+                    surah_end_ms = total_ms
 
                 # Find precise Fatiha start (after previous Takbeer)
                 if rakah_num > 1 and len(all_surah) > 0:
@@ -465,13 +616,12 @@ class PrayerProcessor:
                      for k_back in range(i-1, -1, -1):
                          if all_segments[k_back]["_type"] in ("takbeer", "mixed_takbeer"):
                              # Cut exactly at the end of the previous takbeer segment
-                             fatiha_start_ms = int(all_segments[k_back]["end"] * 1000)
+                             fatiha_start_ms = all_segments[k_back]["end_ms"]
                              break
                 else:
-                     fatiha_start_ms = int(all_segments[i]["start"] * 1000)
+                     fatiha_start_ms = all_segments[i]["start_ms"]
 
-                # Safety buffer: Add a tiny 100ms margin to segment boundaries 
-                # because they are extremely precise acoustic cuts
+                # Add a tiny 100ms margin to VAD boundaries to capture breath tails safely
                 surah_start_ms -= 100
                 surah_end_ms += 100
 

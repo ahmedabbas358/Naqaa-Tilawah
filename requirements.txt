@@ -5,3 +5,6 @@ yt-dlp[default]>=2025.3.10
 requests
 pytubefix
 nodejs-wheel-binaries
+onnxruntime
+soundfile
+numpy
