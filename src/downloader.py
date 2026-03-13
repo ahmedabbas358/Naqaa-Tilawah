@@ -194,13 +194,17 @@ def _get_cookie_file():
 
 
 def _download_ytdlp(url: str, safe_name: str) -> dict:
-    """Download audio via yt-dlp with modern config."""
+    """Download audio via yt-dlp with two-pass strategy.
+    
+    Pass 1: tv/ios/android clients WITHOUT cookies (no JS challenge needed)
+    Pass 2: web client WITH cookies (authenticated fallback)
+    """
     yt_dlp = _get_yt_dlp()
     out_tmpl = os.path.join(DOWNLOADS_DIR, f"{safe_name}.%(ext)s")
     cookie_file = _get_cookie_file()
     po_token = os.environ.get("YT_PO_TOKEN", "").strip()
 
-    ydl_opts = {
+    base_opts = {
         "format": "ba[ext=m4a]/ba/b",
         "outtmpl": out_tmpl,
         "postprocessors": [
@@ -214,56 +218,85 @@ def _download_ytdlp(url: str, safe_name: str) -> dict:
             "Sec-Fetch-Mode": "navigate",
         },
         "socket_timeout": 30,
-        "retries": 5,
+        "retries": 3,
         "sleep_interval_requests": 1,
         "sleep_interval": 1,
     }
 
-    # Modern extractor args — avoid web clients to prevent 
-    # "The page needs to be reloaded." (PoWeb detection block)
+    # ── PASS 1: Unauthenticated (tv/ios/android — no JS challenge needed) ──
     if _is_youtube(url):
-        ext_args = {
+        pass1_opts = dict(base_opts)
+        pass1_opts["extractor_args"] = {
             "youtube": {
                 "player_client": ["tv", "ios", "android"],
                 "player_skip": ["webpage", "configs", "js"],
             }
         }
-        
-        # If authenticated, we can use "web" safely but NOT "mweb".
-        if cookie_file:
-            ext_args["youtube"]["player_client"] = ["web", "tv", "ios", "android"]
-            ext_args["youtube"]["player_skip"] = ["configs"] # Allow webpage and js for auth
+        # Do NOT pass cookies here — ios/android skip when cookies are set
+        try:
+            logger.info(f"  yt-dlp Pass 1 (tv/ios/android, no cookies): {url[:60]}...")
+            with yt_dlp.YoutubeDL(pass1_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                title = info.get("title", "تسجيل صلاة")
+                for ext in ("mp3", "m4a", "wav", "webm", "opus", "ogg"):
+                    p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
+                    if os.path.exists(p) and os.path.getsize(p) > 10240:
+                        sz = os.path.getsize(p) / 1048576
+                        logger.info(f"  ✅ yt-dlp Pass 1 OK: {title} ({sz:.1f} MB)")
+                        return {"path": p, "title": title}
+        except Exception as e:
+            logger.warning(f"  yt-dlp Pass 1 failed: {e}")
 
+    # ── PASS 2: Authenticated web client (needs JS but has cookies) ──
+    if cookie_file and _is_youtube(url):
+        pass2_opts = dict(base_opts)
+        pass2_opts["cookiefile"] = cookie_file
+        ext_args = {
+            "youtube": {
+                "player_client": ["web"],
+                "player_skip": ["configs"],
+            }
+        }
         if po_token:
             ext_args["youtube"]["po_token"] = [f"web+{po_token}"]
-            
-        ydl_opts["extractor_args"] = ext_args
+        pass2_opts["extractor_args"] = ext_args
 
-    if cookie_file:
-        ydl_opts["cookiefile"] = cookie_file
+        try:
+            logger.info(f"  yt-dlp Pass 2 (web + cookies): {url[:60]}...")
+            with yt_dlp.YoutubeDL(pass2_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                title = info.get("title", "تسجيل صلاة")
+                for ext in ("mp3", "m4a", "wav", "webm", "opus", "ogg"):
+                    p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
+                    if os.path.exists(p) and os.path.getsize(p) > 10240:
+                        sz = os.path.getsize(p) / 1048576
+                        logger.info(f"  ✅ yt-dlp Pass 2 OK: {title} ({sz:.1f} MB)")
+                        return {"path": p, "title": title}
+        except Exception as e:
+            logger.warning(f"  yt-dlp Pass 2 failed: {e}")
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            logger.info(f"  yt-dlp: downloading {url[:60]}...")
-            info = ydl.extract_info(url, download=True)
-            title = info.get("title", "تسجيل صلاة")
+    # ── PASS 3: Non-YouTube URLs (generic yt-dlp) ──
+    if not _is_youtube(url):
+        try:
+            logger.info(f"  yt-dlp generic: {url[:60]}...")
+            with yt_dlp.YoutubeDL(base_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                title = info.get("title", "تسجيل صلاة")
+                for ext in ("mp3", "m4a", "wav", "webm", "opus", "ogg"):
+                    p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
+                    if os.path.exists(p) and os.path.getsize(p) > 10240:
+                        sz = os.path.getsize(p) / 1048576
+                        logger.info(f"  ✅ yt-dlp OK: {title} ({sz:.1f} MB)")
+                        return {"path": p, "title": title}
+        except Exception as e:
+            logger.warning(f"  yt-dlp failed: {e}")
 
-            # Find the output file
-            for ext in ("mp3", "m4a", "wav", "webm", "opus", "ogg"):
-                p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
-                if os.path.exists(p) and os.path.getsize(p) > 10240:
-                    sz = os.path.getsize(p) / 1048576
-                    logger.info(f"  ✅ yt-dlp OK: {title} ({sz:.1f} MB)")
-                    return {"path": p, "title": title}
-
-    except Exception as e:
-        logger.warning(f"  yt-dlp failed: {e}")
-    finally:
-        if cookie_file and os.path.exists(cookie_file):
-            try:
-                os.remove(cookie_file)
-            except OSError:
-                pass
+    # Cleanup cookie file
+    if cookie_file and os.path.exists(cookie_file):
+        try:
+            os.remove(cookie_file)
+        except OSError:
+            pass
 
     return None
 
