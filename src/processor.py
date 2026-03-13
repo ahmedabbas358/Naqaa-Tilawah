@@ -418,23 +418,7 @@ class PrayerProcessor:
             word = all_words[i].get("word", "")
             n_text = normalize_arabic(word)
             
-            # 1. Scout for Takbeer
-            is_takbeer = False
-            if "الله" in n_text and "اكبر" in n_text:
-                is_takbeer = True
-            elif any(normalize_arabic(m) in n_text for m in TAKBEER_WORD_1):
-                if i + 1 < len(all_words):
-                    w2 = normalize_arabic(all_words[i+1].get("word", ""))
-                    if any(normalize_arabic(m) in w2 for m in TAKBEER_WORD_2):
-                        is_takbeer = True
-                        i += 1
-            
-            if is_takbeer:
-                last_takbeer_end = all_words[i]["end"] * 1000
-                i += 1
-                continue
-                
-            # 2. Scout for Amin
+            # Scout for Amin
             is_amin = any(normalize_arabic(m) in n_text for m in AMIN_WORDS)
             
             if is_amin:
@@ -443,53 +427,58 @@ class PrayerProcessor:
                 
                 amin_end_ms = all_words[i]["end"] * 1000
                 
-                # --- CUT 1: Physical Fatiha Start (after previous Takbeer) ---
-                if last_takbeer_end > 0:
-                    # Scan 3 seconds after the last Takbeer
-                    fatiha_start_ms = self._find_physical_valley(filepath, int(last_takbeer_end), int(last_takbeer_end + 3000), window_ms=50)
-                else:
-                    # First rakah, scan from start to 5s
-                    fatiha_start_ms = self._find_physical_valley(filepath, 0, 5000, window_ms=50)
+                # --- CUT 1: Physical Fatiha Start (Scan backwards for Alhamdulillah) ---
+                fatiha_text_start = 0
+                for k in range(i - 1, max(-1, i - 60), -1):
+                    w_k = normalize_arabic(all_words[k].get("word", ""))
+                    if "الحمد" in w_k or "بسم" in w_k:
+                        fatiha_text_start = all_words[k]["start"] * 1000
+                
+                if fatiha_text_start == 0:
+                    # Fallback: Fatiha usually takes ~20 seconds
+                    fatiha_text_start = amin_end_ms - 20000
+                    
+                # Scan mathematically up to 3.5 seconds backward before the text start
+                scan_start = max(0, int(fatiha_text_start - 3500))
+                scan_end = max(0, int(fatiha_text_start + 1000))
+                
+                # Minimum duration 0.2 to avoid clicking on consonants
+                fatiha_start_ms = self._find_physical_valley(filepath, scan_start, scan_end, window_ms=100)
                 
                 # --- CUT 2: Physical Surah Start (after Amin) ---
-                # Surah starts somewhere in the 4 seconds after Amin
-                surah_start_ms = self._find_physical_valley(filepath, int(amin_end_ms), int(amin_end_ms + 4000), window_ms=50)
+                surah_start_ms = self._find_physical_valley(filepath, int(amin_end_ms), int(amin_end_ms + 4000), window_ms=100)
                 
-                # Scout forward for the NEXT Takbeer (End of Surah)
+                # --- CUT 3: Physical Surah End (Scout forward for NEXT Takbeer) ---
                 j = i + 1
                 surah_end_approx = total_ms
+                found_takbeer = False
+                
                 while j < len(all_words):
                     w_j = all_words[j]
                     n_j = normalize_arabic(w_j.get("word", ""))
                     
-                    found_takbeer = False
-                    start_j = j
                     if "الله" in n_j and "اكبر" in n_j:
                         found_takbeer = True
                     elif any(normalize_arabic(m) in n_j for m in TAKBEER_WORD_1) and j+1 < len(all_words):
                         w_j2 = normalize_arabic(all_words[j+1].get("word", ""))
                         if any(normalize_arabic(m) in w_j2 for m in TAKBEER_WORD_2):
                             found_takbeer = True
-                            j += 1
                             
                     if found_takbeer:
-                        # The start of the Takbeer word
-                        surah_end_approx = all_words[start_j]["start"] * 1000
-                        last_takbeer_end = all_words[j]["end"] * 1000
+                        surah_end_approx = all_words[j]["start"] * 1000
                         break
                         
-                    # Also stop if we hit another Amin (meaning we missed a Takbeer)
+                    # Also stop if we hit another Amin (meaning we missed the Takbeer completely)
                     if any(normalize_arabic(m) in n_j for m in AMIN_WORDS):
-                        surah_end_approx = all_words[start_j]["start"] * 1000
+                        surah_end_approx = all_words[j]["start"] * 1000
+                        # We don't advance j past the Amin, we want the next loop iteration to process it.
                         break
                         
                     j += 1
                 
-                # --- CUT 3: Physical Surah End (before next Takbeer) ---
-                # Scan mathematically up to 3 seconds backward from the upcoming Takbeer
-                # Ensure we don't scan out of bounds
+                # Scan mathematically backward from the upcoming Takbeer
                 scan_s = max(int(surah_end_approx - 3000), int(surah_start_ms + 1000))
-                surah_end_ms = self._find_physical_valley(filepath, scan_s, int(surah_end_approx + 500), window_ms=50)
+                surah_end_ms = self._find_physical_valley(filepath, scan_s, int(surah_end_approx + 1000), window_ms=100)
                 
                 if surah_end_ms - surah_start_ms >= 3000:
                     all_fatiha.append((fatiha_start_ms, surah_start_ms))
