@@ -29,7 +29,7 @@ from config import QUALITY_PRESETS, DOWNLOADS_DIR
 
 logger = logging.getLogger(__name__)
 
-FADE_MS = 150
+FADE_MS = 500  # 500ms fade smooths boundary imprecision
 
 # ═══════════════════════════════════════════════
 #   WORD-LEVEL MARKERS for prayer structure
@@ -438,12 +438,12 @@ class PrayerProcessor:
             if first_surah_idx is not None:
                 b_end = all_words[boundary_idx]["end"]
                 s_start = all_words[first_surah_idx]["start"]
-                # Bias 15% from amin side = cut very close to amin, max room for Surah
-                surah_start_ms = int((b_end + (s_start - b_end) * 0.15) * 1000)
-                logger.info(f"  Surah start: BIAS15({b_end:.2f}, {s_start:.2f}) = {surah_start_ms/1000:.2f}s "
+                # Cut at amin end + tiny buffer — gives max room for Surah
+                surah_start_ms = int(b_end * 1000) + 200
+                logger.info(f"  Surah start: amin.end+200ms ({b_end:.2f}s+0.2) = {surah_start_ms/1000:.2f}s "
                             f"[w#{first_surah_idx} '{all_words[first_surah_idx]['word']}']")
             else:
-                surah_start_ms = fe["amin_end_ms"] + 500
+                surah_start_ms = fe["amin_end_ms"] + 200
                 logger.info(f"  Surah start: fallback {surah_start_ms/1000:.1f}s")
 
             # ── SURAH END: midpoint(last_surah_word.end, takbeer.start) ──
@@ -460,12 +460,12 @@ class PrayerProcessor:
                     if last_surah_idx is not None:
                         s_end = all_words[last_surah_idx]["end"]
                         t_start = all_words[tk_idx]["start"]
-                        # Bias 85% from surah side = cut very close to takbeer, max room for Surah
-                        surah_end_ms = int((s_end + (t_start - s_end) * 0.85) * 1000)
-                        logger.info(f"  Surah end: BIAS85({s_end:.2f}, {t_start:.2f}) = {surah_end_ms/1000:.2f}s "
+                        # Cut at takbeer start - tiny buffer — gives max room for Surah
+                        surah_end_ms = int(t_start * 1000) - 200
+                        logger.info(f"  Surah end: tak.start-200ms ({t_start:.2f}s-0.2) = {surah_end_ms/1000:.2f}s "
                                     f"[w#{last_surah_idx} '{all_words[last_surah_idx]['word']}']")
                     else:
-                        surah_end_ms = t["start_ms"]
+                        surah_end_ms = t["start_ms"] - 200
                     break
 
             # Cap against next Fatiha
@@ -723,10 +723,13 @@ class PrayerProcessor:
         temp = os.path.join(DOWNLOADS_DIR, f"seg_{uuid.uuid4().hex[:8]}.mp3")
         af = f"afade=t=in:st=0:d={fade_d},afade=t=out:st={fade_out}:d={fade_d}"
 
+        # CRITICAL: -ss AFTER -i = frame-accurate seek (not keyframe-based)
+        # Keyframe-based seek (-ss before -i) can be off by 1-2 seconds!
         cmd = [
             "ffmpeg", "-hide_banner", "-y",
-            "-ss", str(start_s), "-i", filepath,
-            "-t", str(dur_s), "-af", af,
+            "-i", filepath,
+            "-ss", str(start_s), "-t", str(dur_s),
+            "-af", af,
             "-b:a", str(self.bitrate), temp
         ]
         try:
