@@ -430,9 +430,9 @@ class PrayerProcessor:
                 
                 # The start of the surah is EXACTLY the start of the first surah segment
                 surah_start_idx = -1
-                for k in range(j, min(len(all_segments), j + 10)):
-                    if all_segments[k]["_type"] == "surah":
-                        surah_start_idx = k
+                for k_start in range(j, min(len(all_segments), j + 10)):
+                    if all_segments[k_start]["_type"] == "surah":
+                        surah_start_idx = k_start
                         break
                 
                 if surah_start_idx != -1:
@@ -462,10 +462,10 @@ class PrayerProcessor:
                 # Find precise Fatiha start (after previous Takbeer)
                 if rakah_num > 1 and len(all_surah) > 0:
                      fatiha_start_ms = all_surah[-1][1]
-                     for k in range(i-1, -1, -1):
-                         if all_segments[k]["_type"] in ("takbeer", "mixed_takbeer"):
+                     for k_back in range(i-1, -1, -1):
+                         if all_segments[k_back]["_type"] in ("takbeer", "mixed_takbeer"):
                              # Cut exactly at the end of the previous takbeer segment
-                             fatiha_start_ms = int(all_segments[k]["end"] * 1000)
+                             fatiha_start_ms = int(all_segments[k_back]["end"] * 1000)
                              break
                 else:
                      fatiha_start_ms = int(all_segments[i]["start"] * 1000)
