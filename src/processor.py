@@ -94,23 +94,24 @@ class PrayerProcessor:
     #   GROQ WHISPER AI — Word-level Arabic transcription
     # ══════════════════════════════════════════════════════════════
 
-    def _transcribe_words(self, filepath: str, start_ms: int = 0,
-                           end_ms: int = 0) -> list:
+    def _transcribe_dual(self, filepath: str, start_ms: int = 0,
+                          end_ms: int = 0) -> dict:
         """
-        Transcribe audio using Groq Whisper with WORD-LEVEL timestamps.
-        Returns list of words: [{"word": "...", "start": 0.0, "end": 0.5}, ...]
+        Transcribe audio using Groq Whisper with BOTH segment and word timestamps.
+        Returns: {"segments": [...], "words": [...]}
+        Segment boundaries align with actual acoustic pauses = perfect cut points.
         """
         api_key = os.environ.get("GROQ_API_KEY", "").strip()
         if not api_key:
-            return []
+            return {"segments": [], "words": []}
 
         temp_path = os.path.join(DOWNLOADS_DIR, f"whisper_{uuid.uuid4().hex[:8]}.mp3")
 
         try:
             if start_ms > 0 or end_ms > 0:
                 cmd = ["ffmpeg", "-hide_banner", "-y",
-                       "-ss", str(start_ms / 1000.0),
-                       "-i", filepath]
+                       "-i", filepath,
+                       "-ss", str(start_ms / 1000.0)]
                 if end_ms > 0:
                     cmd += ["-t", str((end_ms - start_ms) / 1000.0)]
                 cmd += ["-b:a", "64k", "-ac", "1", "-ar", "16000", temp_path]
@@ -122,14 +123,16 @@ class PrayerProcessor:
             import requests
 
             with open(audio_path, "rb") as f:
-                files = {"file": ("audio.mp3", f, "audio/mpeg")}
-                data = {
-                    "model": "whisper-large-v3",
-                    "language": "ar",
-                    "response_format": "verbose_json",
-                    "timestamp_granularities[]": "word",
-                    "prompt": "بسم الله الرحمن الرحيم الحمد لله رب العالمين الرحمن الرحيم مالك يوم الدين إياك نعبد وإياك نستعين اهدنا الصراط المستقيم صراط الذين أنعمت عليهم غير المغضوب عليهم ولا الضالين آمين الله أكبر سمع الله لمن حمده ربنا ولك الحمد سبحان ربي العظيم سبحان ربي الأعلى"
-                }
+                files_dict = {"file": ("audio.mp3", f, "audio/mpeg")}
+                # Request BOTH segment and word timestamps
+                form_data = [
+                    ("model", "whisper-large-v3"),
+                    ("language", "ar"),
+                    ("response_format", "verbose_json"),
+                    ("timestamp_granularities[]", "segment"),
+                    ("timestamp_granularities[]", "word"),
+                    ("prompt", "بسم الله الرحمن الرحيم الحمد لله رب العالمين الرحمن الرحيم مالك يوم الدين إياك نعبد وإياك نستعين اهدنا الصراط المستقيم صراط الذين أنعمت عليهم غير المغضوب عليهم ولا الضالين آمين الله أكبر سمع الله لمن حمده ربنا ولك الحمد سبحان ربي العظيم سبحان ربي الأعلى"),
+                ]
                 headers = {
                     "Authorization": f"Bearer {api_key}",
                 }
@@ -137,29 +140,29 @@ class PrayerProcessor:
                 resp = requests.post(
                     "https://api.groq.com/openai/v1/audio/transcriptions",
                     headers=headers,
-                    files=files,
-                    data=data,
+                    files=files_dict,
+                    data=form_data,
                     timeout=120
                 )
 
                 if resp.status_code != 200:
                     logger.warning(f"  Groq API HTTP {resp.status_code}: {resp.text[:300]}")
-                    return []
+                    return {"segments": [], "words": []}
 
                 result = resp.json()
 
+            segs = result.get("segments", [])
             words = result.get("words", [])
-            logger.info(f"  🤖 Whisper: {len(words)} words transcribed (word-level)")
+            logger.info(f"  Whisper: {len(segs)} segments, {len(words)} words")
 
-            # Log first 20 words for debugging
-            for w in words[:20]:
-                logger.info(f"     [{w.get('start', 0):.2f}-{w.get('end', 0):.2f}s] {w.get('word', '')}")
+            for s in segs[:15]:
+                logger.info(f"     SEG [{s.get('start',0):.1f}-{s.get('end',0):.1f}s] {s.get('text','')[:60]}")
 
-            return words
+            return {"segments": segs, "words": words}
 
         except Exception as e:
             logger.warning(f"  Whisper transcription failed: {e}")
-            return []
+            return {"segments": [], "words": []}
         finally:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
@@ -324,191 +327,169 @@ class PrayerProcessor:
 
     def _run_word_pipeline(self, filepath: str, total_ms: int) -> tuple:
         """
-        Word-level AI pipeline for prayer audio segmentation.
+        SEGMENT-BASED pipeline for prayer audio segmentation.
         
-        Uses individual word timestamps to find exact positions of:
-        - "الضالين" (Fatiha end verse)
-        - "آمين" (post-Fatiha marker)
-        - "الله أكبر" (Takbeer - marks Ruku start)
+        Instead of finding individual word timestamps (imprecise),
+        this classifies each Whisper SEGMENT by its text content and
+        cuts at SEGMENT BOUNDARIES (which align with acoustic pauses).
         
         Returns: (fatiha_segments, surah_segments, full_segments)
         """
-        # === STEP 1: Get word-level transcription ===
-        logger.info("=== STEP 1: WORD-LEVEL AI TRANSCRIPTION ===")
-        chunk_duration_ms = 10 * 60 * 1000  # 10 minutes
+        # === STEP 1: Get dual transcription ===
+        logger.info("=== STEP 1: DUAL TRANSCRIPTION (segments + words) ===")
+        chunk_duration_ms = 10 * 60 * 1000
+        all_segments = []
         all_words = []
 
         for chunk_start in range(0, int(total_ms), chunk_duration_ms):
             chunk_end = min(chunk_start + chunk_duration_ms, int(total_ms))
             logger.info(f"  Transcribing chunk {chunk_start/1000:.0f}-{chunk_end/1000:.0f}s...")
 
-            words = self._transcribe_words(filepath, chunk_start, chunk_end)
-            for w in words:
-                w["start"] = w.get("start", 0) + chunk_start / 1000.0
-                w["end"] = w.get("end", 0) + chunk_start / 1000.0
+            result = self._transcribe_dual(filepath, chunk_start, chunk_end)
+            offset = chunk_start / 1000.0
+            for s in result["segments"]:
+                s["start"] = s.get("start", 0) + offset
+                s["end"] = s.get("end", 0) + offset
+                all_segments.append(s)
+            for w in result["words"]:
+                w["start"] = w.get("start", 0) + offset
+                w["end"] = w.get("end", 0) + offset
                 all_words.append(w)
 
-        if not all_words:
-            logger.warning("  Word-level transcription returned nothing, falling back...")
-            return self._run_fallback_pipeline(filepath, total_ms)
+        if not all_segments:
+            if all_words:
+                logger.info("  No segments, building pseudo-segments from words...")
+                all_segments = [{"start": all_words[0]["start"], "end": all_words[-1]["end"], "text": " ".join(w.get("word","") for w in all_words)}]
+            else:
+                logger.warning("  No transcription data, falling back...")
+                return self._run_fallback_pipeline(filepath, total_ms)
 
-        logger.info(f"  Total words: {len(all_words)}")
+        logger.info(f"  Total: {len(all_segments)} segments, {len(all_words)} words")
 
-        # === STEP 2: Find structural markers in word timeline ===
-        logger.info("=== STEP 2: STRUCTURAL MARKER DETECTION ===")
+        # === STEP 2: Classify each segment by content ===
+        logger.info("=== STEP 2: SEGMENT CLASSIFICATION ===")
 
-        def _is_structural(w_text):
-            """Is this word structural (amin/takbeer), not Surah content?"""
-            n = normalize_arabic(w_text)
-            if _is_amin_word(w_text):
-                return True
-            if _is_takbeer_word1(w_text) or _is_takbeer_word2(w_text):
-                return True
-            if "الله" in n and "اكبر" in n:
-                return True
-            return False
+        FATIHA_KEYWORDS = ["الحمد", "رب العالمين", "مالك يوم", "اياك نعبد", "الصراط المستقيم", "المغضوب", "الضالين"]
+        
+        for seg in all_segments:
+            text = seg.get("text", "")
+            n_text = normalize_arabic(text)
+            
+            has_fatiha = sum(1 for kw in FATIHA_KEYWORDS if normalize_arabic(kw) in n_text)
+            has_dhaallin = any(normalize_arabic(m) in n_text for m in FATIHA_END_WORDS)
+            has_amin = any(normalize_arabic(m) in n_text for m in AMIN_WORDS)
+            
+            # Takbeer detection (allow single word "الله اكبر" or separate)
+            has_takbeer = False
+            if "الله" in n_text and "اكبر" in n_text:
+                has_takbeer = True
+            elif any(normalize_arabic(m) in n_text for m in TAKBEER_WORD_1) and any(normalize_arabic(m) in n_text for m in TAKBEER_WORD_2):
+                has_takbeer = True
+            elif "الله" in n_text and len(n_text.split()) < 3:
+                # Sometimes just "Allahu" is caught in a short segment
+                has_takbeer = True
+            
+            if has_fatiha >= 2:
+                seg["_type"] = "fatiha"
+            elif has_dhaallin:
+                seg["_type"] = "fatiha_end"
+            elif has_amin and len(text.strip().split()) < 5:
+                seg["_type"] = "amin"
+            elif has_takbeer and len(text.strip().split()) < 5:
+                seg["_type"] = "takbeer"
+            elif has_takbeer and not has_fatiha:
+                seg["_type"] = "mixed_takbeer"
+            else:
+                seg["_type"] = "surah"
 
-        # Find Fatiha ends + Amin word indices
-        fatiha_ends = []
-        for i, w in enumerate(all_words):
-            if _is_fatiha_end_word(w.get("word", "")):
-                end_ms = int(w["end"] * 1000)
-                logger.info(f"  Fatiha end '{w['word']}' at {w['end']:.2f}s (#{i})")
+            dur = seg["end"] - seg["start"]
+            logger.info(f"  [{seg['_type']:>12}] {seg['start']:.1f}-{seg['end']:.1f}s ({dur:.1f}s) {text[:50]}")
 
-                amin_idx = i
-                amin_end = end_ms
-                for j in range(i + 1, min(len(all_words), i + 10)):
-                    if all_words[j]["start"] - w["end"] > 5.0:
-                        break
-                    if _is_amin_word(all_words[j].get("word", "")):
-                        amin_idx = j
-                        amin_end = int(all_words[j]["end"] * 1000)
-                        logger.info(f"  Amin '{all_words[j]['word']}' at {all_words[j]['end']:.2f}s (#{j})")
-                        break
-
-                fatiha_ends.append({
-                    "word_idx": i, "amin_idx": amin_idx,
-                    "fatiha_end_ms": end_ms, "amin_end_ms": amin_end,
-                })
-
-        if not fatiha_ends:
-            logger.warning("  No Fatiha markers! Falling back...")
-            return self._run_fallback_pipeline(filepath, total_ms)
-
-        logger.info(f"  Found {len(fatiha_ends)} Fatiha instances")
-
-        # Find Takbeers WITH word indices
-        takbeers = []
-        for i in range(len(all_words)):
-            w_text = normalize_arabic(all_words[i].get("word", ""))
-            if "الله" in w_text and "اكبر" in w_text:
-                takbeers.append({"word_idx": i,
-                    "start_ms": int(all_words[i]["start"] * 1000),
-                    "end_ms": int(all_words[i]["end"] * 1000)})
-            elif i < len(all_words) - 1:
-                if _is_takbeer_word1(all_words[i].get("word", "")):
-                    if _is_takbeer_word2(all_words[i + 1].get("word", "")):
-                        takbeers.append({"word_idx": i,
-                            "start_ms": int(all_words[i]["start"] * 1000),
-                            "end_ms": int(all_words[i + 1]["end"] * 1000)})
-
-        logger.info(f"  Found {len(takbeers)} Takbeers")
-        for t in takbeers[:10]:
-            logger.info(f"     Takbeer #{t['word_idx']} at {t['start_ms']/1000:.1f}-{t['end_ms']/1000:.1f}s")
-
-        # === STEP 3: MIDPOINT TEXT-BASED CUTTING ===
-        # No silence detection. Cut at midpoint between adjacent words.
-        logger.info("=== STEP 3: MIDPOINT TEXT-BASED CUTTING ===")
+        # === STEP 3: Extract Rakah boundaries ===
+        logger.info("=== STEP 3: SEGMENT-BOUNDARY EXTRACTION ===")
 
         all_fatiha = []
         all_surah = []
         all_full = []
 
-        for idx, fe in enumerate(fatiha_ends):
-            logger.info(f"  --- Rakah {idx+1} ---")
-            boundary_idx = fe["amin_idx"]
-
-            # ── SURAH START: midpoint(amin.end, first_surah_word.start) ──
-            first_surah_idx = None
-            for j in range(boundary_idx + 1, min(len(all_words), boundary_idx + 30)):
-                if not _is_structural(all_words[j].get("word", "")):
-                    first_surah_idx = j
-                    break
-
-            if first_surah_idx is not None:
-                b_end = all_words[boundary_idx]["end"]
-                s_start = all_words[first_surah_idx]["start"]
-                # Cut at amin end + tiny buffer — gives max room for Surah
-                surah_start_ms = int(b_end * 1000) + 200
-                logger.info(f"  Surah start: amin.end+200ms ({b_end:.2f}s+0.2) = {surah_start_ms/1000:.2f}s "
-                            f"[w#{first_surah_idx} '{all_words[first_surah_idx]['word']}']")
-            else:
-                surah_start_ms = fe["amin_end_ms"] + 200
-                logger.info(f"  Surah start: fallback {surah_start_ms/1000:.1f}s")
-
-            # ── SURAH END: midpoint(last_surah_word.end, takbeer.start) ──
-            surah_end_ms = int(total_ms)
-            for t in takbeers:
-                if t["start_ms"] > surah_start_ms + 3000:
-                    tk_idx = t["word_idx"]
-                    last_surah_idx = None
-                    for j in range(tk_idx - 1, max(0, tk_idx - 30), -1):
-                        if not _is_structural(all_words[j].get("word", "")):
-                            last_surah_idx = j
-                            break
-
-                    if last_surah_idx is not None:
-                        s_end = all_words[last_surah_idx]["end"]
-                        t_start = all_words[tk_idx]["start"]
-                        # Cut at takbeer start - tiny buffer — gives max room for Surah
-                        surah_end_ms = int(t_start * 1000) - 200
-                        logger.info(f"  Surah end: tak.start-200ms ({t_start:.2f}s-0.2) = {surah_end_ms/1000:.2f}s "
-                                    f"[w#{last_surah_idx} '{all_words[last_surah_idx]['word']}']")
-                    else:
-                        surah_end_ms = t["start_ms"] - 200
-                    break
-
-            # Cap against next Fatiha
-            if idx < len(fatiha_ends) - 1:
-                next_approx = fatiha_ends[idx + 1]["fatiha_end_ms"] - 40000
-                if surah_end_ms > next_approx > surah_start_ms:
-                    surah_end_ms = next_approx
-
-            # ── FATIHA START ──
-            fatiha_start_ms = 0
-            if idx > 0:
-                prev_end = all_surah[idx - 1][1] if all_surah else 0
-                fatiha_start_ms = prev_end
-                for t in reversed(takbeers):
-                    if t["end_ms"] < fe["fatiha_end_ms"] and t["end_ms"] > prev_end:
-                        tk_idx = t["word_idx"]
-                        # Find first word after this takbeer
-                        tk_last = tk_idx
-                        n = normalize_arabic(all_words[tk_idx].get("word", ""))
-                        if not ("الله" in n and "اكبر" in n):
-                            tk_last = tk_idx + 1  # two-word takbeer
-                        nxt = tk_last + 1
-                        if nxt < len(all_words):
-                            t_end_s = all_words[tk_last]["end"]
-                            n_start_s = all_words[nxt]["start"]
-                            fatiha_start_ms = int((t_end_s + n_start_s) / 2.0 * 1000)
-                        else:
-                            fatiha_start_ms = t["end_ms"]
-                        logger.info(f"  Fatiha start: {fatiha_start_ms/1000:.1f}s")
+        i = 0
+        rakah_num = 0
+        while i < len(all_segments):
+            seg = all_segments[i]
+            
+            if seg["_type"] in ("fatiha", "fatiha_end"):
+                rakah_num += 1
+                logger.info(f"  --- Rakah {rakah_num} ---")
+                
+                fatiha_start_ms = int(seg["start"] * 1000)
+                
+                # Advance through fatiha block
+                j = i
+                while j < len(all_segments) and all_segments[j]["_type"] in ("fatiha", "fatiha_end", "amin"):
+                    j += 1
+                
+                # The start of the surah is EXACTLY the start of the first surah segment
+                surah_start_idx = -1
+                for k in range(j, min(len(all_segments), j + 10)):
+                    if all_segments[k]["_type"] == "surah":
+                        surah_start_idx = k
                         break
+                
+                if surah_start_idx != -1:
+                    surah_start_ms = int(all_segments[surah_start_idx]["start"] * 1000)
+                else:
+                    # Fallback
+                    surah_start_ms = int(all_segments[j-1]["end"] * 1000) if j > 0 else 0
 
-            # Safety
-            if surah_end_ms - surah_start_ms < 3000:
-                surah_end_ms = min(surah_start_ms + 10000, int(total_ms))
+                # Now find the END of the Surah
+                # It is the END of the LAST surah segment before the next Takbeer
+                surah_end_idx = -1
+                takbeer_found = False
+                for k in range(surah_start_idx if surah_start_idx != -1 else j, len(all_segments)):
+                    if all_segments[k]["_type"] in ("takbeer", "mixed_takbeer", "fatiha", "fatiha_end"):
+                        takbeer_found = True
+                        break
+                    if all_segments[k]["_type"] == "surah":
+                        surah_end_idx = k
+                
+                if surah_end_idx != -1:
+                    surah_end_ms = int(all_segments[surah_end_idx]["end"] * 1000)
+                elif takbeer_found:
+                    surah_end_ms = int(all_segments[k]["start"] * 1000)
+                else:
+                    surah_end_ms = int(total_ms)
 
-            all_fatiha.append((fatiha_start_ms, surah_start_ms))
-            all_surah.append((surah_start_ms, surah_end_ms))
-            all_full.append((fatiha_start_ms, surah_end_ms))
+                # Find precise Fatiha start (after previous Takbeer)
+                if rakah_num > 1 and len(all_surah) > 0:
+                     fatiha_start_ms = all_surah[-1][1]
+                     for k in range(i-1, -1, -1):
+                         if all_segments[k]["_type"] in ("takbeer", "mixed_takbeer"):
+                             # Cut exactly at the end of the previous takbeer segment
+                             fatiha_start_ms = int(all_segments[k]["end"] * 1000)
+                             break
+                else:
+                     fatiha_start_ms = int(all_segments[i]["start"] * 1000)
 
-            logger.info(f"  📗 FATIHA (Rak {idx+1}): {fatiha_start_ms/1000:.1f}-{surah_start_ms/1000:.1f}s "
-                        f"({(surah_start_ms-fatiha_start_ms)/1000:.0f}s)")
-            logger.info(f"  📖 SURAH  (Rak {idx+1}): {surah_start_ms/1000:.1f}-{surah_end_ms/1000:.1f}s "
-                        f"({(surah_end_ms-surah_start_ms)/1000:.0f}s)")
+                # Safety buffer: Add a tiny 100ms margin to segment boundaries 
+                # because they are extremely precise acoustic cuts
+                surah_start_ms -= 100
+                surah_end_ms += 100
+
+                if surah_end_ms - surah_start_ms >= 3000:
+                    all_fatiha.append((fatiha_start_ms, surah_start_ms))
+                    all_surah.append((surah_start_ms, surah_end_ms))
+                    all_full.append((fatiha_start_ms, surah_end_ms))
+                    
+                    logger.info(f"  FATIHA: {fatiha_start_ms/1000:.1f} - {surah_start_ms/1000:.1f}s "
+                                f"({(surah_start_ms-fatiha_start_ms)/1000:.0f}s)")
+                    logger.info(f"  SURAH:  {surah_start_ms/1000:.1f} - {surah_end_ms/1000:.1f}s "
+                                f"({(surah_end_ms-surah_start_ms)/1000:.0f}s)")
+                else:
+                    logger.warning(f"  Skipping Rakah {rakah_num}: surah too short")
+
+                i = k if takbeer_found else len(all_segments)
+            else:
+                i += 1
 
         logger.info(f"=== RESULT: {len(all_fatiha)} Fatiha, {len(all_surah)} Surah, {len(all_full)} Full ===")
         return all_fatiha, all_surah, all_full
