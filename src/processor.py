@@ -219,8 +219,8 @@ class PrayerProcessor:
         min_speech_samples = min_speech_duration_ms * (samplerate / 1000)
 
         # Loop through audio chunks
-        h = np.zeros((2, 1, 64), dtype=np.float32)
-        c = np.zeros((2, 1, 64), dtype=np.float32)
+        # Silero VAD v4 requires a single 'state' tensor instead of 'h' and 'c'
+        state = np.zeros((2, 1, 128), dtype=np.float32)
 
         speech_segments = []
         triggered = False
@@ -237,12 +237,11 @@ class PrayerProcessor:
             ort_inputs = {
                 'input': np.expand_dims(chunk, axis=0).astype(np.float32),
                 'sr': np.array(samplerate, dtype=np.int64),
-                'h': h,
-                'c': c
+                'state': state
             }
             ort_outs = sess.run(None, ort_inputs)
             prob = ort_outs[0][0][0]
-            h, c = ort_outs[1], ort_outs[2]
+            state = ort_outs[1]
 
             if prob >= threshold and not triggered:
                 start_samples = i
