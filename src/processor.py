@@ -357,117 +357,145 @@ class PrayerProcessor:
         # === STEP 2: Find structural markers in word timeline ===
         logger.info("=== STEP 2: STRUCTURAL MARKER DETECTION ===")
 
-        # Find all Fatiha end positions
-        fatiha_ends = []  # list of {"word_idx": i, "end_ms": ms}
+        def _is_structural(w_text):
+            """Is this word structural (amin/takbeer), not Surah content?"""
+            n = normalize_arabic(w_text)
+            if _is_amin_word(w_text):
+                return True
+            if _is_takbeer_word1(w_text) or _is_takbeer_word2(w_text):
+                return True
+            if "الله" in n and "اكبر" in n:
+                return True
+            return False
+
+        # Find Fatiha ends + Amin word indices
+        fatiha_ends = []
         for i, w in enumerate(all_words):
             if _is_fatiha_end_word(w.get("word", "")):
                 end_ms = int(w["end"] * 1000)
-                logger.info(f"  🎯 Fatiha end word '{w['word']}' at {w['end']:.2f}s")
-                
-                # Look ahead for Amin (within next 10 words or 5 seconds)
+                logger.info(f"  Fatiha end '{w['word']}' at {w['end']:.2f}s (#{i})")
+
+                amin_idx = i
                 amin_end = end_ms
                 for j in range(i + 1, min(len(all_words), i + 10)):
                     if all_words[j]["start"] - w["end"] > 5.0:
-                        break  # Too far away
+                        break
                     if _is_amin_word(all_words[j].get("word", "")):
+                        amin_idx = j
                         amin_end = int(all_words[j]["end"] * 1000)
-                        logger.info(f"  🎯 Amin '{all_words[j]['word']}' at {all_words[j]['end']:.2f}s")
+                        logger.info(f"  Amin '{all_words[j]['word']}' at {all_words[j]['end']:.2f}s (#{j})")
                         break
 
-                fatiha_ends.append({"word_idx": i, "fatiha_end_ms": end_ms, "amin_end_ms": amin_end})
+                fatiha_ends.append({
+                    "word_idx": i, "amin_idx": amin_idx,
+                    "fatiha_end_ms": end_ms, "amin_end_ms": amin_end,
+                })
 
         if not fatiha_ends:
-            logger.warning("  No Fatiha markers found! Falling back to silence pipeline...")
+            logger.warning("  No Fatiha markers! Falling back...")
             return self._run_fallback_pipeline(filepath, total_ms)
 
         logger.info(f"  Found {len(fatiha_ends)} Fatiha instances")
 
-        # Find all Takbeer positions (الله + أكبر consecutive or merged)
-        takbeers = []  # list of {"start_ms": ms, "end_ms": ms}
+        # Find Takbeers WITH word indices
+        takbeers = []
         for i in range(len(all_words)):
             w_text = normalize_arabic(all_words[i].get("word", ""))
-            
-            # Single-word takbeer (Whisper merged "الله أكبر" into one token)
             if "الله" in w_text and "اكبر" in w_text:
-                t_start = int(all_words[i]["start"] * 1000)
-                t_end = int(all_words[i]["end"] * 1000)
-                takbeers.append({"start_ms": t_start, "end_ms": t_end})
-            # Two-word takbeer (الله + أكبر as separate words)
+                takbeers.append({"word_idx": i,
+                    "start_ms": int(all_words[i]["start"] * 1000),
+                    "end_ms": int(all_words[i]["end"] * 1000)})
             elif i < len(all_words) - 1:
                 if _is_takbeer_word1(all_words[i].get("word", "")):
                     if _is_takbeer_word2(all_words[i + 1].get("word", "")):
-                        t_start = int(all_words[i]["start"] * 1000)
-                        t_end = int(all_words[i + 1]["end"] * 1000)
-                        takbeers.append({"start_ms": t_start, "end_ms": t_end})
+                        takbeers.append({"word_idx": i,
+                            "start_ms": int(all_words[i]["start"] * 1000),
+                            "end_ms": int(all_words[i + 1]["end"] * 1000)})
 
         logger.info(f"  Found {len(takbeers)} Takbeers")
         for t in takbeers[:10]:
-            logger.info(f"     Takbeer at {t['start_ms']/1000:.1f}-{t['end_ms']/1000:.1f}s")
+            logger.info(f"     Takbeer #{t['word_idx']} at {t['start_ms']/1000:.1f}-{t['end_ms']/1000:.1f}s")
 
-        # === STEP 3: Build Rakah segments ===
-        logger.info("=== STEP 3: RAKAH CONSTRUCTION ===")
-        
+        # === STEP 3: MIDPOINT TEXT-BASED CUTTING ===
+        # No silence detection. Cut at midpoint between adjacent words.
+        logger.info("=== STEP 3: MIDPOINT TEXT-BASED CUTTING ===")
+
         all_fatiha = []
         all_surah = []
         all_full = []
 
         for idx, fe in enumerate(fatiha_ends):
             logger.info(f"  --- Rakah {idx+1} ---")
-            ai_amin_end = fe["amin_end_ms"]
+            boundary_idx = fe["amin_idx"]
 
-            # == SURAH START: Find first LONG gap AFTER the Amin ==
-            # The Amin ends, then there's a structural pause (0.8-3s),
-            # then the Imam starts the Surah. We want to cut right
-            # at the END of that structural pause (= start of recitation).
-            gap = self._find_gap_after(filepath, ai_amin_end)
-            if gap:
-                surah_start_ms = gap["end_ms"]
-                logger.info(f"  Surah start: gap_after anchored {ai_amin_end/1000:.1f}s -> {surah_start_ms/1000:.1f}s")
+            # ── SURAH START: midpoint(amin.end, first_surah_word.start) ──
+            first_surah_idx = None
+            for j in range(boundary_idx + 1, min(len(all_words), boundary_idx + 30)):
+                if not _is_structural(all_words[j].get("word", "")):
+                    first_surah_idx = j
+                    break
+
+            if first_surah_idx is not None:
+                b_end = all_words[boundary_idx]["end"]
+                s_start = all_words[first_surah_idx]["start"]
+                surah_start_ms = int((b_end + s_start) / 2.0 * 1000)
+                logger.info(f"  Surah start: MID({b_end:.2f}, {s_start:.2f}) = {surah_start_ms/1000:.2f}s "
+                            f"[w#{first_surah_idx} '{all_words[first_surah_idx]['word']}']")
             else:
-                surah_start_ms = ai_amin_end
-                logger.info(f"  Surah start: AI raw {surah_start_ms/1000:.1f}s (no gap found)")
+                surah_start_ms = fe["amin_end_ms"] + 500
+                logger.info(f"  Surah start: fallback {surah_start_ms/1000:.1f}s")
 
-            # == SURAH END: Find last LONG gap BEFORE the next Takbeer ==
-            # The Surah ends, then there's a structural pause (0.5-2s),
-            # then Takbeer. We want to cut at the START of that pause
-            # (= end of the last Surah word).
+            # ── SURAH END: midpoint(last_surah_word.end, takbeer.start) ──
             surah_end_ms = int(total_ms)
             for t in takbeers:
                 if t["start_ms"] > surah_start_ms + 3000:
-                    ai_takbeer_start = t["start_ms"]
-                    gap = self._find_gap_before(filepath, ai_takbeer_start)
-                    if gap:
-                        surah_end_ms = gap["start_ms"]
-                        logger.info(f"  Surah end: gap_before anchored {ai_takbeer_start/1000:.1f}s -> {surah_end_ms/1000:.1f}s")
+                    tk_idx = t["word_idx"]
+                    last_surah_idx = None
+                    for j in range(tk_idx - 1, max(0, tk_idx - 30), -1):
+                        if not _is_structural(all_words[j].get("word", "")):
+                            last_surah_idx = j
+                            break
+
+                    if last_surah_idx is not None:
+                        s_end = all_words[last_surah_idx]["end"]
+                        t_start = all_words[tk_idx]["start"]
+                        surah_end_ms = int((s_end + t_start) / 2.0 * 1000)
+                        logger.info(f"  Surah end: MID({s_end:.2f}, {t_start:.2f}) = {surah_end_ms/1000:.2f}s "
+                                    f"[w#{last_surah_idx} '{all_words[last_surah_idx]['word']}']")
                     else:
-                        surah_end_ms = ai_takbeer_start
-                        logger.info(f"  Surah end: AI raw {surah_end_ms/1000:.1f}s (no gap found)")
+                        surah_end_ms = t["start_ms"]
                     break
 
-            # If next Fatiha exists, don't go past it
+            # Cap against next Fatiha
             if idx < len(fatiha_ends) - 1:
-                next_fatiha_approx = fatiha_ends[idx + 1]["fatiha_end_ms"] - 40000
-                if surah_end_ms > next_fatiha_approx and next_fatiha_approx > surah_start_ms:
-                    surah_end_ms = next_fatiha_approx
+                next_approx = fatiha_ends[idx + 1]["fatiha_end_ms"] - 40000
+                if surah_end_ms > next_approx > surah_start_ms:
+                    surah_end_ms = next_approx
 
-            # == FATIHA START: Find first LONG gap AFTER previous Rakah's Takbeer ==
+            # ── FATIHA START ──
             fatiha_start_ms = 0
             if idx > 0:
-                prev_surah_end = all_surah[idx - 1][1] if all_surah else 0
-                fatiha_start_ms = prev_surah_end
-
+                prev_end = all_surah[idx - 1][1] if all_surah else 0
+                fatiha_start_ms = prev_end
                 for t in reversed(takbeers):
-                    if t["end_ms"] < fe["fatiha_end_ms"] and t["end_ms"] > prev_surah_end:
-                        ai_qiyam_end = t["end_ms"]
-                        gap = self._find_gap_after(filepath, ai_qiyam_end)
-                        if gap:
-                            fatiha_start_ms = gap["end_ms"]
-                            logger.info(f"  Fatiha start: gap_after anchored {ai_qiyam_end/1000:.1f}s -> {fatiha_start_ms/1000:.1f}s")
+                    if t["end_ms"] < fe["fatiha_end_ms"] and t["end_ms"] > prev_end:
+                        tk_idx = t["word_idx"]
+                        # Find first word after this takbeer
+                        tk_last = tk_idx
+                        n = normalize_arabic(all_words[tk_idx].get("word", ""))
+                        if not ("الله" in n and "اكبر" in n):
+                            tk_last = tk_idx + 1  # two-word takbeer
+                        nxt = tk_last + 1
+                        if nxt < len(all_words):
+                            t_end_s = all_words[tk_last]["end"]
+                            n_start_s = all_words[nxt]["start"]
+                            fatiha_start_ms = int((t_end_s + n_start_s) / 2.0 * 1000)
                         else:
-                            fatiha_start_ms = ai_qiyam_end
+                            fatiha_start_ms = t["end_ms"]
+                        logger.info(f"  Fatiha start: {fatiha_start_ms/1000:.1f}s")
                         break
 
-            # Safety: minimum surah duration 3s
+            # Safety
             if surah_end_ms - surah_start_ms < 3000:
                 surah_end_ms = min(surah_start_ms + 10000, int(total_ms))
 
