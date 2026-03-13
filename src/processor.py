@@ -518,7 +518,7 @@ class PrayerProcessor:
 
         FATIHA_KEYWORDS = ["الحمد", "رب العالمين", "مالك يوم", "اياك نعبد", "الصراط المستقيم", "المغضوب", "الضالين"]
         
-        for seg in vad_segments:
+        for idx, seg in enumerate(vad_segments):
             text = seg.get("text", "")
             if not text:
                 seg["_type"] = "silence" 
@@ -526,7 +526,13 @@ class PrayerProcessor:
                 
             n_text = normalize_arabic(text)
             
-            has_fatiha = sum(1 for kw in FATIHA_KEYWORDS if normalize_arabic(kw) in n_text)
+            # Sliding window of +/- 3 segments (~10 seconds of speech context) to overcome tiny VAD breaths
+            context_text = " ".join([s.get("text", "") for s in vad_segments[max(0, idx-3):min(len(vad_segments), idx+4)]])
+            n_context = normalize_arabic(context_text)
+            
+            has_fatiha_local = sum(1 for kw in FATIHA_KEYWORDS if normalize_arabic(kw) in n_text)
+            has_fatiha_context = sum(1 for kw in FATIHA_KEYWORDS if normalize_arabic(kw) in n_context)
+            
             has_dhaallin = any(normalize_arabic(m) in n_text for m in FATIHA_END_WORDS)
             has_amin = any(normalize_arabic(m) in n_text for m in AMIN_WORDS)
             
@@ -538,7 +544,7 @@ class PrayerProcessor:
             elif "الله" in n_text and len(n_text.split()) < 3:
                 has_takbeer = True
             
-            if has_fatiha >= 2:
+            if has_fatiha_local >= 1 and has_fatiha_context >= 2:
                 seg["_type"] = "fatiha"
             elif has_dhaallin:
                 seg["_type"] = "fatiha_end"
@@ -546,7 +552,7 @@ class PrayerProcessor:
                 seg["_type"] = "amin"
             elif has_takbeer and len(text.strip().split()) < 5:
                 seg["_type"] = "takbeer"
-            elif has_takbeer and not has_fatiha:
+            elif has_takbeer and has_fatiha_local == 0:
                 seg["_type"] = "mixed_takbeer"
             else:
                 seg["_type"] = "surah"
