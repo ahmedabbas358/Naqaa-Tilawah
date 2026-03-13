@@ -438,8 +438,9 @@ class PrayerProcessor:
             if first_surah_idx is not None:
                 b_end = all_words[boundary_idx]["end"]
                 s_start = all_words[first_surah_idx]["start"]
-                surah_start_ms = int((b_end + s_start) / 2.0 * 1000)
-                logger.info(f"  Surah start: MID({b_end:.2f}, {s_start:.2f}) = {surah_start_ms/1000:.2f}s "
+                # Bias 15% from amin side = cut very close to amin, max room for Surah
+                surah_start_ms = int((b_end + (s_start - b_end) * 0.15) * 1000)
+                logger.info(f"  Surah start: BIAS15({b_end:.2f}, {s_start:.2f}) = {surah_start_ms/1000:.2f}s "
                             f"[w#{first_surah_idx} '{all_words[first_surah_idx]['word']}']")
             else:
                 surah_start_ms = fe["amin_end_ms"] + 500
@@ -459,8 +460,9 @@ class PrayerProcessor:
                     if last_surah_idx is not None:
                         s_end = all_words[last_surah_idx]["end"]
                         t_start = all_words[tk_idx]["start"]
-                        surah_end_ms = int((s_end + t_start) / 2.0 * 1000)
-                        logger.info(f"  Surah end: MID({s_end:.2f}, {t_start:.2f}) = {surah_end_ms/1000:.2f}s "
+                        # Bias 85% from surah side = cut very close to takbeer, max room for Surah
+                        surah_end_ms = int((s_end + (t_start - s_end) * 0.85) * 1000)
+                        logger.info(f"  Surah end: BIAS85({s_end:.2f}, {t_start:.2f}) = {surah_end_ms/1000:.2f}s "
                                     f"[w#{last_surah_idx} '{all_words[last_surah_idx]['word']}']")
                     else:
                         surah_end_ms = t["start_ms"]
