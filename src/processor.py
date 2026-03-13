@@ -1,19 +1,20 @@
 """
-Smart Prayer Audio Processor — v9.0 (Word-Level AI Timestamps)
+Smart Prayer Audio Processor — v10.0 (Directional Acoustic Anchoring)
 
 Architecture:
   Phase 1: Groq Whisper AI transcribes audio with WORD-LEVEL timestamps
-  Phase 2: Scan word timeline for prayer structure markers:
-           - "الضالين" + "آمين" = Fatiha boundary
-           - "الله" + "أكبر" (consecutive) = Takbeer position
-  Phase 3: Cut audio at word-precise timestamps
+  Phase 2: Scan word timeline for prayer structure markers (approximate)
+  Phase 3: DIRECTIONAL SILENCE SEARCH:
+           - For surah_start: find LONGEST gap (>=0.8s) AFTER amin
+           - For surah_end: find LONGEST gap (>=0.8s) BEFORE takbeer
+           - This skips verse-internal micro-pauses (0.2-0.5s breathing)
   
   Fallback: ffmpeg silencedetect when GROQ_API_KEY is missing
 
-Key improvement over v8:
-  - Word-level timestamps eliminate segment grouping ambiguity
-  - Each word (الضالين, آمين, الله, أكبر) gets its own (start, end) timing
-  - Sub-second precision on all cuts
+Key improvement over v9:
+  - Directional search (forward/backward) instead of nearest-point snap
+  - Higher silence threshold (0.8s) avoids verse-internal breaths
+  - Longest-gap priority ensures STRUCTURAL boundary, not micro-pause
 """
 
 import logging
@@ -211,12 +212,11 @@ class PrayerProcessor:
         logger.info(f"  silencedetect: {len(silences)} silences (>{min_dur}s, <{noise_db}dB)")
         return silences
 
-    def _find_nearest_silence(self, filepath: str, target_ms: int,
-                              search_window_ms: int = 4000,
-                              min_dur: float = 0.4, noise_db: int = -30) -> dict:
-        """Find the silence gap closest to the AI target within a time window."""
-        s_s = max(0, (target_ms - search_window_ms) / 1000.0)
-        dur_s = (search_window_ms * 2) / 1000.0
+    def _scan_silences_in_range(self, filepath: str, from_ms: int, to_ms: int,
+                                min_dur: float = 0.8, noise_db: int = -30) -> list:
+        """Scan a specific time range for all silence gaps."""
+        s_s = max(0, from_ms / 1000.0)
+        dur_s = max(0.5, (to_ms - from_ms) / 1000.0)
 
         cmd = [
             "ffmpeg", "-hide_banner",
@@ -229,23 +229,81 @@ class PrayerProcessor:
             res = subprocess.run(cmd, capture_output=True, text=True)
             starts = re.findall(r'silence_start:\s*([\d.]+)', res.stderr)
             ends = re.findall(r'silence_end:\s*([\d.]+)', res.stderr)
-            
-            best_silence = None
-            min_dist = float('inf')
-            
+
+            silences = []
             for i in range(min(len(starts), len(ends))):
                 sil_start = int((s_s + float(starts[i])) * 1000)
                 sil_end = int((s_s + float(ends[i])) * 1000)
-                
-                # Check distance from the silence end to our target
-                dist = abs(sil_end - target_ms)
-                if dist < min_dist:
-                    min_dist = dist
-                    best_silence = {"start_ms": sil_start, "end_ms": sil_end, "dur_ms": sil_end - sil_start}
-            
-            return best_silence
+                silences.append({"start_ms": sil_start, "end_ms": sil_end,
+                                 "dur_ms": sil_end - sil_start})
+            return silences
         except Exception:
+            return []
+
+    def _find_gap_after(self, filepath: str, target_ms: int,
+                        max_search_ms: int = 5000) -> dict:
+        """
+        Find the LONGEST silence gap that starts AT or AFTER target_ms.
+        Searches forward from target_ms up to target_ms + max_search_ms.
+        Uses 0.8s min_dur to skip verse-internal micro-pauses.
+        Returns: {start_ms, end_ms, dur_ms} or None
+        """
+        silences = self._scan_silences_in_range(
+            filepath, target_ms - 500, target_ms + max_search_ms, min_dur=0.8)
+
+        # Filter to silences whose midpoint is AFTER target
+        candidates = [s for s in silences
+                      if (s["start_ms"] + s["end_ms"]) / 2 >= target_ms - 500]
+
+        if not candidates:
+            # Retry with lower threshold
+            silences = self._scan_silences_in_range(
+                filepath, target_ms - 500, target_ms + max_search_ms, min_dur=0.4)
+            candidates = [s for s in silences
+                          if (s["start_ms"] + s["end_ms"]) / 2 >= target_ms - 500]
+
+        if not candidates:
             return None
+
+        # Prefer the LONGEST gap (structural boundary > verse micro-pause)
+        candidates.sort(key=lambda s: s["dur_ms"], reverse=True)
+        best = candidates[0]
+        logger.info(f"    > gap_after({target_ms/1000:.1f}s): "
+                    f"{best['dur_ms']/1000:.2f}s at "
+                    f"{best['start_ms']/1000:.1f}-{best['end_ms']/1000:.1f}s")
+        return best
+
+    def _find_gap_before(self, filepath: str, target_ms: int,
+                         max_search_ms: int = 5000) -> dict:
+        """
+        Find the LONGEST silence gap that ends AT or BEFORE target_ms.
+        Searches backward from target_ms down to target_ms - max_search_ms.
+        Uses 0.8s min_dur to skip verse-internal micro-pauses.
+        Returns: {start_ms, end_ms, dur_ms} or None
+        """
+        silences = self._scan_silences_in_range(
+            filepath, target_ms - max_search_ms, target_ms + 500, min_dur=0.8)
+
+        # Filter to silences whose midpoint is BEFORE target
+        candidates = [s for s in silences
+                      if (s["start_ms"] + s["end_ms"]) / 2 <= target_ms + 500]
+
+        if not candidates:
+            silences = self._scan_silences_in_range(
+                filepath, target_ms - max_search_ms, target_ms + 500, min_dur=0.4)
+            candidates = [s for s in silences
+                          if (s["start_ms"] + s["end_ms"]) / 2 <= target_ms + 500]
+
+        if not candidates:
+            return None
+
+        # Prefer the LONGEST gap (structural boundary > verse micro-pause)
+        candidates.sort(key=lambda s: s["dur_ms"], reverse=True)
+        best = candidates[0]
+        logger.info(f"    < gap_before({target_ms/1000:.1f}s): "
+                    f"{best['dur_ms']/1000:.2f}s at "
+                    f"{best['start_ms']/1000:.1f}-{best['end_ms']/1000:.1f}s")
+        return best
 
     # ══════════════════════════════════════════════════════════════
     #   MAIN PIPELINE
@@ -354,60 +412,62 @@ class PrayerProcessor:
         all_full = []
 
         for idx, fe in enumerate(fatiha_ends):
-            ai_surah_start = fe["amin_end_ms"]
+            logger.info(f"  --- Rakah {idx+1} ---")
+            ai_amin_end = fe["amin_end_ms"]
 
-            # ACOUSTIC SNAP: Find actual physical silence near the AI Amin timestamp
-            # This prevents cutting into the recitation if the AI timestamp is slightly off
-            silence = self._find_nearest_silence(filepath, ai_surah_start, search_window_ms=4000, min_dur=0.4)
-            if silence:
-                surah_start_ms = silence["end_ms"]
-                logger.info(f"  🎙️ Acoustic sync: adjusted surah start {ai_surah_start/1000:.1f}s -> {surah_start_ms/1000:.1f}s")
+            # == SURAH START: Find first LONG gap AFTER the Amin ==
+            # The Amin ends, then there's a structural pause (0.8-3s),
+            # then the Imam starts the Surah. We want to cut right
+            # at the END of that structural pause (= start of recitation).
+            gap = self._find_gap_after(filepath, ai_amin_end)
+            if gap:
+                surah_start_ms = gap["end_ms"]
+                logger.info(f"  Surah start: gap_after anchored {ai_amin_end/1000:.1f}s -> {surah_start_ms/1000:.1f}s")
             else:
-                surah_start_ms = max(0, ai_surah_start - 300)
+                surah_start_ms = ai_amin_end
+                logger.info(f"  Surah start: AI raw {surah_start_ms/1000:.1f}s (no gap found)")
 
-            # Find the FIRST Takbeer after surah starts (this marks Ruku = end of Surah)
-            surah_end_ms = int(total_ms)  # Default: until end
+            # == SURAH END: Find last LONG gap BEFORE the next Takbeer ==
+            # The Surah ends, then there's a structural pause (0.5-2s),
+            # then Takbeer. We want to cut at the START of that pause
+            # (= end of the last Surah word).
+            surah_end_ms = int(total_ms)
             for t in takbeers:
-                if t["start_ms"] > surah_start_ms + 2000:  # At least 2s after surah starts
-                    ai_surah_end = t["start_ms"]
-                    silence = self._find_nearest_silence(filepath, ai_surah_end, search_window_ms=3000, min_dur=0.4)
-                    if silence:
-                        surah_end_ms = silence["start_ms"]
-                        logger.info(f"  🎙️ Acoustic sync: adjusted surah end {ai_surah_end/1000:.1f}s -> {surah_end_ms/1000:.1f}s")
+                if t["start_ms"] > surah_start_ms + 3000:
+                    ai_takbeer_start = t["start_ms"]
+                    gap = self._find_gap_before(filepath, ai_takbeer_start)
+                    if gap:
+                        surah_end_ms = gap["start_ms"]
+                        logger.info(f"  Surah end: gap_before anchored {ai_takbeer_start/1000:.1f}s -> {surah_end_ms/1000:.1f}s")
                     else:
-                        surah_end_ms = max(surah_start_ms + 1000, ai_surah_end - 200)
-                        
-                    logger.info(f"  🔔 Rak {idx+1} Surah ends near Takbeer")
+                        surah_end_ms = ai_takbeer_start
+                        logger.info(f"  Surah end: AI raw {surah_end_ms/1000:.1f}s (no gap found)")
                     break
 
             # If next Fatiha exists, don't go past it
             if idx < len(fatiha_ends) - 1:
-                next_fatiha_approx = fatiha_ends[idx + 1]["fatiha_end_ms"] - 40000  # ~40s before next fatiha end
+                next_fatiha_approx = fatiha_ends[idx + 1]["fatiha_end_ms"] - 40000
                 if surah_end_ms > next_fatiha_approx and next_fatiha_approx > surah_start_ms:
                     surah_end_ms = next_fatiha_approx
 
-            # Find Fatiha start (scan backward from Fatiha end word)
+            # == FATIHA START: Find first LONG gap AFTER previous Rakah's Takbeer ==
             fatiha_start_ms = 0
             if idx > 0:
-                # After previous surah end
                 prev_surah_end = all_surah[idx - 1][1] if all_surah else 0
                 fatiha_start_ms = prev_surah_end
-                
-                # Find the last Takbeer before this Fatiha (the Qiyam Takbeer)
+
                 for t in reversed(takbeers):
                     if t["end_ms"] < fe["fatiha_end_ms"] and t["end_ms"] > prev_surah_end:
-                        ai_fatiha_start = t["end_ms"]
-                        silence = self._find_nearest_silence(filepath, ai_fatiha_start, search_window_ms=3000, min_dur=0.4)
-                        if silence:
-                            fatiha_start_ms = silence["end_ms"]
-                            logger.info(f"  🎙️ Acoustic sync: adjusted fatiha start {ai_fatiha_start/1000:.1f}s -> {fatiha_start_ms/1000:.1f}s")
+                        ai_qiyam_end = t["end_ms"]
+                        gap = self._find_gap_after(filepath, ai_qiyam_end)
+                        if gap:
+                            fatiha_start_ms = gap["end_ms"]
+                            logger.info(f"  Fatiha start: gap_after anchored {ai_qiyam_end/1000:.1f}s -> {fatiha_start_ms/1000:.1f}s")
                         else:
-                            fatiha_start_ms = ai_fatiha_start + 100
-                            
-                        logger.info(f"  📗 Rak {idx+1} Fatiha starts near Takbeer")
+                            fatiha_start_ms = ai_qiyam_end
                         break
 
-            # Ensure minimum durations
+            # Safety: minimum surah duration 3s
             if surah_end_ms - surah_start_ms < 3000:
                 surah_end_ms = min(surah_start_ms + 10000, int(total_ms))
 
