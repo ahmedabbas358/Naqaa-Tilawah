@@ -98,10 +98,10 @@ jobs:
             --build-name="$VER" --build-number="$BN" \
             --dart-define="NAQAA_API_BASE=$API" \
             --dart-define="NAQAA_APP_VERSION=$VER"
-          mkdir -p ../dist
-          cp build/app/outputs/flutter-apk/app-release.apk "../dist/naqaa-tilawah-v${VER}-android-universal.apk"
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "../dist/naqaa-tilawah-v${VER}-android-arm64-v8a.apk"
-          cp build/app/outputs/bundle/release/app-release.aab "../dist/naqaa-tilawah-v${VER}-android.aab"
+          mkdir -p "${GITHUB_WORKSPACE}/dist"
+          cp build/app/outputs/flutter-apk/app-release.apk "${GITHUB_WORKSPACE}/dist/naqaa-tilawah-v${VER}-android-universal.apk"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "${GITHUB_WORKSPACE}/dist/naqaa-tilawah-v${VER}-android-arm64-v8a.apk"
+          cp build/app/outputs/bundle/release/app-release.aab "${GITHUB_WORKSPACE}/dist/naqaa-tilawah-v${VER}-android.aab"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -171,8 +171,8 @@ jobs:
             --build-name="$VER" --build-number="$BN" \
             --dart-define="NAQAA_API_BASE=$API" \
             --dart-define="NAQAA_APP_VERSION=$VER"
-          mkdir -p ../dist
-          tar -czf "../dist/naqaa-tilawah-v${VER}-linux-x64.tar.gz" -C build/linux/x64/release/bundle .
+          mkdir -p "${GITHUB_WORKSPACE}/dist"
+          tar -czf "${GITHUB_WORKSPACE}/dist/naqaa-tilawah-v${VER}-linux-x64.tar.gz" -C build/linux/x64/release/bundle .
 
       - uses: actions/upload-artifact@v4
         with:
@@ -200,8 +200,8 @@ jobs:
           flutter build web --release \
             --dart-define="NAQAA_API_BASE=$API" \
             --dart-define="NAQAA_APP_VERSION=$VER"
-          mkdir -p ../dist
-          (cd build/web && zip -r "../../dist/naqaa-tilawah-v${VER}-web.zip" .)
+          mkdir -p "${GITHUB_WORKSPACE}/dist"
+          (cd build/web && zip -r "${GITHUB_WORKSPACE}/dist/naqaa-tilawah-v${VER}-web.zip" .)
 
       - uses: actions/upload-artifact@v4
         with:
@@ -231,9 +231,9 @@ jobs:
             --build-name="$VER" --build-number="$BN" \
             --dart-define="NAQAA_API_BASE=$API" \
             --dart-define="NAQAA_APP_VERSION=$VER"
-          mkdir -p build/ios/ipa/Payload ../dist
+          mkdir -p build/ios/ipa/Payload "${GITHUB_WORKSPACE}/dist"
           cp -r build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
-          (cd build/ios/ipa && zip -r "../../../dist/naqaa-tilawah-v${VER}-ios-unsigned.ipa" Payload)
+          (cd build/ios/ipa && zip -r "${GITHUB_WORKSPACE}/dist/naqaa-tilawah-v${VER}-ios-unsigned.ipa" Payload)
 
       - uses: actions/upload-artifact@v4
         with:
