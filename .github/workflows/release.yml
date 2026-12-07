@@ -315,6 +315,9 @@ jobs:
               },
               method="POST",
           )
-          with urllib.request.urlopen(req, timeout=20) as resp:
-              print("Vercel sync:", resp.status, resp.read().decode())
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  print("Vercel sync:", resp.status, resp.read().decode())
+          except Exception as exc:
+              print(f"Notice: Vercel release sync skipped/deferred ({exc}); you can sync from Admin Dashboard.")
           PY
