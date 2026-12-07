@@ -10,6 +10,6 @@ models/
 admin-web/node_modules/
 admin-web/.next/
 admin-web/out/
-*.txt
-test_*.py
-debug_ffmpeg.py
+/test_*.txt
+/test_*.py
+/debug_ffmpeg.py

@@ -247,6 +247,8 @@ class AnnouncementToggleIn(BaseModel):
 #   HEALTH & REMOTE APP CONFIG
 # ═══════════════════════════════════════
 
+@app.get("/")
+@app.get("/health")
 @app.get("/api/v1/health")
 def health():
     return {
