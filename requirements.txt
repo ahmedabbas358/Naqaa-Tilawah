@@ -1,6 +1,8 @@
 python-telegram-bot[ext]==21.*
 python-dotenv
 pydub
+audioop-lts; python_version >= "3.13"
+static-ffmpeg
 yt-dlp[default]>=2025.3.10
 requests
 pytubefix

@@ -15,13 +15,11 @@ import asyncio
 from collections import defaultdict
 import glob
 import html
-import http.server
 import logging
 import os
 import re
 import shutil
-import socketserver
-import threading
+import sys
 import time
 import uuid
 
@@ -61,7 +59,6 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-_sem_lock = threading.Lock()
 _rate = defaultdict(float)
 _jobs = 0
 
@@ -183,7 +180,7 @@ def kb_mode():
 
 def kb_settings(s: dict):
     yn = lambda k, d=True: "✅" if s.get(k, d) else "❌"
-    q = s.get("quality", "high")
+    q = s.get("quality", "medium")
     ql = {"high": "🟢 عالية", "medium": "🟡 متوسطة", "low": "🔴 خفيفة"}.get(q, q)
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f"🔊 الجودة: {ql}", callback_data="nav:quality")],
@@ -340,6 +337,9 @@ async def on_cb(u: Update, c: ContextTypes.DEFAULT_TYPE):
         else:
             job_ctx = (c.user_data.get("last_jobs") or {}).get(job_id)
             can_retry = bool(job_ctx and os.path.exists(job_ctx["filepath"]))
+            if not can_retry:
+                db_fp, _, _ = db.get_user_pending(uid)
+                can_retry = bool(db_fp and os.path.exists(db_fp) and db.get_job(job_id))
             kb = (
                 InlineKeyboardMarkup([[
                     InlineKeyboardButton(
@@ -360,6 +360,16 @@ async def on_cb(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if d.startswith("retry:"):
         _, job_id, sens = d.split(":", 2)
         job_ctx = (c.user_data.get("last_jobs") or {}).get(job_id)
+        if not job_ctx or not os.path.exists(job_ctx["filepath"]):
+            db_fp, db_title, db_src = db.get_user_pending(uid)
+            db_job = db.get_job(job_id)
+            if db_fp and os.path.exists(db_fp) and db_job:
+                job_ctx = {
+                    "filepath": db_fp,
+                    "mode": db_job.get("mode", "merged"),
+                    "title": db_job.get("title") or db_title,
+                    "source_type": db_job.get("source_type") or db_src,
+                }
         if not job_ctx or not os.path.exists(job_ctx["filepath"]):
             await q.edit_message_text("⚠️ الملف المؤقت انتهت صلاحيته. أرسل الملف أو الرابط من جديد.")
             return
@@ -781,31 +791,16 @@ async def _process(query, ctx, filepath, mode, uid, title,
         )
 
 
-def run_dummy_server():
-    """Start a non-blocking HTTP healthcheck server for Railway."""
-    port_str = os.environ.get("PORT", "8000")
+def _ensure_local_ffmpeg():
+    """Ensure ffmpeg/ffprobe are available on PATH when running locally."""
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        return
     try:
-        port = int(port_str)
-    except ValueError:
-        port = 8000
-
-    class Handler(http.server.SimpleHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.send_header("Content-type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"OK")
-
-        def log_message(self, format, *args):
-            pass
-
-    try:
-        socketserver.TCPServer.allow_reuse_address = True
-        with socketserver.TCPServer(("", port), Handler) as httpd:
-            logger.info(f"Dummy web server started on port {port}")
-            httpd.serve_forever()
-    except Exception as e:
-        logger.error(f"Failed to start dummy server: {e}")
+        import static_ffmpeg
+        static_ffmpeg.add_paths()
+        logger.info("Loaded FFmpeg/FFprobe via static-ffmpeg.")
+    except ImportError:
+        logger.warning("FFmpeg not found on PATH; install FFmpeg or static-ffmpeg.")
 
 
 # ═══════════════════════════════════════
@@ -813,9 +808,14 @@ def run_dummy_server():
 # ═══════════════════════════════════════
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
     if not TELEGRAM_BOT_TOKEN:
         logger.error("❌ Set TELEGRAM_BOT_TOKEN in .env")
         return
+
+    _ensure_local_ffmpeg()
 
     # Restore saved GROQ_API_KEY from SQLite if not set in environment
     saved_groq = db.get_config("groq_api_key", "")
@@ -828,8 +828,6 @@ def main():
         f"Processing mode: {'Hybrid AI + ML + Acoustic' if groq_ready else f'ML v{ml_ver} + Acoustic'}"
     )
     logger.info(f"Admin IDs: {sorted(ADMIN_IDS)}")
-
-    threading.Thread(target=run_dummy_server, daemon=True).start()
 
     app = (
         Application.builder()
@@ -853,20 +851,7 @@ def main():
     )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_link))
 
-    import requests
-    try:
-        requests.get(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteWebhook?drop_pending_updates=True",
-            timeout=10,
-        )
-        logger.info("Webhook deleted and pending updates dropped.")
-    except Exception as e:
-        logger.warning(f"Could not drop webhook: {e}")
-
-    logger.info("Waiting 3s for old container shutdown...")
-    time.sleep(3)
-
-    logger.info("🕌 Bot started! Starting long polling...")
+    logger.info("🕌 Local bot started! Starting long polling...")
     try:
         asyncio.get_event_loop()
     except RuntimeError:

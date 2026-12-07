@@ -117,6 +117,23 @@ class TestMLEngineAndTraining(unittest.TestCase):
         self.assertTrue(all(v["promoted"] for v in rep.values()))
         self.assertGreater(rep["transition"]["real_samples"], 0)
 
+    def test_good_feedback_skips_inconsistent_all_zero_multi_rakah_snapshot(self):
+        bad_snap = {
+            "islands": [
+                {"start_ms": 0, "end_ms": 30000, "dur_ms": 30000, "features": [3.4, 0.0, 0.5, 0.0, 0.1, 0.3, 0.1, 0.0, 1.0, 0.0, 0.0], "predicted_transition": False},
+            ],
+            "fatiha_gaps": [
+                {"g_start": 30000, "g_end": 31200, "gap_dur": 1200, "t_rel": 30600, "features": [1.0, 0.1, 0.78, 0.5, 0.9, 0.3, 0.4, 0.0, 1.0], "chosen": True},
+            ],
+            "boundaries": [
+                {"prev_end": 80000, "cur_start": 84000, "features": [1.6, 0.16, 1.0, 1.4, 4.3, 0.0], "chosen": False},
+            ],
+        }
+        db.log_job("job_legacy_0", 1339627053, "merged", title="legacy", duration_sec=120.0, rakahs_detected=2, engine_used="ml_acoustic", features_snapshot=bad_snap)
+        added = ml_engine.learn_from_feedback("job_legacy_0", "good")
+        # Only fatiha_split is kept; inconsistent all-0 transition & boundary rows are skipped
+        self.assertEqual(added, 1)
+
     def test_ml_benchmark_suite_passes(self):
         results = run_ml_benchmark()
         self.assertEqual(len(results), 2)

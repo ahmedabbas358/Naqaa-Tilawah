@@ -312,6 +312,45 @@ class TestAcousticPipeline(unittest.TestCase):
         self.assertGreaterEqual(trimmed, 27700)
         self.assertLessEqual(trimmed, 27920)
 
+    def test_quiet_short_amin_is_trimmed_and_quiet_taraweeh_takbeer_pruned(self):
+        # 2 edited Taraweeh rakahs with a quiet inter-rakah Takbeer (0.6s/1.0s gaps)
+        # AND a quiet short 500ms Amin burst in Rakah 1 after 1.5s gap.
+        rakah1 = (
+            _tone_pcm(33000, -14.0, noise_dbfs=-42.0) +
+            _silence_pcm(1500, noise_dbfs=-42.0) +
+            _tone_pcm(500, -21.0, noise_dbfs=-42.0) +    # brief quiet congregation Amin
+            _silence_pcm(1400, noise_dbfs=-42.0) +
+            _tone_pcm(60000, -14.0, noise_dbfs=-42.0)     # Surah 1
+        )
+        bridge = (
+            _silence_pcm(600, noise_dbfs=-42.0) +
+            _tone_pcm(2400, -22.0, noise_dbfs=-42.0) +    # bowing Takbeer (quieter off-axis voice)
+            _silence_pcm(1000, noise_dbfs=-42.0)
+        )
+        rakah2 = (
+            _tone_pcm(32000, -14.0, noise_dbfs=-42.0) +
+            _silence_pcm(400, noise_dbfs=-42.0) +
+            _tone_pcm(600, -21.0, noise_dbfs=-42.0) +
+            _silence_pcm(500, noise_dbfs=-42.0) +
+            _tone_pcm(50000, -14.0, noise_dbfs=-42.0)
+        )
+        pcm = rakah1 + bridge + rakah2
+        total_ms = int(len(pcm) / 2 / SAMPLE_RATE * 1000)
+        chunks = [pcm[i:i + 16384] for i in range(0, len(pcm), 16384)]
+        frame_db = compute_frame_db_from_pcm_chunks(chunks, SAMPLE_RATE, 40, HOP_MS)
+        islands = frames_to_islands(frame_db, HOP_MS, total_ms)
+
+        snap = {}
+        proc = PrayerProcessor({"remove_fatiha": True})
+        fatiha, surah, full = proc._run_acoustic_pipeline(frame_db, islands, total_ms, collector=snap)
+        self.assertEqual(len(full), 2)
+        self.assertEqual(len(surah), 2)
+        # Quiet 500ms Amin (~34.5..35.0s) must fall BEFORE Surah 1 split (~35.7s)
+        self.assertGreaterEqual(surah[0][0], 35000)
+        # Collector must record positive transition & boundary examples after split
+        self.assertTrue(any(x["predicted_transition"] for x in snap["islands"]))
+        self.assertTrue(any(b["chosen"] for b in snap["boundaries"]))
+
 
 class TestHybridAIPipelineAndSurahRecognition(unittest.TestCase):
     def _make_flat_db(self, total_ms: int, gaps: list) -> tuple:

@@ -365,6 +365,17 @@ def generate_bootstrap_dataset() -> dict:
             _jitter(0.65, 0.18), _jitter(0.35, 0.20), is_first, 1.0 - is_first, 0.0,
         ]))
 
+        # Edited-compilation inter-Rakah Takbeer (bowing/rising off-axis voice, 1.5-3.5s,
+        # noticeably quieter than main recitation, surrounded by tight video edits)
+        dur = rng.uniform(1600, 3500)
+        gb = rng.uniform(350, 1400)
+        ga = rng.uniform(600, 3200)
+        data["transition"].append((1, [
+            math.log1p(dur / 1000.0), math.log1p(gb / 1000.0), math.log1p(ga / 1000.0),
+            _jitter(-0.90, 0.28), _jitter(-0.35, 0.28), _jitter(0.30, 0.12),
+            _jitter(0.08, 0.05), _jitter(0.12, 0.10), 0.0, 0.0, 1.0 if (dur <= 2400 and ga >= 2800) else 0.0,
+        ]))
+
         # NEGATIVE (label=0): Normal continuous Quranic verse island (4-40s, short pauses, low local silence)
         dur = rng.uniform(4500, 35000)
         gb = _jitter(550, 300)
@@ -415,6 +426,17 @@ def generate_bootstrap_dataset() -> dict:
             math.log1p(span / 1000.0), 0.0,
             math.log1p(span / 1000.0), math.log1p(span / 1000.0),
             math.log1p(rng.uniform(20000, 120000) / 1000.0), 0.0,
+        ]))
+
+        # Edited-compilation inter-Rakah bridge (1 pruned Takbeer, 3.0-8.0s span, long prev block)
+        span = rng.uniform(3200, 8200)
+        max_g = rng.uniform(1400, 3800)
+        tot_sil = min(span, max_g + rng.uniform(700, 2200))
+        data["rakah_boundary"].append((1, [
+            math.log1p(span / 1000.0), 1.0 / 6.0,
+            math.log1p(max_g / 1000.0), math.log1p(tot_sil / 1000.0),
+            math.log1p(rng.uniform(60000, 180000) / 1000.0),
+            1.0 if span >= 4500 else 0.0,
         ]))
 
         # NEGATIVE: Intra-Surah / post-Amin pause (0.6-3.2s, 0 pruned bursts)
@@ -669,12 +691,23 @@ class PrayerMLEngine:
             return 0
 
         items = []
+        rakahs_det = int(job.get("rakahs_detected", 0) or 0)
         if feedback == "good":
-            for item in snapshot.get("islands", []):
+            islands_snap = snapshot.get("islands", [])
+            bnds_snap = snapshot.get("boundaries", [])
+            has_pos_trans = any(bool(x.get("predicted_transition")) for x in islands_snap)
+            has_pos_bnd = any(bool(b.get("chosen")) for b in bnds_snap)
+            # Guard against legacy pre-sync snapshots where split_edited_taraweeh left all-0 transitions/boundaries
+            skip_all_zero_multi = (rakahs_det >= 2 and not has_pos_bnd)
+            for item in islands_snap:
+                if skip_all_zero_multi and not has_pos_trans:
+                    continue
                 items.append(("transition", 1 if item.get("predicted_transition") else 0, item["features"], "user_feedback", 1.8, job_id))
             for cand in snapshot.get("fatiha_gaps", []):
                 items.append(("fatiha_split", 1 if cand.get("chosen") else 0, cand["features"], "user_feedback", 1.8, job_id))
-            for bnd in snapshot.get("boundaries", []):
+            for bnd in bnds_snap:
+                if skip_all_zero_multi:
+                    continue
                 items.append(("rakah_boundary", 1 if bnd.get("chosen") else 0, bnd["features"], "user_feedback", 1.8, job_id))
 
         elif feedback == "missed_fatiha":

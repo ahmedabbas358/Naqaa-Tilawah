@@ -416,6 +416,15 @@ def prune_transition_islands(islands: list, total_ms: int, frame_db: list = None
     if frame_db:
         _, exit_thresh, speech_p85 = _estimate_thresholds(frame_db)
 
+    def _island_mean_db(s_i: int, e_i: int) -> float:
+        if not frame_db:
+            return speech_p85
+        i0 = max(0, s_i // hop_ms)
+        i1 = min(len(frame_db), max(i0 + 1, int(math.ceil(e_i / hop_ms))))
+        raw = frame_db[i0:i1]
+        active = [x for x in raw if x >= exit_thresh - 2.0] or raw
+        return sum(active) / len(active)
+
     sens_bias = 0.0
     if sensitivity == "kept_takbeer":
         sens_bias = 0.12
@@ -429,6 +438,7 @@ def prune_transition_islands(islands: list, total_ms: int, frame_db: list = None
         gap_after = (islands[k + 1][0] if k + 1 < n else total_ms) - e_ms
 
         heur_trans = False
+        is_quiet_edited_takbeer = False
 
         # 1. Middle Ruku/Sujud/Sitting burst (Takbeer / Tasmi')
         if dur <= 5200:
@@ -436,6 +446,25 @@ def prune_transition_islands(islands: list, total_ms: int, frame_db: list = None
                 heur_trans = True
             elif (gap_before >= 2800 and gap_after >= 1200) or (gap_after >= 2800 and gap_before >= 1200):
                 heur_trans = True
+
+        # 1b. Edited-compilation inter-Rakah Takbeer (bowing/rising off-axis voice
+        # sandwiched cleanly between two long >=15s recitation islands)
+        if (
+            not heur_trans
+            and frame_db
+            and 0 < k < n - 1
+            and 1400 <= dur <= 3800
+            and gap_before >= 300
+            and gap_after >= 500
+            and (islands[k - 1][1] - islands[k - 1][0]) >= 15000
+            and (islands[k + 1][1] - islands[k + 1][0]) >= 15000
+        ):
+            cur_db = _island_mean_db(s_ms, e_ms)
+            prev_db = _island_mean_db(*islands[k - 1])
+            next_db = _island_mean_db(*islands[k + 1])
+            if cur_db <= speech_p85 - 4.5 and cur_db <= min(prev_db, next_db) - 3.5:
+                heur_trans = True
+                is_quiet_edited_takbeer = True
 
         # 2. Opening Takbeer at file start
         if not heur_trans and k == 0 and dur <= 2400 and gap_after >= 350 and n > 1:
@@ -463,11 +492,17 @@ def prune_transition_islands(islands: list, total_ms: int, frame_db: list = None
         if ml_weight > 0.0 and feats is not None:
             ml_prob = ml_engine.predict("transition", feats)
             h_score = 1.0 if heur_trans else 0.0
-            combined = (1.0 - ml_weight) * h_score + ml_weight * ml_prob + sens_bias
+            eff_w = min(ml_weight, 0.35) if is_quiet_edited_takbeer else ml_weight
+            combined = (1.0 - eff_w) * h_score + eff_w * ml_prob + sens_bias
             # Safety guards: never drop long recitation islands; never drop mid-verse speech
             if dur > 6000:
                 is_transition = False
-            elif gap_before < 1200 and gap_after < 1200 and k not in (0, n - 1):
+            elif (
+                not is_quiet_edited_takbeer
+                and gap_before < 1200
+                and gap_after < 1200
+                and k not in (0, n - 1)
+            ):
                 is_transition = False
             else:
                 is_transition = combined >= 0.50
@@ -728,9 +763,9 @@ def find_fatiha_split_acoustic(sub_islands: list, frame_db: list, hop_ms: int,
     if max_offset <= min_offset:
         return -1
 
-    speech_p85 = -15.0
+    speech_p85, exit_thresh = -15.0, -30.0
     if frame_db:
-        _, _, speech_p85 = _estimate_thresholds(frame_db)
+        _, exit_thresh, speech_p85 = _estimate_thresholds(frame_db)
 
     early_floor = 7500 if rec_dur < 32000 else 15000
     candidates = []
@@ -797,6 +832,7 @@ def find_fatiha_split_acoustic(sub_islands: list, frame_db: list, hop_ms: int,
             score = heur_score
 
         candidates.append({
+            "k": k,
             "g_start": g_start,
             "g_end": g_end,
             "gap_dur": gap_dur,
@@ -832,10 +868,40 @@ def find_fatiha_split_acoustic(sub_islands: list, frame_db: list, hop_ms: int,
         if not clearly_stronger_later:
             best = first_clear
 
+    # If chosen cut sits right BEFORE a brief/soft isolated "Amin" burst (rather than
+    # full-voice Huruf Muqatta'at like Alif-Lam-Mim), advance the cut past that burst.
+    next_k = best["k"] + 1
+    if not best["has_amin_shape"] and next_k < len(sub_islands) - 1:
+        amin_s, amin_e = sub_islands[next_k]
+        amin_dur = amin_e - amin_s
+        after_cand = next((c for c in candidates if c["k"] == next_k), None)
+        next_recit_dur = sub_islands[next_k + 1][1] - sub_islands[next_k + 1][0]
+        if (
+            after_cand is not None
+            and 220 <= amin_dur <= 1800
+            and after_cand["gap_dur"] >= 350
+            and next_recit_dur >= 3000
+        ):
+            amin_db = speech_p85
+            if frame_db:
+                a0 = max(0, amin_s // hop_ms)
+                a1 = min(len(frame_db), max(a0 + 1, int(math.ceil(amin_e / hop_ms))))
+                asl = frame_db[a0:a1]
+                active_asl = [x for x in asl if x >= exit_thresh - 2.0] or asl
+                if active_asl:
+                    amin_db = sum(active_asl) / len(active_asl)
+            is_short_or_quiet_amin = (
+                amin_dur <= 900
+                or best["gap_dur"] < 900
+                or amin_db <= speech_p85 - 5.0
+            )
+            if is_short_or_quiet_amin:
+                best = after_cand
+
     if sensitivity == "missed_fatiha":
         min_required = 220
     elif sensitivity == "clipped_surah":
-        min_required = 450 if best["has_amin_shape"] else 550
+        min_required = 450 if (best["has_amin_shape"] or best["k"] > 0) else 550
     else:
         min_required = 280 if best["has_amin_shape"] else 400
 
@@ -1535,6 +1601,54 @@ class PrayerProcessor:
             split_grps = split_edited_taraweeh_group(grp)
             expanded_groups.extend(split_grps)
         rakah_groups = expanded_groups
+
+        # Keep ML collector synchronized with post-expansion groups so user feedback &
+        # teacher distillation never receive stale pre-split all-negative labels.
+        if collector is not None:
+            kept_spans = {(s, e) for grp in rakah_groups for (s, e) in grp}
+            for item in collector.get("islands", []):
+                item["predicted_transition"] = (item["start_ms"], item["end_ms"]) not in kept_spans
+
+            existing_bnds = collector.setdefault("boundaries", [])
+            bnd_by_ends = {(b["prev_end"], b["cur_start"]): b for b in existing_bnds}
+            for b in existing_bnds:
+                b["chosen"] = False
+            for r_i in range(len(rakah_groups) - 1):
+                prev_end_ms = rakah_groups[r_i][-1][1]
+                cur_start_ms = rakah_groups[r_i + 1][0][0]
+                if (prev_end_ms, cur_start_ms) in bnd_by_ends:
+                    bnd_by_ends[(prev_end_ms, cur_start_ms)]["chosen"] = True
+                elif len(existing_bnds) < 100:
+                    pruned_between = 0
+                    max_g = 0
+                    sil_sum = 0
+                    cursor = prev_end_ms
+                    for s_i, e_i in islands:
+                        if s_i >= prev_end_ms and e_i <= cur_start_ms:
+                            pruned_between += 1
+                            g = max(0, s_i - cursor)
+                            sil_sum += g
+                            if g > max_g:
+                                max_g = g
+                            cursor = e_i
+                    g_last = max(0, cur_start_ms - cursor)
+                    sil_sum += g_last
+                    if g_last > max_g:
+                        max_g = g_last
+                    prev_block_dur = rakah_groups[r_i][-1][1] - rakah_groups[r_i][0][0]
+                    existing_bnds.append({
+                        "prev_end": prev_end_ms,
+                        "cur_start": cur_start_ms,
+                        "features": extract_boundary_features(
+                            cur_start_ms - prev_end_ms,
+                            pruned_between,
+                            max_g,
+                            sil_sum,
+                            prev_block_dur,
+                        ),
+                        "chosen": True,
+                    })
+
         logger.info(f"  Engine isolated {len(rakah_groups)} rakah block(s)")
 
         # Check which Rakahs ended right at a boundary without an already-pruned Takbeer island
