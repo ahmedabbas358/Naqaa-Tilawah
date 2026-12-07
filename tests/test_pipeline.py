@@ -1,0 +1,493 @@
+import ast
+from array import array
+import math
+import os
+import py_compile
+import random
+import sys
+import types
+import unittest
+from unittest.mock import patch
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_DIR = os.path.join(ROOT_DIR, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from ai_recognizer import AIRecognizer
+from processor import (
+    HOP_MS,
+    SAMPLE_RATE,
+    PrayerProcessor,
+    compute_frame_db_from_pcm_chunks,
+    find_fatiha_split_acoustic,
+    frames_to_islands,
+    group_rakahs_acoustic,
+    hybrid_segment_prayer,
+    prune_transition_islands,
+)
+
+
+def _tone_pcm(dur_ms: int, dbfs: float, freq: float = 280.0, noise_dbfs: float = -90.0) -> bytes:
+    """Generate signed 16-bit LE mono PCM audio at SAMPLE_RATE."""
+    n = int(SAMPLE_RATE * dur_ms / 1000)
+    amp = 32767.0 * (10.0 ** (dbfs / 20.0))
+    noise_amp = 32767.0 * (10.0 ** (noise_dbfs / 20.0)) if noise_dbfs > -85.0 else 0.0
+    rng = random.Random(42)
+    arr = array("h")
+    two_pi_f = 2.0 * math.pi * freq / SAMPLE_RATE
+    for i in range(n):
+        val = amp * math.sin(two_pi_f * i)
+        if noise_amp > 0:
+            val += rng.uniform(-noise_amp, noise_amp) * 1.4
+        val = max(-32767, min(32767, int(val)))
+        arr.append(val)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr.tobytes()
+
+
+def _silence_pcm(dur_ms: int, noise_dbfs: float = -90.0) -> bytes:
+    n = int(SAMPLE_RATE * dur_ms / 1000)
+    noise_amp = 32767.0 * (10.0 ** (noise_dbfs / 20.0)) if noise_dbfs > -85.0 else 0.0
+    rng = random.Random(101)
+    arr = array("h")
+    for _ in range(n):
+        val = int(rng.uniform(-noise_amp, noise_amp) * 1.4) if noise_amp > 0 else 0
+        arr.append(max(-32767, min(32767, val)))
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr.tobytes()
+
+
+def _build_realistic_prayer_pcm(noise_dbfs: float = -90.0, voice_dbfs: float = -12.0) -> tuple:
+    """
+    Build a realistic 2-Rakah prayer PCM stream and return (pcm_bytes, metadata_ms).
+    Includes opening Takbeer, Fatiha with verse pauses + Amin, post-Amin pause,
+    Surah (with Huruf Muqatta'at 'الم' + pause in Rakah 1!), Ruku, Tasmi',
+    Sujud 1, Sitting, Sujud 2, Rakah 2, and final Tashahhud + Tasleem.
+    """
+    parts = []
+    t = 0
+
+    def add_voice(dur_ms):
+        nonlocal t
+        parts.append(_tone_pcm(dur_ms, voice_dbfs, noise_dbfs=noise_dbfs))
+        s = t
+        t += dur_ms
+        return s, t
+
+    def add_pause(dur_ms):
+        nonlocal t
+        parts.append(_silence_pcm(dur_ms, noise_dbfs=noise_dbfs))
+        s = t
+        t += dur_ms
+        return s, t
+
+    # Opening Takbeer
+    add_voice(1000)
+    add_pause(600)
+
+    # Rakah 1: Fatiha (~22s with short 400ms verse pauses + Amin)
+    r1_fatiha_start = t
+    for d in (4500, 4000, 3500, 4000, 4500):
+        add_voice(d)
+        add_pause(350)
+    add_voice(1400)  # Amin
+    r1_amin_end = t
+    add_pause(1400)  # Post-Amin structural pause
+    r1_surah_start = t
+
+    # Surah 1 starts with "الم" (1.2s) + 1.8s pause + continuous verses (~35s)
+    add_voice(1200)
+    add_pause(1800)
+    for d in (6000, 7000, 6500, 7500, 6000):
+        add_voice(d)
+        add_pause(500)
+    r1_surah_end = t
+
+    # Ruku + Sujud cluster 1
+    add_pause(400)
+    add_voice(1000)  # Ruku Takbeer
+    add_pause(5500)  # Ruku
+    add_voice(2800)  # Sami'a Allahu liman hamidah + Rabbana wa laka al-hamd
+    add_pause(2200)
+    add_voice(1000)  # Sujud 1 Takbeer
+    add_pause(5500)  # Sujud 1
+    add_voice(1000)  # Sitting Takbeer
+    add_pause(2500)  # Sitting
+    add_voice(1000)  # Sujud 2 Takbeer
+    add_pause(5500)  # Sujud 2
+    add_voice(1000)  # Rising Takbeer
+    add_pause(500)
+
+    # Rakah 2: Fatiha (~20s) + Surah 2 (~30s)
+    r2_fatiha_start = t
+    for d in (4000, 3800, 3500, 4000, 3800):
+        add_voice(d)
+        add_pause(350)
+    add_voice(1300)  # Amin
+    r2_amin_end = t
+    add_pause(1500)  # Post-Amin structural pause
+    r2_surah_start = t
+    for d in (7000, 7500, 7000, 7000):
+        add_voice(d)
+        add_pause(450)
+    r2_surah_end = t
+
+    # Final Ruku + Sujud + Tashahhud + Tasleem
+    add_pause(400)
+    add_voice(1000)
+    add_pause(5000)
+    add_voice(2600)
+    add_pause(2000)
+    add_voice(1000)
+    add_pause(5000)
+    add_voice(1000)
+    add_pause(2000)
+    add_voice(1000)
+    add_pause(12000)  # Tashahhud
+    add_voice(2200)   # Tasleem
+
+    meta = {
+        "total_ms": t,
+        "r1_fatiha_start": r1_fatiha_start,
+        "r1_amin_end": r1_amin_end,
+        "r1_surah_start": r1_surah_start,
+        "r1_surah_end": r1_surah_end,
+        "r2_fatiha_start": r2_fatiha_start,
+        "r2_amin_end": r2_amin_end,
+        "r2_surah_start": r2_surah_start,
+        "r2_surah_end": r2_surah_end,
+    }
+    return b"".join(parts), meta
+
+
+class TestSyntaxAndImports(unittest.TestCase):
+    def test_all_python_files_compile(self):
+        py_files = [
+            os.path.join(SRC_DIR, f)
+            for f in os.listdir(SRC_DIR)
+            if f.endswith(".py")
+        ] + [os.path.join(ROOT_DIR, "test_processor.py")]
+        for path in py_files:
+            with open(path, "r", encoding="utf-8") as fh:
+                ast.parse(fh.read(), filename=path)
+            py_compile.compile(path, doraise=True)
+
+    def test_bot_extract_url_with_mocked_telegram(self):
+        # Mock telegram and dotenv if absent locally so we can import bot helper logic
+        fake_telegram = types.ModuleType("telegram")
+        fake_telegram.Update = object
+        fake_telegram.InputFile = object
+        fake_telegram.InlineKeyboardButton = lambda *a, **k: None
+        fake_telegram.InlineKeyboardMarkup = lambda *a, **k: None
+
+        fake_ext = types.ModuleType("telegram.ext")
+        for cls_name in (
+            "Application", "CallbackQueryHandler", "CommandHandler",
+            "MessageHandler", "ContextTypes",
+        ):
+            setattr(fake_ext, cls_name, types.SimpleNamespace(DEFAULT_TYPE=object))
+        fake_ext.filters = types.SimpleNamespace(
+            AUDIO=1, VOICE=2, VIDEO=4, TEXT=8, COMMAND=16,
+            Document=types.SimpleNamespace(ALL=32),
+        )
+
+        with patch.dict(sys.modules, {"telegram": fake_telegram, "telegram.ext": fake_ext}):
+            if "bot" in sys.modules:
+                del sys.modules["bot"]
+            import bot
+            self.assertEqual(
+                bot._extract_url("تلاوة خاشعة https://youtu.be/abc123XYZ!"),
+                "https://youtu.be/abc123XYZ",
+            )
+            self.assertEqual(bot._extract_url("hello world"), "")
+
+
+class TestAcousticPipeline(unittest.TestCase):
+    def _run_acoustic(self, pcm_bytes: bytes, total_ms: int):
+        chunks = [pcm_bytes[i:i + 16384] for i in range(0, len(pcm_bytes), 16384)]
+        frame_db = compute_frame_db_from_pcm_chunks(chunks, SAMPLE_RATE, 40, HOP_MS)
+        islands = frames_to_islands(frame_db, HOP_MS, total_ms)
+        proc = PrayerProcessor({"remove_fatiha": True})
+        fatiha, surah, full = proc._run_acoustic_pipeline(frame_db, islands, total_ms)
+        return islands, fatiha, surah, full
+
+    def test_clean_two_rakah_prayer_preserves_muqattaat_and_removes_ruku_sujud(self):
+        pcm, meta = _build_realistic_prayer_pcm(noise_dbfs=-90.0, voice_dbfs=-12.0)
+        _, fatiha, surah, full = self._run_acoustic(pcm, meta["total_ms"])
+
+        self.assertEqual(len(full), 2, f"Expected 2 rakahs, got {full}")
+        self.assertEqual(len(surah), 2)
+        self.assertEqual(len(fatiha), 2)
+
+        # Rakah 1 Fatiha split must be in the post-Amin pause (between r1_amin_end and r1_surah_start)
+        s1_start, s1_end = surah[0]
+        self.assertGreaterEqual(s1_start, meta["r1_amin_end"] - 200)
+        self.assertLessEqual(s1_start, meta["r1_surah_start"] + 200)
+        # Ensure "الم" (first 1.2s of Surah 1) was NOT dropped!
+        self.assertLess(s1_start, meta["r1_surah_start"] + 300)
+        # Ensure Ruku/Sujud were NOT included at end of Surah 1
+        self.assertLessEqual(abs(s1_end - meta["r1_surah_end"]), 700)
+
+        # Rakah 2 split & end
+        s2_start, s2_end = surah[1]
+        self.assertGreaterEqual(s2_start, meta["r2_amin_end"] - 200)
+        self.assertLessEqual(s2_start, meta["r2_surah_start"] + 200)
+        self.assertLessEqual(abs(s2_end - meta["r2_surah_end"]), 700)
+
+    def test_noisy_mosque_ac_prayer_still_segments_accurately(self):
+        # Mosque AC hum at -22 dBFS, Imam recitation at -10 dBFS (old static -25dB failed!)
+        pcm, meta = _build_realistic_prayer_pcm(noise_dbfs=-22.0, voice_dbfs=-10.0)
+        _, fatiha, surah, full = self._run_acoustic(pcm, meta["total_ms"])
+
+        self.assertEqual(len(full), 2, f"Expected 2 rakahs in noisy audio, got {full}")
+        self.assertEqual(len(surah), 2)
+        self.assertEqual(len(fatiha), 2)
+        self.assertLessEqual(abs(surah[0][0] - (meta["r1_amin_end"] + 700)), 1000)
+        self.assertLessEqual(abs(surah[1][0] - (meta["r2_amin_end"] + 700)), 1000)
+
+    def test_synthetic_fast_prayer_from_test_processor(self):
+        # Replicates test_processor.py synthetic 2-rakah timing
+        rakah = (
+            _tone_pcm(8000, -12.0) +
+            _silence_pcm(1200) +
+            _tone_pcm(15000, -10.0) +
+            _tone_pcm(800, -8.0) +
+            _silence_pcm(5000) +
+            _tone_pcm(800, -8.0) +
+            _silence_pcm(5000) +
+            _silence_pcm(2000) +
+            _silence_pcm(5000)
+        )
+        boundary = _tone_pcm(800, -8.0) + _silence_pcm(8000) + _tone_pcm(800, -8.0)
+        full_pcm = rakah + boundary + rakah
+        total_ms = int(len(full_pcm) / 2 / SAMPLE_RATE * 1000)
+
+        _, fatiha, surah, full = self._run_acoustic(full_pcm, total_ms)
+        self.assertEqual(len(full), 2)
+        self.assertEqual(len(surah), 2)
+        self.assertEqual(len(fatiha), 2)
+        for s_ms, e_ms in surah:
+            self.assertAlmostEqual((e_ms - s_ms) / 1000.0, 15.8, delta=1.5)
+
+
+class TestHybridAIPipelineAndSurahRecognition(unittest.TestCase):
+    def _make_flat_db(self, total_ms: int, gaps: list) -> tuple:
+        """Build synthetic frame_db & islands where `gaps` are silent (-55 dB) and rest is -12 dB."""
+        n_frames = total_ms // HOP_MS
+        db = [-12.0] * n_frames
+        for gs, ge in gaps:
+            for idx in range(max(0, gs // HOP_MS), min(n_frames, ge // HOP_MS)):
+                db[idx] = -55.0
+        islands = frames_to_islands(db, HOP_MS, total_ms)
+        return db, islands
+
+    def test_hybrid_ignores_quran_amin_quran_akbar_and_qunoot(self):
+        # Timeline (seconds):
+        # 0-18: Fatiha 1 ("الحمد لله رب العالمين ... غير المغضوب عليهم ولا الضالين") [NO AMIN word!]
+        # 18-19.5: silence
+        # 19.5-40: Surah At-Tin ("بسم الله الرحمن الرحيم والتين والزيتون وطور سينين وهذا البلد الأمين ... ولذكر الله أكبر")
+        # 40-41: silence
+        # 41-42.2: Ruku Takbeer ("الله أكبر")
+        # 42.2-50: Ruku silence
+        # 50-53: "سمع الله لمن حمده ربنا ولك الحمد"
+        # 53-75: Dua Qunoot ("اللهم اهدنا فيمن هديت ... آمين ... آمين ...")
+        # 75-85: Sujud silence
+        # 85-103: Fatiha 2 + "آمين"
+        # 103-104.5: silence
+        # 104.5-120: Surah Al-Ikhlas ("بسم الله الرحمن الرحيم قل هو الله أحد ...")
+        # 120-121: silence
+        # 121-122: Ruku Takbeer ("الله أكبر")
+        # 122-130: Ruku silence
+        total_ms = 130000
+        gaps = [
+            (18000, 19500),
+            (40000, 41000),
+            (42200, 50000),
+            (53000, 55000),
+            (75000, 85000),
+            (103000, 104500),
+            (120000, 121000),
+            (122000, 130000),
+        ]
+        db, islands = self._make_flat_db(total_ms, gaps)
+
+        words = [
+            # Rakah 1 Fatiha (Amin omitted by Whisper!)
+            {"word": "الحمد", "start": 0.5, "end": 1.5},
+            {"word": "لله", "start": 1.6, "end": 2.3},
+            {"word": "رب", "start": 2.4, "end": 3.0},
+            {"word": "العالمين", "start": 3.1, "end": 5.0},
+            {"word": "مالك", "start": 6.0, "end": 7.0},
+            {"word": "يوم", "start": 7.1, "end": 8.0},
+            {"word": "الدين", "start": 8.1, "end": 9.5},
+            {"word": "ولا", "start": 15.0, "end": 16.0},
+            {"word": "الضالين", "start": 16.1, "end": 17.9},
+            # Surah At-Tin with "الأمين" and "ولذكر الله أكبر" inside!
+            {"word": "بسم", "start": 19.6, "end": 20.1},
+            {"word": "الله", "start": 20.2, "end": 20.7},
+            {"word": "الرحمن", "start": 20.8, "end": 21.5},
+            {"word": "الرحيم", "start": 21.6, "end": 22.4},
+            {"word": "والتين", "start": 22.8, "end": 24.0},
+            {"word": "والزيتون", "start": 24.1, "end": 26.0},
+            {"word": "وهذا", "start": 29.0, "end": 30.0},
+            {"word": "البلد", "start": 30.1, "end": 31.2},
+            {"word": "الأمين", "start": 31.3, "end": 32.8},
+            {"word": "ولذكر", "start": 36.0, "end": 37.0},
+            {"word": "الله", "start": 37.1, "end": 38.0},
+            {"word": "أكبر", "start": 38.1, "end": 39.8},
+            # Real Ruku Takbeer + Tasmi' + Qunoot
+            {"word": "الله", "start": 41.1, "end": 41.6},
+            {"word": "أكبر", "start": 41.6, "end": 42.1},
+            {"word": "سمع", "start": 50.1, "end": 50.8},
+            {"word": "الله", "start": 50.9, "end": 51.4},
+            {"word": "لمن", "start": 51.5, "end": 52.0},
+            {"word": "حمده", "start": 52.1, "end": 52.9},
+            {"word": "اللهم", "start": 55.2, "end": 56.0},
+            {"word": "اهدنا", "start": 56.1, "end": 57.0},
+            {"word": "فيمن", "start": 57.1, "end": 58.0},
+            {"word": "هديت", "start": 58.1, "end": 59.0},
+            {"word": "آمين", "start": 60.0, "end": 61.0},
+            {"word": "وتولنا", "start": 62.0, "end": 63.0},
+            {"word": "آمين", "start": 65.0, "end": 66.0},
+            # Rakah 2 Fatiha + Amin
+            {"word": "الحمد", "start": 85.2, "end": 86.2},
+            {"word": "لله", "start": 86.3, "end": 87.0},
+            {"word": "رب", "start": 87.1, "end": 88.0},
+            {"word": "العالمين", "start": 88.1, "end": 90.0},
+            {"word": "ولا", "start": 98.0, "end": 99.0},
+            {"word": "الضالين", "start": 99.1, "end": 101.0},
+            {"word": "آمين", "start": 101.5, "end": 102.9},
+            # Surah Al-Ikhlas
+            {"word": "بسم", "start": 104.6, "end": 105.0},
+            {"word": "الله", "start": 105.1, "end": 105.6},
+            {"word": "الرحمن", "start": 105.7, "end": 106.3},
+            {"word": "الرحيم", "start": 106.4, "end": 107.2},
+            {"word": "قل", "start": 108.0, "end": 108.5},
+            {"word": "هو", "start": 108.6, "end": 109.2},
+            {"word": "الله", "start": 109.3, "end": 110.2},
+            {"word": "أحد", "start": 110.3, "end": 112.0},
+            {"word": "الله", "start": 121.1, "end": 121.5},
+            {"word": "أكبر", "start": 121.6, "end": 122.0},
+        ]
+
+        fatiha, surah, full, s_names = hybrid_segment_prayer(words, [], islands, db, HOP_MS, total_ms)
+
+        self.assertEqual(len(surah), 2, f"Expected 2 rakahs, got {surah}")
+        # Surah 1 must start cleanly in [18s, 19.6s] and end around 40-41s (keeping "ولذكر الله أكبر"!)
+        self.assertGreaterEqual(surah[0][0], 18000)
+        self.assertLessEqual(surah[0][0], 19600)
+        self.assertGreaterEqual(surah[0][1], 39900)
+        self.assertLessEqual(surah[0][1], 41100)
+
+        # Surah 2 must start in [103s, 104.6s] and end around 120-121s
+        self.assertGreaterEqual(surah[1][0], 103000)
+        self.assertLessEqual(surah[1][0], 104600)
+        self.assertGreaterEqual(surah[1][1], 119900)
+        self.assertLessEqual(surah[1][1], 121100)
+
+        # Smart Surah identification
+        self.assertEqual(s_names[0], "التين")
+        self.assertEqual(s_names[1], "الإخلاص")
+
+    def test_surah_recognizer_strips_basmalah(self):
+        rec = AIRecognizer()
+        res = rec.identify_surah("بسم الله الرحمن الرحيم إذا جاء نصر الله والفتح", exclude_fatiha=True)
+        self.assertEqual(res["name_ar"], "النصر")
+        self.assertGreaterEqual(res["confidence"], 0.85)
+
+
+class TestProcessorModes(unittest.TestCase):
+    def test_split_rakahs_always_keeps_fatiha_even_when_remove_fatiha_true(self):
+        proc = PrayerProcessor({"remove_fatiha": True, "quality": "medium"})
+        fake_pipeline = (
+            [(0, 20000), (60000, 80000)],
+            [(20000, 45000), (80000, 110000)],
+            [(0, 45000), (60000, 110000)],
+            ["الإخلاص", "الفلق"],
+            {"islands": [], "frame_db": [], "total_ms": 120000},
+        )
+        captured = {}
+
+        def fake_build(filepath, segments, surah_names, title, output_dir, merged, label, acoustic_ctx=None):
+            captured["segments"] = segments
+            captured["merged"] = merged
+            captured["label"] = label
+            return ["out1.mp3", "out2.mp3"]
+
+        with patch.object(proc, "_run_pipeline", return_value=fake_pipeline):
+            with patch.object(proc, "_build_output", side_effect=fake_build):
+                res = proc.process_split_rakahs("in.mp3", "test", "output")
+
+        self.assertEqual(res, ["out1.mp3", "out2.mp3"])
+        self.assertEqual(captured["segments"], [(0, 45000), (60000, 110000)])
+        self.assertFalse(captured["merged"])
+
+    def test_recitation_only_respects_remove_fatiha_setting(self):
+        fake_pipeline = (
+            [(0, 20000)],
+            [(20000, 45000)],
+            [(0, 45000)],
+            ["الإخلاص"],
+            {"islands": [], "frame_db": [], "total_ms": 50000},
+        )
+        captured = {}
+
+        def fake_build(filepath, segments, surah_names, title, output_dir, merged, label, acoustic_ctx=None):
+            captured["segments"] = segments
+            return ["out.mp3"]
+
+        proc_rm = PrayerProcessor({"remove_fatiha": True})
+        with patch.object(proc_rm, "_run_pipeline", return_value=fake_pipeline):
+            with patch.object(proc_rm, "_build_output", side_effect=fake_build):
+                proc_rm.process_recitation_only("in.mp3", "test", "output", merged=True)
+        self.assertEqual(captured["segments"], [(20000, 45000)])
+
+        proc_keep = PrayerProcessor({"remove_fatiha": False})
+        with patch.object(proc_keep, "_run_pipeline", return_value=fake_pipeline):
+            with patch.object(proc_keep, "_build_output", side_effect=fake_build):
+                proc_keep.process_recitation_only("in.mp3", "test", "output", merged=True)
+        self.assertEqual(captured["segments"], [(0, 45000)])
+
+    def test_process_clean_applies_audio_filters(self):
+        proc = PrayerProcessor({"quality": "low"})
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            # Create the output file requested as last arg
+            out_file = cmd[-1]
+            os.makedirs(os.path.dirname(out_file), exist_ok=True)
+            with open(out_file, "wb") as f:
+                f.write(b"fake_mp3_data")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("processor._get_available_filters", return_value={"highpass", "afftdn", "loudnorm"}):
+                with patch.object(proc, "_get_duration_ms", return_value=15000.0):
+                    with patch("processor.subprocess.run", side_effect=fake_run):
+                        files = proc.process_clean("in.mp3", "my_title_1", tmpdir)
+            self.assertEqual(len(files), 1)
+            self.assertTrue(os.path.exists(files[0]))
+            af_idx = calls[0].index("-af")
+            af_val = calls[0][af_idx + 1]
+            self.assertIn("highpass=f=80", af_val)
+            self.assertIn("afftdn=nf=-25", af_val)
+            self.assertIn("loudnorm=", af_val)
+
+
+class TestDownloaderHelpers(unittest.TestCase):
+    def test_video_id_extraction_and_validation(self):
+        import downloader
+        self.assertEqual(downloader._extract_video_id("https://youtu.be/3L_Ml0Av1I4"), "3L_Ml0Av1I4")
+        self.assertEqual(downloader._extract_video_id("https://www.youtube.com/watch?v=LC1Bmflu5lg&t=12"), "LC1Bmflu5lg")
+        self.assertEqual(downloader._extract_video_id("https://www.youtube.com/shorts/abcdef12345"), "abcdef12345")
+        self.assertEqual(downloader._extract_video_id("https://www.youtube.com/live/xyz98765432"), "xyz98765432")
+        self.assertIsNone(downloader.download_audio_from_url("not a url"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

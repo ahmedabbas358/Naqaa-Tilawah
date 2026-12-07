@@ -1,164 +1,1083 @@
 """
-Smart Prayer Audio Processor — v10.0 (Directional Acoustic Anchoring)
+Smart Prayer Audio Processor — v15.0 (Adaptive Acoustic + Hybrid AI Alignment)
 
-Architecture:
-  Phase 1: Groq Whisper AI transcribes audio with WORD-LEVEL timestamps
-  Phase 2: Scan word timeline for prayer structure markers (approximate)
-  Phase 3: DIRECTIONAL SILENCE SEARCH:
-           - For surah_start: find LONGEST gap (>=0.8s) AFTER amin
-           - For surah_end: find LONGEST gap (>=0.8s) BEFORE takbeer
-           - This skips verse-internal micro-pauses (0.2-0.5s breathing)
-  
-  Fallback: ffmpeg silencedetect when GROQ_API_KEY is missing
+Works reliably BOTH with and without GROQ_API_KEY:
 
-Key improvement over v9:
-  - Directional search (forward/backward) instead of nearest-point snap
-  - Higher silence threshold (0.8s) avoids verse-internal breaths
-  - Longest-gap priority ensures STRUCTURAL boundary, not micro-pause
+1. Streaming Acoustic Analysis (<10 MB RAM for any recording length):
+   - Streams 8 kHz mono PCM from FFmpeg in small chunks.
+   - Computes adaptive local noise floor and speech thresholds with hysteresis
+     (works on clean audio AND noisy/reverberant mosque recordings).
+   - Builds a millisecond-accurate map of acoustic speech islands and pauses.
+
+2. Pure Acoustic Prayer Engine (Default — works without any API key):
+   - Prunes isolated Ruku / Sujud / Sitting / Tashahhud bursts (Takbeers, Tasmi',
+     Tasleem) and opening/closing Takbeers while preserving short Quranic starts
+     such as Huruf Muqatta'at (e.g., الم، يس، طه).
+   - Groups remaining recitation blocks into Rakahs.
+   - Splits Al-Fatiha at the highest-scoring post-Amin pause per Rakah.
+
+3. Hybrid AI + Acoustic Engine (Optional — when GROQ_API_KEY is set):
+   - Transcribes chunks via Groq Whisper (segments + word timestamps).
+   - Detects Al-Fatiha by multi-phrase structural context + exact "الضالين" /
+     standalone "آمين" matching (immune to substring false positives like "الأمين"
+     and Qunoot "آمين" repetition, and resilient when Whisper omits "آمين").
+   - Detects Ruku Takbeer ("الله أكبر") and Tasmi' ("سمع الله لمن حمده"),
+     excluding Quranic "ولذكر الله أكبر" and Sujud Tilawah interruptions.
+   - Snaps every AI boundary onto the verified acoustic silence gap.
+   - Identifies Surahs using `ai_recognizer` + `quran_data` for smart naming.
+
+4. Single-Pass Sample-Accurate FFmpeg Export & Audio Cleanup:
+   - Uses `atrim` + `filter_complex_script` (no keyframe/VBR seek drift).
+   - Applies high-pass rumble removal, gentle FFT denoising (when supported),
+     smooth fades, and EBU R128 loudness normalization.
 """
 
+from array import array
+from datetime import datetime
+import glob
 import logging
+import math
+from operator import mul
 import os
 import re
-import uuid
-import glob
-import json
 import subprocess
-from datetime import datetime
-from pydub import AudioSegment
-from config import QUALITY_PRESETS, DOWNLOADS_DIR
+import sys
+import uuid
+
+from ai_recognizer import AIRecognizer
+from config import QUALITY_PRESETS, DOWNLOADS_DIR, TELEGRAM_MAX_UPLOAD_MB
 
 logger = logging.getLogger(__name__)
 
-FADE_MS = 500  # 500ms fade smooths boundary imprecision
+SAMPLE_RATE = 8000
+FRAME_MS = 40
+HOP_MS = 20
+BYTES_PER_SAMPLE = 2
 
-# ═══════════════════════════════════════════════
-#   WORD-LEVEL MARKERS for prayer structure
-# ═══════════════════════════════════════════════
+FADE_IN_S = 0.25
+FADE_OUT_S = 0.30
 
-# Key words that mark end of Fatiha (normalized)
-FATIHA_END_WORDS = ["الضالين", "الظالين"]
+# Structural Arabic markers (used after full normalization & punctuation strip)
+FATIHA_PHRASES = (
+    "الحمد لله",
+    "رب العالمين",
+    "مالك يوم",
+    "يوم الدين",
+    "اياك نعبد",
+    "اياك نستعين",
+    "اهدنا الصراط",
+    "الصراط المستقيم",
+    "انعمت عليهم",
+    "غير المغضوب",
+    "ولا الضالين",
+)
+FATIHA_STRONG_PHRASES = (
+    "رب العالمين",
+    "مالك يوم",
+    "اياك نعبد",
+    "اياك نستعين",
+    "اهدنا الصراط",
+    "الصراط المستقيم",
+    "انعمت عليهم",
+    "غير المغضوب",
+    "ولا الضالين",
+)
+FATIHA_END_EXACT = {"الضالين", "الظالين", "ولالضالين", "والضالين"}
+AMIN_EXACT = {"امين", "امبن"}
+TAKBEER_1_EXACT = {"الله", "اللة"}
+TAKBEER_2_EXACT = {"اكبر"}
+QURAN_AKBAR_PREFIX = {"لذكر", "ولذكر", "ذكر"}
+QUNOOT_HINTS = ("اهدنا فيمن", "عافنا فيمن", "تولنا فيمن", "تباركت ربنا", "لك الحمد", "ولك الحمد")
 
-# Key word for Amin
-AMIN_WORDS = ["امين", "آمين"]
+_FILTER_CACHE = None
+_RECOGNIZER = None
 
-# Takbeer words (must appear consecutively: الله + أكبر)
-TAKBEER_WORD_1 = ["الله", "اللة"]
-TAKBEER_WORD_2 = ["اكبر", "أكبر", "اکبر"]
+
+def _get_recognizer() -> AIRecognizer:
+    global _RECOGNIZER
+    if _RECOGNIZER is None:
+        _RECOGNIZER = AIRecognizer()
+    return _RECOGNIZER
 
 
 def normalize_arabic(text: str) -> str:
-    """Normalize Arabic text for robust matching."""
+    """Normalize Arabic text for robust matching (strips diacritics & punctuation)."""
     if not text:
         return ""
-    text = re.sub(r'[\u064B-\u065F\u0670]', '', text)  # Remove tashkeel
-    text = re.sub(r'[أإآا]', 'ا', text)  # Normalize alef
-    text = re.sub(r'ة', 'ه', text)  # Normalize ta marbuta
-    text = re.sub(r'[يى]', 'ي', text)  # Normalize ya
-    text = text.replace('\u0640', '')  # Remove tatweel
+    text = re.sub(r'[\u064B-\u065F\u0670\u06D6-\u06ED]', '', text)
+    text = re.sub(r'[أإآٱا]', 'ا', text)
+    text = text.replace('ؤ', 'و').replace('ئ', 'ي')
+    text = text.replace('ة', 'ه').replace('ى', 'ي')
+    text = text.replace('\u0640', '')
+    text = re.sub(r'[^\w\s]', ' ', text)
+    text = re.sub(r'\s+', ' ', text).strip()
     return text
 
 
-def _has_groq_key():
+def _has_groq_key() -> bool:
     return bool(os.environ.get("GROQ_API_KEY", "").strip())
 
 
-def _is_fatiha_end_word(word: str) -> bool:
-    n = normalize_arabic(word)
-    return any(normalize_arabic(m) in n for m in FATIHA_END_WORDS)
+def _get_available_filters() -> set:
+    """Inspect installed FFmpeg filters once so optional filters never crash."""
+    global _FILTER_CACHE
+    if _FILTER_CACHE is not None:
+        return _FILTER_CACHE
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-filters"],
+            capture_output=True, text=True, timeout=10,
+        )
+        filters = set()
+        for line in res.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and re.match(r'^[TSC.]{3}$', parts[0]):
+                filters.add(parts[1])
+        _FILTER_CACHE = filters
+    except Exception:
+        _FILTER_CACHE = set()
+    return _FILTER_CACHE
 
 
-def _is_amin_word(word: str) -> bool:
-    n = normalize_arabic(word)
-    return any(normalize_arabic(m) in n for m in AMIN_WORDS)
+def _build_clean_filters(dur_s: float = 10.0, denoise: bool = True, normalize_loudness: bool = True) -> str:
+    """Construct a safe FFmpeg audio cleanup filter chain."""
+    avail = _get_available_filters()
+    chain = []
+    if not avail or "highpass" in avail:
+        chain.append("highpass=f=80")
+    if denoise and "afftdn" in avail:
+        chain.append("afftdn=nf=-25")
+    if normalize_loudness and dur_s >= 3.0 and (not avail or "loudnorm" in avail):
+        chain.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+    return ",".join(chain)
 
 
-def _is_takbeer_word1(word: str) -> bool:
-    n = normalize_arabic(word)
-    return any(normalize_arabic(m) == n for m in TAKBEER_WORD_1)
+# ═══════════════════════════════════════════════════════════════
+#   PURE PYTHON STREAMING ACOUSTIC ANALYSIS
+# ═══════════════════════════════════════════════════════════════
+
+def compute_frame_db_from_pcm_chunks(pcm_chunks, sample_rate: int = SAMPLE_RATE,
+                                     frame_ms: int = FRAME_MS, hop_ms: int = HOP_MS) -> list:
+    """
+    Convert an iterable of raw signed 16-bit little-endian mono PCM byte chunks
+    into overlapping frame dBFS values with minimal memory usage.
+    """
+    hop_samples = int(sample_rate * hop_ms / 1000)
+    frames_per_window = max(1, int(round(frame_ms / hop_ms)))
+    bytes_per_hop = hop_samples * BYTES_PER_SAMPLE
+
+    buf = bytearray()
+    hop_sq = []
+    need_swap = sys.byteorder != "little"
+
+    for chunk in pcm_chunks:
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        full_bytes = (len(buf) // bytes_per_hop) * bytes_per_hop
+        if full_bytes == 0:
+            continue
+
+        arr = array("h")
+        arr.frombytes(bytes(buf[:full_bytes]))
+        if need_swap:
+            arr.byteswap()
+        del buf[:full_bytes]
+
+        for off in range(0, len(arr), hop_samples):
+            sl = arr[off:off + hop_samples]
+            sq = sum(map(mul, sl, sl))
+            hop_sq.append(sq)
+
+    # Trailing partial hop if at least half a hop
+    if len(buf) >= bytes_per_hop // 2:
+        even_len = (len(buf) // 2) * 2
+        if even_len > 0:
+            arr = array("h")
+            arr.frombytes(bytes(buf[:even_len]))
+            if need_swap:
+                arr.byteswap()
+            sq = sum(map(mul, arr, arr))
+            # Scale proportionally to full hop_samples
+            scaled = int(sq * (hop_samples / max(1, len(arr))))
+            hop_sq.append(scaled)
+
+    if not hop_sq:
+        return []
+
+    win_samples = hop_samples * frames_per_window
+    max_sq = 32768.0 * 32768.0
+    frame_db = []
+
+    if frames_per_window == 1:
+        for sq in hop_sq:
+            mean_sq = sq / win_samples
+            db = 10.0 * math.log10(max(mean_sq / max_sq, 1e-12))
+            frame_db.append(db)
+    elif frames_per_window == 2:
+        for i in range(len(hop_sq) - 1):
+            mean_sq = (hop_sq[i] + hop_sq[i + 1]) / win_samples
+            db = 10.0 * math.log10(max(mean_sq / max_sq, 1e-12))
+            frame_db.append(db)
+        # Keep length aligned with hop_sq
+        mean_sq = (hop_sq[-1] * 2) / win_samples
+        frame_db.append(10.0 * math.log10(max(mean_sq / max_sq, 1e-12)))
+    else:
+        running = sum(hop_sq[:frames_per_window])
+        for i in range(len(hop_sq)):
+            if i == 0:
+                cur = running
+            elif i + frames_per_window <= len(hop_sq):
+                running += hop_sq[i + frames_per_window - 1] - hop_sq[i - 1]
+                cur = running
+            else:
+                tail = hop_sq[i:]
+                cur = sum(tail) * (frames_per_window / len(tail))
+            mean_sq = cur / win_samples
+            frame_db.append(10.0 * math.log10(max(mean_sq / max_sq, 1e-12)))
+
+    return frame_db
 
 
-def _is_takbeer_word2(word: str) -> bool:
-    n = normalize_arabic(word)
-    return any(normalize_arabic(m) == n for m in TAKBEER_WORD_2)
+def _estimate_thresholds(vals: list) -> tuple:
+    """Compute (enter_thresh, exit_thresh, p85) from a list of dBFS values."""
+    valid = [x for x in vals if x > -75.0]
+    if len(valid) < 10:
+        valid = vals
+    if not valid:
+        return -35.0, -37.5, -20.0
 
+    sv = sorted(valid)
+    n = len(sv)
+    p02 = sv[max(0, int(0.02 * (n - 1)))]
+    p05 = sv[max(0, int(0.05 * (n - 1)))]
+    p08 = sv[max(0, int(0.08 * (n - 1)))]
+    p85 = sv[min(n - 1, int(0.85 * (n - 1)))]
+
+    raw_floor = p02 if (p08 - p02) > 6.0 else p05
+    noise_floor = max(raw_floor, -55.0) if p85 > -45.0 else raw_floor
+
+    dyn = max(0.0, p85 - noise_floor)
+    if dyn < 4.5:
+        enter_thresh = noise_floor + max(1.5, dyn * 0.40)
+    else:
+        enter_thresh = noise_floor + max(4.0, min(14.0, dyn * 0.34))
+
+    enter_thresh = min(enter_thresh, p85 - 3.0)
+    exit_thresh = enter_thresh - 2.5
+    return enter_thresh, exit_thresh, p85
+
+
+def frames_to_islands(frame_db: list, hop_ms: int = HOP_MS, total_ms: int = 0) -> list:
+    """
+    Detect continuous speech islands [(start_ms, end_ms), ...] from frame dBFS
+    using adaptive local+global thresholds and hysteresis.
+    """
+    if not frame_db:
+        return []
+    if total_ms <= 0:
+        total_ms = len(frame_db) * hop_ms
+
+    g_enter, g_exit, g_p85 = _estimate_thresholds(frame_db)
+
+    # Local 3-minute thresholds guard against mic volume changes in long files
+    win_frames = int((180 * 1000) / hop_ms)
+    n_frames = len(frame_db)
+    use_local = n_frames > win_frames
+
+    local_params = []
+    if use_local:
+        for start_i in range(0, n_frames, win_frames):
+            chunk = frame_db[start_i:start_i + win_frames]
+            l_enter, l_exit, l_p85 = _estimate_thresholds(chunk)
+            valid_c = [x for x in chunk if x > -75.0]
+            if len(valid_c) >= 50:
+                sc = sorted(valid_c)
+                c_dyn = sc[int(0.85 * (len(sc) - 1))] - sc[int(0.02 * (len(sc) - 1))]
+                # Only use local threshold if chunk has genuine speech+silence contrast
+                if c_dyn >= 6.0 and l_p85 >= g_p85 - 12.0:
+                    local_params.append((0.6 * l_enter + 0.4 * g_enter, 0.6 * l_exit + 0.4 * g_exit))
+                    continue
+            local_params.append((g_enter, g_exit))
+
+    silence_hang = max(1, round(260 / hop_ms))
+    min_speech_ms = 200
+
+    raw_islands = []
+    in_speech = False
+    start_idx = 0
+    last_above_idx = 0
+    below_count = 0
+
+    for idx, db in enumerate(frame_db):
+        if use_local:
+            enter_t, exit_t = local_params[min(idx // win_frames, len(local_params) - 1)]
+        else:
+            enter_t, exit_t = g_enter, g_exit
+
+        if not in_speech:
+            if db >= enter_t:
+                in_speech = True
+                start_idx = idx
+                last_above_idx = idx
+                below_count = 0
+        else:
+            if db >= exit_t:
+                last_above_idx = idx
+                below_count = 0
+            else:
+                below_count += 1
+                if below_count >= silence_hang:
+                    s_ms = start_idx * hop_ms
+                    e_ms = min(total_ms, (last_above_idx + 1) * hop_ms)
+                    if e_ms - s_ms >= min_speech_ms:
+                        raw_islands.append([s_ms, e_ms])
+                    in_speech = False
+                    below_count = 0
+
+    if in_speech:
+        s_ms = start_idx * hop_ms
+        e_ms = min(total_ms, (last_above_idx + 1) * hop_ms)
+        if e_ms - s_ms >= min_speech_ms:
+            raw_islands.append([s_ms, e_ms])
+
+    if not raw_islands:
+        return []
+
+    # Merge islands separated by < 260ms
+    merged = [raw_islands[0]]
+    for s_ms, e_ms in raw_islands[1:]:
+        if s_ms - merged[-1][1] < 260:
+            merged[-1][1] = e_ms
+        else:
+            merged.append([s_ms, e_ms])
+
+    # Apply tiny safety pads (80ms pre, 120ms post) without overlapping neighbors
+    padded = []
+    for k, (s_ms, e_ms) in enumerate(merged):
+        prev_end = padded[-1][1] if padded else 0
+        next_start = merged[k + 1][0] if k + 1 < len(merged) else total_ms
+
+        pad_s = max(prev_end, s_ms - 80)
+        if k > 0 and pad_s < merged[k - 1][1]:
+            pad_s = (merged[k - 1][1] + s_ms) // 2
+
+        pad_e = min(next_start, e_ms + 120)
+        if k + 1 < len(merged) and pad_e > next_start:
+            pad_e = (e_ms + next_start) // 2
+
+        if pad_e > pad_s:
+            padded.append((int(pad_s), int(pad_e)))
+
+    return padded
+
+
+def find_quietest_ms(frame_db: list, hop_ms: int, start_ms: int, end_ms: int) -> int:
+    """
+    Find the midpoint of the quietest region inside [start_ms, end_ms] in O(1) slice.
+    Choosing the median index of frames near min_db prevents hugging consonant edges.
+    """
+    if not frame_db or end_ms <= start_ms:
+        return max(0, (start_ms + end_ms) // 2)
+
+    i0 = max(0, int(start_ms // hop_ms))
+    i1 = min(len(frame_db), int(math.ceil(end_ms / hop_ms)))
+    if i0 >= i1:
+        return max(0, (start_ms + end_ms) // 2)
+
+    window = frame_db[i0:i1]
+    min_db = min(window)
+    quiet_indices = [i0 + offset for offset, db in enumerate(window) if db <= min_db + 1.0]
+    chosen_idx = quiet_indices[len(quiet_indices) // 2]
+    best_ms = int(chosen_idx * hop_ms + hop_ms // 2)
+    return max(start_ms, min(end_ms, best_ms))
+
+
+def prune_transition_islands(islands: list, total_ms: int) -> list:
+    """
+    Classify each acoustic island as 'recitation' or 'transition'
+    (Takbeers, Tasmi', Tasleem, isolated clicks).
+    Returns list of kept indices into `islands`.
+    """
+    n = len(islands)
+    if n == 0:
+        return []
+
+    kept = []
+    for k, (s_ms, e_ms) in enumerate(islands):
+        dur = e_ms - s_ms
+        gap_before = s_ms - (islands[k - 1][1] if k > 0 else 0)
+        gap_after = (islands[k + 1][0] if k + 1 < n else total_ms) - e_ms
+
+        is_transition = False
+
+        # 1. Middle Ruku/Sujud/Sitting burst (Takbeer / Tasmi')
+        if dur <= 5200:
+            if gap_before >= 2000 and gap_after >= 2000:
+                is_transition = True
+            elif (gap_before >= 2800 and gap_after >= 1200) or (gap_after >= 2800 and gap_before >= 1200):
+                is_transition = True
+
+        # 2. Opening Takbeer at file start
+        if not is_transition and k == 0 and dur <= 2400 and gap_after >= 350 and n > 1:
+            is_transition = True
+
+        # 3. Trailing Takbeer attached before a clear Ruku/Sujud silence (>=2.8s)
+        if not is_transition and dur <= 2400 and gap_before >= 250 and gap_after >= 2800:
+            is_transition = True
+
+        # 4. Rising Takbeer right after a Ruku/Sujud cluster (>=2.8s silence + prior break)
+        if not is_transition and k > 0 and dur <= 2200 and gap_before >= 2800 and gap_after >= 300:
+            # Guard against cutting Huruf Muqatta'at after a long post-Amin pause by requiring
+            # significant prior transition silence (>=4.5s since last long block)
+            if gap_before >= 4500 or (k >= 2 and (s_ms - islands[k - 2][1]) >= 5000):
+                is_transition = True
+
+        # 5. Final Tasleem / closing Takbeer at end of recording
+        if not is_transition and k == n - 1 and dur <= 5500 and gap_before >= 1400 and n > 1:
+            is_transition = True
+
+        if not is_transition:
+            kept.append(k)
+
+    return kept
+
+
+def group_rakahs_acoustic(islands: list, kept_indices: list) -> list:
+    """
+    Group kept recitation islands into Rakah blocks:
+    [[(s_ms, e_ms), ...], ...]
+    """
+    if not kept_indices:
+        return []
+
+    rakahs = [[islands[kept_indices[0]]]]
+    for pos in range(1, len(kept_indices)):
+        prev_idx = kept_indices[pos - 1]
+        cur_idx = kept_indices[pos]
+        prev_end = islands[prev_idx][1]
+        cur_start = islands[cur_idx][0]
+        span = cur_start - prev_end
+        had_pruned_between = (cur_idx - prev_idx) > 1
+
+        # A Rakah boundary occurred if a transition cluster was pruned with >=4.5s span
+        # OR if there is a pure silence gap >= 6.0s
+        is_new_rakah = (had_pruned_between and span >= 4500) or (span >= 6000)
+
+        if is_new_rakah:
+            rakahs.append([islands[cur_idx]])
+        else:
+            rakahs[-1].append(islands[cur_idx])
+
+    return rakahs
+
+
+def find_fatiha_split_acoustic(sub_islands: list, frame_db: list, hop_ms: int) -> int:
+    """
+    Given the sub-islands of a single Rakah recitation block (Fatiha + Surah),
+    find the optimal split millisecond immediately after Al-Fatiha (+ Amin).
+    Returns -1 if no reliable Fatiha split is detected.
+    """
+    if len(sub_islands) < 2:
+        return -1
+
+    rec_start = sub_islands[0][0]
+    rec_end = sub_islands[-1][1]
+    rec_dur = rec_end - rec_start
+
+    # Too short to safely assume both Fatiha and Surah exist
+    if rec_dur < 18000:
+        return -1
+
+    min_offset = 6500 if rec_dur < 32000 else 12000
+    max_offset = min(65000, rec_dur - 4000)
+    if max_offset <= min_offset:
+        return -1
+
+    early_floor = 7500 if rec_dur < 32000 else 15000
+    candidates = []
+
+    for k in range(len(sub_islands) - 1):
+        g_start = sub_islands[k][1]
+        g_end = sub_islands[k + 1][0]
+        gap_dur = g_end - g_start
+        if gap_dur < 280:
+            continue
+
+        gap_mid = (g_start + g_end) / 2.0
+        t_rel = gap_mid - rec_start
+        if t_rel < min_offset or t_rel > max_offset:
+            continue
+
+        if rec_dur < 32000:
+            weight = 1.25 if 7000 <= t_rel <= 19000 else 0.90
+        else:
+            if 18000 <= t_rel <= 48000:
+                weight = 1.30
+            elif 13000 <= t_rel < 18000 or 48000 < t_rel <= 58000:
+                weight = 1.05
+            else:
+                weight = 0.80
+
+        prev_s, prev_e = sub_islands[k]
+        prev_dur = prev_e - prev_s
+        prev_gap = (prev_s - sub_islands[k - 1][1]) if k > 0 else 0
+        has_amin_shape = (500 <= prev_dur <= 3000 and 180 <= prev_gap < 900)
+        amin_bonus = 400.0 if has_amin_shape else 0.0
+
+        score = gap_dur * weight + amin_bonus
+        candidates.append({
+            "g_start": g_start,
+            "g_end": g_end,
+            "gap_dur": gap_dur,
+            "t_rel": t_rel,
+            "prev_gap": prev_gap,
+            "has_amin_shape": has_amin_shape,
+            "score": score,
+        })
+
+    if not candidates:
+        return -1
+
+    # Prefer the FIRST clear post-Amin pause (>=800ms after early_floor) unless a later
+    # gap is >2.2x longer and the earlier gap was <1000ms. This avoids jumping past
+    # short Surah openings like Huruf Muqatta'at (الم / يس / طه).
+    first_clear = next(
+        (c for c in candidates if c["t_rel"] >= early_floor and c["gap_dur"] >= 800 and c["prev_gap"] < 900),
+        None,
+    )
+    best = max(candidates, key=lambda c: c["score"])
+    if first_clear is not None and best is not first_clear:
+        clearly_stronger_later = (
+            first_clear["gap_dur"] < 1000
+            and (
+                best["gap_dur"] >= first_clear["gap_dur"] * 1.6
+                or (
+                    best["has_amin_shape"]
+                    and not first_clear["has_amin_shape"]
+                    and best["gap_dur"] >= first_clear["gap_dur"] * 1.25
+                )
+            )
+        )
+        if not clearly_stronger_later:
+            best = first_clear
+
+    min_required = 280 if best["has_amin_shape"] else 400
+    if best["gap_dur"] < min_required:
+        return -1
+
+    return find_quietest_ms(frame_db, hop_ms, best["g_start"], best["g_end"])
+
+
+def compress_dead_air_ranges(start_ms: int, end_ms: int, sub_islands: list,
+                             frame_db: list, hop_ms: int, max_pause_ms: int = 3000) -> list:
+    """
+    Within a kept recitation span [start_ms, end_ms], split out any dead-air gaps
+    longer than `max_pause_ms` so long silent pauses are removed on merge.
+    """
+    relevant = [
+        (max(s, start_ms), min(e, end_ms))
+        for s, e in sub_islands
+        if e > start_ms and s < end_ms
+    ]
+    if len(relevant) < 2:
+        return [(start_ms, end_ms)]
+
+    chunks = []
+    cur_start = start_ms
+    for k in range(len(relevant) - 1):
+        g_start = relevant[k][1]
+        g_end = relevant[k + 1][0]
+        if g_end - g_start > max_pause_ms:
+            cut_out = min(g_end, g_start + 250)
+            cut_in = max(g_start, g_end - 250)
+            if cut_out - cur_start >= 500:
+                chunks.append((cur_start, cut_out))
+            cur_start = cut_in
+    if end_ms - cur_start >= 500:
+        chunks.append((cur_start, end_ms))
+
+    return chunks if chunks else [(start_ms, end_ms)]
+
+
+# ═══════════════════════════════════════════════════════════════
+#   WHISPER + ACOUSTIC HYBRID LOGIC (Pure Python testable)
+# ═══════════════════════════════════════════════════════════════
+
+def _build_word_tokens(words: list, segments: list) -> list:
+    """Normalize Whisper word stream (synthesizing words from segments if needed)."""
+    raw_words = words
+    if not raw_words and segments:
+        raw_words = []
+        for seg in segments:
+            text = seg.get("text", "").strip()
+            if not text:
+                continue
+            toks = text.split()
+            s = float(seg.get("start", 0))
+            e = float(seg.get("end", s + 0.5))
+            dt = max(0.05, (e - s) / max(1, len(toks)))
+            for idx, t in enumerate(toks):
+                raw_words.append({"word": t, "start": s + idx * dt, "end": s + (idx + 1) * dt})
+
+    tokens = []
+    for w in raw_words:
+        raw_txt = w.get("word", "")
+        norm = normalize_arabic(raw_txt)
+        if not norm:
+            continue
+        # If Whisper returned multiple words glued in one token, split cleanly
+        parts = norm.split()
+        s_ms = int(round(float(w.get("start", 0)) * 1000))
+        e_ms = int(round(float(w.get("end", w.get("start", 0))) * 1000))
+        if e_ms < s_ms:
+            e_ms = s_ms
+        if len(parts) == 1:
+            tokens.append({"raw": raw_txt, "norm": parts[0], "start_ms": s_ms, "end_ms": e_ms})
+        else:
+            step = max(1, (e_ms - s_ms) // len(parts))
+            for k, p in enumerate(parts):
+                ps = s_ms + k * step
+                pe = e_ms if k == len(parts) - 1 else ps + step
+                tokens.append({"raw": p, "norm": p, "start_ms": ps, "end_ms": pe})
+    return tokens
+
+
+def _count_fatiha_hits(tokens: list, start_idx: int, end_idx: int) -> tuple:
+    """Count total and strong Fatiha phrase hits in tokens[start_idx:end_idx]."""
+    text = " ".join(t["norm"] for t in tokens[max(0, start_idx):end_idx])
+    total_hits = sum(1 for p in FATIHA_PHRASES if p in text)
+    strong_hits = sum(1 for p in FATIHA_STRONG_PHRASES if p in text)
+    return total_hits, strong_hits, text
+
+
+def _is_takbeer_at(tokens: list, idx: int) -> tuple:
+    """Return (is_takbeer, end_token_idx) checking Quranic 'لذكر الله أكبر' guard."""
+    if idx >= len(tokens):
+        return False, idx
+    t1 = tokens[idx]["norm"]
+
+    if t1 in ("الله اكبر", "اللهأكبر", "اللة اكبر"):
+        if idx > 0 and tokens[idx - 1]["norm"] in QURAN_AKBAR_PREFIX:
+            return False, idx
+        return True, idx
+
+    if t1 in TAKBEER_1_EXACT and idx + 1 < len(tokens):
+        t2 = tokens[idx + 1]["norm"]
+        if t2 in TAKBEER_2_EXACT:
+            if idx > 0 and tokens[idx - 1]["norm"] in QURAN_AKBAR_PREFIX:
+                return False, idx
+            return True, idx + 1
+
+    return False, idx
+
+
+def _is_tasmi_at(tokens: list, idx: int) -> bool:
+    if idx >= len(tokens) or tokens[idx]["norm"] != "سمع":
+        return False
+    look = [t["norm"] for t in tokens[idx + 1:idx + 4]]
+    return any(w in ("الله", "لمن", "حمده") for w in look)
+
+
+def _nearest_island_idx(islands: list, ms: int) -> int:
+    if not islands:
+        return -1
+    best_i = 0
+    best_dist = float("inf")
+    for idx, (s, e) in enumerate(islands):
+        if s <= ms <= e:
+            return idx
+        d = min(abs(ms - s), abs(ms - e))
+        if d < best_dist:
+            best_dist = d
+            best_i = idx
+    return best_i
+
+
+def hybrid_segment_prayer(words: list, segments: list, islands: list,
+                          frame_db: list, hop_ms: int, total_ms: int) -> tuple:
+    """
+    Combine Whisper word timeline with verified acoustic islands.
+    Returns: (fatiha_ranges, surah_ranges, full_ranges, surah_names)
+    """
+    tokens = _build_word_tokens(words, segments)
+    if not tokens:
+        return [], [], [], []
+
+    # Step 1: Detect verified Al-Fatiha endings
+    anchors = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]["norm"]
+        prev_tok = tokens[i - 1]["norm"] if i > 0 else ""
+
+        is_dhaallin = tok in FATIHA_END_EXACT
+        is_amin = tok in AMIN_EXACT
+
+        matched = False
+        end_idx = i
+
+        if is_dhaallin:
+            total_hits, _, _ = _count_fatiha_hits(tokens, max(0, i - 65), i + 1)
+            # "ولا الضالين" is unique to Al-Fatiha; otherwise require Fatiha context or file start
+            if prev_tok == "ولا" or total_hits >= 1 or tokens[i]["start_ms"] < 25000:
+                matched = True
+                # Consume trailing standalone Amin (up to 5s ahead, max 8 tokens)
+                j = i + 1
+                while j < len(tokens) and j <= i + 8:
+                    if tokens[j]["start_ms"] - tokens[end_idx]["end_ms"] > 5000:
+                        break
+                    if tokens[j]["norm"] in AMIN_EXACT:
+                        end_idx = j
+                    elif tokens[j]["norm"] not in ("ولا", "الضالين"):
+                        break
+                    j += 1
+
+        elif is_amin:
+            # Guard against Qunoot "آمين" spam or Quranic words (exact match already filters "الأمين")
+            total_hits, strong_hits, ctx_text = _count_fatiha_hits(tokens, max(0, i - 65), i)
+            in_qunoot = any(q in ctx_text for q in QUNOOT_HINTS)
+            recent_tasmi = any(_is_tasmi_at(tokens, k) for k in range(max(0, i - 35), i))
+            if not in_qunoot and not recent_tasmi and (strong_hits >= 1 or total_hits >= 2):
+                matched = True
+                j = i + 1
+                while j < len(tokens) and tokens[j]["norm"] in AMIN_EXACT:
+                    if tokens[j]["start_ms"] - tokens[end_idx]["end_ms"] <= 3000:
+                        end_idx = j
+                        j += 1
+                    else:
+                        break
+
+        if matched:
+            # Skip duplicate anchor if within 8s of previous anchor
+            if anchors and (tokens[i]["start_ms"] - anchors[-1]["amin_end_ms"] < 8000):
+                i = end_idx + 1
+                continue
+
+            # Backtrack to find start of Al-Fatiha (never crossing previous anchor or >=4.5s gap)
+            min_back_idx = (anchors[-1]["amin_end_idx"] + 1) if anchors else 0
+            last_valid_k = max(min_back_idx, i)
+            found_start = None
+            for k in range(i - 1, max(min_back_idx - 1, i - 65), -1):
+                if k + 1 < len(tokens) and (tokens[k + 1]["start_ms"] - tokens[k]["end_ms"]) >= 4500:
+                    break
+                last_valid_k = k
+                if tokens[k]["norm"] == "الحمد":
+                    found_start = k
+                elif tokens[k]["norm"] == "بسم" and found_start is not None:
+                    if tokens[found_start]["start_ms"] - tokens[k]["start_ms"] <= 9000:
+                        found_start = k
+                        break
+
+            if found_start is not None:
+                f_text_start_ms = tokens[found_start]["start_ms"]
+            else:
+                f_text_start_ms = max(0, tokens[end_idx]["end_ms"] - 22000)
+
+            # Snap Fatiha start to enclosing acoustic island
+            if islands:
+                isl_idx = _nearest_island_idx(islands, f_text_start_ms)
+                f_start_ms = islands[isl_idx][0] if abs(islands[isl_idx][0] - f_text_start_ms) <= 4000 else f_text_start_ms
+            else:
+                f_start_ms = f_text_start_ms
+
+            anchors.append({
+                "fatiha_tok_idx": found_start if found_start is not None else last_valid_k,
+                "fatiha_start_ms": max(0, int(f_start_ms)),
+                "amin_end_idx": end_idx,
+                "amin_end_ms": tokens[end_idx]["end_ms"],
+            })
+            i = end_idx + 1
+        else:
+            i += 1
+
+    if not anchors:
+        return [], [], [], []
+
+    recognizer = _get_recognizer()
+    all_fatiha, all_surah, all_full, surah_names = [], [], [], []
+
+    for a_idx, anc in enumerate(anchors):
+        amin_end_idx = anc["amin_end_idx"]
+        amin_end_ms = anc["amin_end_ms"]
+        f_start_ms = anc["fatiha_start_ms"]
+
+        next_f_start = anchors[a_idx + 1]["fatiha_start_ms"] if a_idx + 1 < len(anchors) else total_ms
+        next_f_tok_idx = (
+            max(amin_end_idx + 1, anchors[a_idx + 1]["fatiha_tok_idx"])
+            if a_idx + 1 < len(anchors)
+            else len(tokens)
+        )
+
+        # Find first Surah token after Amin
+        first_surah_idx = None
+        for j in range(amin_end_idx + 1, next_f_tok_idx):
+            is_tk, tk_end = _is_takbeer_at(tokens, j)
+            if is_tk:
+                continue
+            if tokens[j]["norm"] in AMIN_EXACT:
+                continue
+            first_surah_idx = j
+            break
+
+        if first_surah_idx is None:
+            continue
+
+        first_s_ms = tokens[first_surah_idx]["start_ms"]
+
+        # Snap Surah start to verified acoustic gap between Amin and first Surah word
+        surah_start_ms = None
+        if islands and first_s_ms - amin_end_ms <= 12000:
+            target_mid = (amin_end_ms + first_s_ms) / 2.0
+            best_gap = None
+            best_dist = float("inf")
+            for k in range(len(islands) - 1):
+                g_s = islands[k][1]
+                g_e = islands[k + 1][0]
+                g_mid = (g_s + g_e) / 2.0
+                if (amin_end_ms - 1500) <= g_mid <= (first_s_ms + 900):
+                    # Do not jump past the first Surah island
+                    if g_e <= first_s_ms + 1200:
+                        d = abs(g_mid - target_mid)
+                        if d < best_dist:
+                            best_dist = d
+                            best_gap = (g_s, g_e)
+            if best_gap:
+                surah_start_ms = find_quietest_ms(frame_db, hop_ms, best_gap[0], best_gap[1])
+
+        if surah_start_ms is None:
+            lo = max(f_start_ms + 1000, amin_end_ms - 250)
+            hi = max(lo + 50, min(amin_end_ms + 3000, first_s_ms + 150))
+            surah_start_ms = find_quietest_ms(frame_db, hop_ms, lo, hi)
+
+        # Never clip the start of first Surah word
+        if surah_start_ms > first_s_ms + 120:
+            surah_start_ms = max(amin_end_ms, first_s_ms - 100)
+
+        # Find end of Surah (Ruku Takbeer / Tasmi' / next Fatiha)
+        surah_end_ms = next_f_start
+        surah_end_tok_idx = next_f_tok_idx
+        found_boundary = False
+
+        k = first_surah_idx
+        while k < next_f_tok_idx:
+            is_tk, tk_end = _is_takbeer_at(tokens, k)
+            if is_tk:
+                tk_start_ms = tokens[k]["start_ms"]
+                # Verify Ruku/break evidence within 25s (silence >=1.8s or Tasmi'/Sujud/next Fatiha)
+                has_evidence = False
+                if tk_end + 1 >= next_f_tok_idx:
+                    has_evidence = True
+                else:
+                    for m in range(tk_end + 1, min(next_f_tok_idx, tk_end + 40)):
+                        if tokens[m]["start_ms"] - tokens[k]["end_ms"] > 25000:
+                            break
+                        if _is_tasmi_at(tokens, m) or tokens[m]["norm"] in ("سبحان", "العظيم", "الاعلى"):
+                            has_evidence = True
+                            break
+                        m_tk, _ = _is_takbeer_at(tokens, m)
+                        if m_tk:
+                            has_evidence = True
+                            break
+                    if not has_evidence and islands:
+                        for s_i, e_i in zip(islands[:-1], islands[1:]):
+                            gap_s, gap_e = s_i[1], e_i[0]
+                            if tk_start_ms - 500 <= gap_s <= tk_start_ms + 6000 and (gap_e - gap_s) >= 1800:
+                                has_evidence = True
+                                break
+
+                if has_evidence:
+                    # Snap strictly BEFORE tk_start_ms
+                    prev_tok_end = tokens[k - 1]["end_ms"] if k > first_surah_idx else surah_start_ms + 1000
+                    snapped = None
+                    if islands:
+                        for isl_idx in range(len(islands) - 1):
+                            g_s = islands[isl_idx][1]
+                            g_e = islands[isl_idx + 1][0]
+                            if (tk_start_ms - 1500) <= g_e <= (tk_start_ms + 500) and g_s >= surah_start_ms + 1500:
+                                snapped = find_quietest_ms(frame_db, hop_ms, g_s, g_e)
+                                break
+                    if snapped is None:
+                        lo = max(surah_start_ms + 1500, prev_tok_end - 150)
+                        hi = max(lo + 50, tk_start_ms + 50)
+                        snapped = find_quietest_ms(frame_db, hop_ms, lo, hi)
+                    surah_end_ms = snapped
+                    surah_end_tok_idx = k
+                    found_boundary = True
+                    break
+                k = tk_end + 1
+                continue
+
+            if _is_tasmi_at(tokens, k):
+                tasmi_ms = tokens[k]["start_ms"]
+                # Trace backward 1.5-20s for the Ruku silence start
+                snapped = None
+                if islands:
+                    for isl_idx in range(len(islands) - 1, -1, -1):
+                        g_s = islands[isl_idx][1]
+                        if isl_idx + 1 < len(islands):
+                            g_e = islands[isl_idx + 1][0]
+                        else:
+                            g_e = total_ms
+                        if (tasmi_ms - 20000) <= g_s <= (tasmi_ms - 1000) and (g_e - g_s) >= 1800:
+                            if g_s > surah_start_ms + 1500:
+                                snapped = min(g_e, g_s + 200)
+                                break
+                surah_end_ms = snapped if snapped is not None else max(surah_start_ms + 2000, tasmi_ms - 3000)
+                surah_end_tok_idx = k
+                found_boundary = True
+                break
+
+            k += 1
+
+        # If neither Takbeer nor Tasmi' was transcribed before next Fatiha, prune trailing Ruku/Sujud acoustically
+        if not found_boundary and islands:
+            span_islands = [
+                isl for isl in islands
+                if isl[1] > surah_start_ms and isl[0] < next_f_start
+            ]
+            if len(span_islands) >= 2:
+                kept_idx = prune_transition_islands(span_islands, next_f_start)
+                if kept_idx:
+                    # Keep up to the end of the first contiguous recitation block
+                    rakahs_in_span = group_rakahs_acoustic(span_islands, kept_idx)
+                    if rakahs_in_span:
+                        surah_end_ms = min(next_f_start, rakahs_in_span[0][-1][1])
+
+        if surah_end_ms - surah_start_ms >= 3000:
+            surah_text = " ".join(t["raw"] for t in tokens[first_surah_idx:min(surah_end_tok_idx, first_surah_idx + 60)])
+            info = recognizer.identify_surah(surah_text, exclude_fatiha=True)
+            s_name = info["name_ar"] if info.get("confidence", 0.0) >= 0.58 else ""
+
+            all_fatiha.append((int(f_start_ms), int(surah_start_ms)))
+            all_surah.append((int(surah_start_ms), int(surah_end_ms)))
+            all_full.append((int(f_start_ms), int(surah_end_ms)))
+            surah_names.append(s_name)
+
+            logger.info(
+                f"  Rakah {len(all_surah)}: Fatiha {f_start_ms/1000:.2f}-{surah_start_ms/1000:.2f}s | "
+                f"Surah {surah_start_ms/1000:.2f}-{surah_end_ms/1000:.2f}s"
+                + (f" [{s_name}]" if s_name else "")
+            )
+        else:
+            logger.warning(f"  Skipping anchor at {f_start_ms/1000:.1f}s: surah segment too short")
+
+    return all_fatiha, all_surah, all_full, surah_names
+
+
+# ═══════════════════════════════════════════════════════════════
+#   MAIN PROCESSOR CLASS
+# ═══════════════════════════════════════════════════════════════
 
 class PrayerProcessor:
     def __init__(self, settings: dict = None):
         s = settings or {}
         self.quality = s.get("quality", "high")
         self.remove_fatiha = s.get("remove_fatiha", True)
+        self.silence_gap = float(s.get("silence_gap", 0.8))
         self.output_format = "mp3"
         self.bitrate = QUALITY_PRESETS.get(self.quality, QUALITY_PRESETS["high"])["bitrate"]
 
-    # ══════════════════════════════════════════════════════════════
-    #   GROQ WHISPER AI — Word-level Arabic transcription
-    # ══════════════════════════════════════════════════════════════
+    # ── FFmpeg helpers ──
 
-    def _transcribe_dual(self, filepath: str, start_ms: int = 0,
-                          end_ms: int = 0) -> dict:
-        """
-        Transcribe audio using Groq Whisper with BOTH segment and word timestamps.
-        Returns: {"segments": [...], "words": [...]}
-        Segment boundaries align with actual acoustic pauses = perfect cut points.
-        """
+    def _get_duration_ms(self, filepath: str) -> float:
+        cmd = [
+            "ffprobe", "-v", "error", "-show_entries",
+            "format=duration", "-of",
+            "default=noprint_wrappers=1:nokey=1", filepath,
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            return float(res.stdout.strip()) * 1000.0
+        except Exception:
+            return 0.0
+
+    def _extract_acoustic_map(self, filepath: str, total_ms: float) -> tuple:
+        """Stream 8kHz mono s16le PCM from FFmpeg and extract (frame_db, islands)."""
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-i", filepath, "-vn",
+            "-ac", "1", "-ar", str(SAMPLE_RATE),
+            "-f", "s16le", "pipe:1",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def _chunk_iter():
+            try:
+                while True:
+                    chunk = proc.stdout.read(32768)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                if proc.stdout:
+                    proc.stdout.close()
+
+        frame_db = compute_frame_db_from_pcm_chunks(_chunk_iter(), SAMPLE_RATE, FRAME_MS, HOP_MS)
+        stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        if proc.stderr:
+            proc.stderr.close()
+        ret = proc.wait()
+        if ret != 0:
+            logger.warning(f"Acoustic PCM extraction returned {ret}: {stderr_out[:200]}")
+
+        actual_ms = int(total_ms) if total_ms > 0 else len(frame_db) * HOP_MS
+        islands = frames_to_islands(frame_db, HOP_MS, actual_ms)
+        logger.info(f"  Acoustic map: {len(frame_db)} frames, {len(islands)} speech islands")
+        return frame_db, islands
+
+    def _transcribe_dual(self, filepath: str, start_ms: int = 0, end_ms: int = 0) -> dict:
+        """Transcribe a chunk using Groq Whisper with fast two-stage FFmpeg seek."""
         api_key = os.environ.get("GROQ_API_KEY", "").strip()
         if not api_key:
             return {"segments": [], "words": []}
 
         temp_path = os.path.join(DOWNLOADS_DIR, f"whisper_{uuid.uuid4().hex[:8]}.mp3")
-
         try:
-            if start_ms > 0 or end_ms > 0:
-                cmd = ["ffmpeg", "-hide_banner", "-y",
-                       "-i", filepath,
-                       "-ss", str(start_ms / 1000.0)]
-                if end_ms > 0:
-                    cmd += ["-t", str((end_ms - start_ms) / 1000.0)]
-                cmd += ["-b:a", "64k", "-ac", "1", "-ar", "16000", temp_path]
-                subprocess.run(cmd, capture_output=True, check=True)
-                audio_path = temp_path
-            else:
-                audio_path = filepath
+            start_s = max(0.0, start_ms / 1000.0)
+            pre_s = max(0.0, start_s - 3.0)
+            fine_s = start_s - pre_s
+
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+            if pre_s > 0:
+                cmd += ["-ss", f"{pre_s:.3f}"]
+            cmd += ["-i", filepath]
+            if fine_s > 0:
+                cmd += ["-ss", f"{fine_s:.3f}"]
+            if end_ms > start_ms:
+                cmd += ["-t", f"{(end_ms - start_ms) / 1000.0:.3f}"]
+            cmd += ["-vn", "-b:a", "48k", "-ac", "1", "-ar", "16000", temp_path]
+            subprocess.run(cmd, capture_output=True, check=True)
 
             import requests
 
-            with open(audio_path, "rb") as f:
+            with open(temp_path, "rb") as f:
                 files_dict = {"file": ("audio.mp3", f, "audio/mpeg")}
-                # Request BOTH segment and word timestamps
                 form_data = [
                     ("model", "whisper-large-v3"),
                     ("language", "ar"),
                     ("response_format", "verbose_json"),
                     ("timestamp_granularities[]", "segment"),
                     ("timestamp_granularities[]", "word"),
-                    ("prompt", "بسم الله الرحمن الرحيم الحمد لله رب العالمين الرحمن الرحيم مالك يوم الدين إياك نعبد وإياك نستعين اهدنا الصراط المستقيم صراط الذين أنعمت عليهم غير المغضوب عليهم ولا الضالين آمين الله أكبر سمع الله لمن حمده ربنا ولك الحمد سبحان ربي العظيم سبحان ربي الأعلى"),
+                    ("prompt", "بسم الله الرحمن الرحيم الحمد لله رب العالمين الرحمن الرحيم مالك يوم الدين إياك نعبد وإياك نستعين اهدنا الصراط المستقيم صراط الذين أنعمت عليهم غير المغضوب عليهم ولا الضالين آمين الله أكبر سمع الله لمن حمده ربنا ولك الحمد"),
                 ]
-                headers = {
-                    "Authorization": f"Bearer {api_key}",
-                }
-
+                headers = {"Authorization": f"Bearer {api_key}"}
                 resp = requests.post(
                     "https://api.groq.com/openai/v1/audio/transcriptions",
                     headers=headers,
                     files=files_dict,
                     data=form_data,
-                    timeout=120
+                    timeout=120,
                 )
 
-                if resp.status_code != 200:
-                    logger.warning(f"  Groq API HTTP {resp.status_code}: {resp.text[:300]}")
-                    return {"segments": [], "words": []}
+            if resp.status_code != 200:
+                logger.warning(f"  Groq API HTTP {resp.status_code}: {resp.text[:300]}")
+                return {"segments": [], "words": []}
 
-                result = resp.json()
-
+            result = resp.json()
             segs = result.get("segments", [])
             words = result.get("words", [])
             logger.info(f"  Whisper: {len(segs)} segments, {len(words)} words")
-
-            for s in segs[:15]:
-                logger.info(f"     SEG [{s.get('start',0):.1f}-{s.get('end',0):.1f}s] {s.get('text','')[:60]}")
-
             return {"segments": segs, "words": words}
 
         except Exception as e:
@@ -166,484 +1085,106 @@ class PrayerProcessor:
             return {"segments": [], "words": []}
         finally:
             if os.path.exists(temp_path):
-                os.remove(temp_path)
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
 
-    # ══════════════════════════════════════════════════════════════
-    #   DSP: Pure Waveform Mathematical Valley Scanner
-    # ══════════════════════════════════════════════════════════════
-
-    def _find_physical_valley(self, filepath: str, search_start_ms: int, search_end_ms: int, window_ms: int = 50) -> int:
-        """
-        Scans the raw physical waveform between start_ms and end_ms.
-        Calculates RMS energy in 'window_ms' rolling chunks.
-        Returns the exact millisecond of the lowest physical energy (deepest silence valley).
-        """
-        try:
-            # Load only the tiny segment we need into memory
-            full_audio = AudioSegment.from_file(filepath)
-            
-            # Bound the search to actual audio length
-            search_start_ms = max(0, search_start_ms)
-            search_end_ms = min(len(full_audio), search_end_ms)
-            
-            if search_start_ms >= search_end_ms:
-                return search_start_ms
-                
-            segment = full_audio[search_start_ms:search_end_ms]
-            
-            if len(segment) < window_ms:
-                 return search_start_ms + int(len(segment)/2)
-                 
-            min_rms = float('inf')
-            best_ms = 0
-            
-            # Scan frame by frame (in window_ms chunks)
-            # Step by 10ms for ultra-high resolution
-            for i in range(0, len(segment) - window_ms, 10):
-                chunk = segment[i:i + window_ms]
-                # rms represents the physical volume/energy
-                if chunk.rms < min_rms:
-                    min_rms = chunk.rms
-                    # Store the exact center of this quiet chunk relative to original file
-                    best_ms = search_start_ms + i + (window_ms // 2)
-                    
-            logger.info(f"  [DSP Valley Scanner] Found physical silence valley at {best_ms/1000:.3f}s (RMS: {min_rms})")
-            return best_ms
-            
-        except Exception as e:
-            logger.error(f"  [DSP Valley Scanner] Failed: {e}")
-            # Fallback to midpoint if PyDub fails
-            return search_start_ms + (search_end_ms - search_start_ms) // 2
-
-    # ══════════════════════════════════════════════════════════════
-    #   SILENCE DETECTION (ffmpeg) — used as fallback
-    # ══════════════════════════════════════════════════════════════
-
-    def _get_duration_ms(self, filepath: str) -> float:
-        cmd = [
-            "ffprobe", "-v", "error", "-show_entries",
-            "format=duration", "-of",
-            "default=noprint_wrappers=1:nokey=1", filepath
-        ]
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            return float(res.stdout.strip()) * 1000
-        except Exception:
-            return 0
-
-    def _detect_silences(self, filepath: str, min_dur: float = 3.0,
-                          noise_db: int = -35) -> list:
-        """Find all silence periods using ffmpeg."""
-        cmd = [
-            "ffmpeg", "-hide_banner", "-i", filepath,
-            "-af", f"silencedetect=noise={noise_db}dB:d={min_dur}",
-            "-f", "null", "-"
-        ]
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            stderr = result.stderr
-        except Exception as e:
-            logger.error(f"silencedetect failed: {e}")
-            return []
-
-        silences = []
-        starts = re.findall(r'silence_start:\s*([\d.]+)', stderr)
-        ends = re.findall(r'silence_end:\s*([\d.]+)', stderr)
-
-        for i in range(min(len(starts), len(ends))):
-            s_ms = int(float(starts[i]) * 1000)
-            e_ms = int(float(ends[i]) * 1000)
-            dur_ms = e_ms - s_ms
-            silences.append({
-                "start_ms": s_ms,
-                "end_ms": e_ms,
-                "dur_ms": dur_ms,
-            })
-
-        logger.info(f"  silencedetect: {len(silences)} silences (>{min_dur}s, <{noise_db}dB)")
-        return silences
-
-    def _scan_silences_in_range(self, filepath: str, from_ms: int, to_ms: int,
-                                min_dur: float = 0.8, noise_db: int = -30) -> list:
-        """Scan a specific time range for all silence gaps."""
-        s_s = max(0, from_ms / 1000.0)
-        dur_s = max(0.5, (to_ms - from_ms) / 1000.0)
-
-        cmd = [
-            "ffmpeg", "-hide_banner",
-            "-ss", str(s_s), "-i", filepath,
-            "-t", str(dur_s),
-            "-af", f"silencedetect=noise={noise_db}dB:d={min_dur}",
-            "-f", "null", "-"
-        ]
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            starts = re.findall(r'silence_start:\s*([\d.]+)', res.stderr)
-            ends = re.findall(r'silence_end:\s*([\d.]+)', res.stderr)
-
-            silences = []
-            for i in range(min(len(starts), len(ends))):
-                sil_start = int((s_s + float(starts[i])) * 1000)
-                sil_end = int((s_s + float(ends[i])) * 1000)
-                silences.append({"start_ms": sil_start, "end_ms": sil_end,
-                                 "dur_ms": sil_end - sil_start})
-            return silences
-        except Exception:
-            return []
-
-    def _find_gap_after(self, filepath: str, target_ms: int,
-                        max_search_ms: int = 5000) -> dict:
-        """
-        Find the LONGEST silence gap that starts AT or AFTER target_ms.
-        Searches forward from target_ms up to target_ms + max_search_ms.
-        Uses 0.8s min_dur to skip verse-internal micro-pauses.
-        Returns: {start_ms, end_ms, dur_ms} or None
-        """
-        silences = self._scan_silences_in_range(
-            filepath, target_ms - 500, target_ms + max_search_ms, min_dur=0.8)
-
-        # Filter to silences whose midpoint is AFTER target
-        candidates = [s for s in silences
-                      if (s["start_ms"] + s["end_ms"]) / 2 >= target_ms - 500]
-
-        if not candidates:
-            # Retry with lower threshold
-            silences = self._scan_silences_in_range(
-                filepath, target_ms - 500, target_ms + max_search_ms, min_dur=0.4)
-            candidates = [s for s in silences
-                          if (s["start_ms"] + s["end_ms"]) / 2 >= target_ms - 500]
-
-        if not candidates:
-            return None
-
-        # Prefer the LONGEST gap (structural boundary > verse micro-pause)
-        candidates.sort(key=lambda s: s["dur_ms"], reverse=True)
-        best = candidates[0]
-        logger.info(f"    > gap_after({target_ms/1000:.1f}s): "
-                    f"{best['dur_ms']/1000:.2f}s at "
-                    f"{best['start_ms']/1000:.1f}-{best['end_ms']/1000:.1f}s")
-        return best
-
-    def _find_gap_before(self, filepath: str, target_ms: int,
-                         max_search_ms: int = 5000) -> dict:
-        """
-        Find the LONGEST silence gap that ends AT or BEFORE target_ms.
-        Searches backward from target_ms down to target_ms - max_search_ms.
-        Uses 0.8s min_dur to skip verse-internal micro-pauses.
-        Returns: {start_ms, end_ms, dur_ms} or None
-        """
-        silences = self._scan_silences_in_range(
-            filepath, target_ms - max_search_ms, target_ms + 500, min_dur=0.8)
-
-        # Filter to silences whose midpoint is BEFORE target
-        candidates = [s for s in silences
-                      if (s["start_ms"] + s["end_ms"]) / 2 <= target_ms + 500]
-
-        if not candidates:
-            silences = self._scan_silences_in_range(
-                filepath, target_ms - max_search_ms, target_ms + 500, min_dur=0.4)
-            candidates = [s for s in silences
-                          if (s["start_ms"] + s["end_ms"]) / 2 <= target_ms + 500]
-
-        if not candidates:
-            return None
-
-        # Prefer the LONGEST gap (structural boundary > verse micro-pause)
-        candidates.sort(key=lambda s: s["dur_ms"], reverse=True)
-        best = candidates[0]
-        logger.info(f"    < gap_before({target_ms/1000:.1f}s): "
-                    f"{best['dur_ms']/1000:.2f}s at "
-                    f"{best['start_ms']/1000:.1f}-{best['end_ms']/1000:.1f}s")
-        return best
-
-    # ══════════════════════════════════════════════════════════════
-    #   MAIN PIPELINE
-    # ══════════════════════════════════════════════════════════════
+    # ── Pipelines ──
 
     def _run_pipeline(self, filepath: str) -> tuple:
+        """
+        Run Hybrid AI+Acoustic pipeline if GROQ_API_KEY is available,
+        automatically falling back to Pure Acoustic pipeline if missing or empty.
+        Returns: (fatiha_ranges, surah_ranges, full_ranges, surah_names, acoustic_ctx)
+        """
         total_ms = self._get_duration_ms(filepath)
         if not total_ms:
-            return [], [], []
+            return [], [], [], [], None
+
+        frame_db, islands = self._extract_acoustic_map(filepath, total_ms)
+        acoustic_ctx = {"frame_db": frame_db, "islands": islands, "total_ms": int(total_ms)}
 
         use_ai = _has_groq_key()
         logger.info(f"=== PIPELINE START (duration: {total_ms/1000:.1f}s, AI: {'YES' if use_ai else 'NO'}) ===")
 
         if use_ai:
-            return self._run_word_pipeline(filepath, total_ms)
-        else:
-            return self._run_fallback_pipeline(filepath, total_ms)
+            chunk_duration_ms = 10 * 60 * 1000
+            all_words = []
+            all_segments = []
+            for chunk_start in range(0, int(total_ms), chunk_duration_ms):
+                chunk_end = min(chunk_start + chunk_duration_ms, int(total_ms))
+                logger.info(f"  Transcribing chunk {chunk_start/1000:.0f}-{chunk_end/1000:.0f}s...")
+                res = self._transcribe_dual(filepath, chunk_start, chunk_end)
+                offset = chunk_start / 1000.0
+                for s in res["segments"]:
+                    s["start"] = s.get("start", 0) + offset
+                    s["end"] = s.get("end", 0) + offset
+                    all_segments.append(s)
+                for w in res["words"]:
+                    w["start"] = w.get("start", 0) + offset
+                    w["end"] = w.get("end", 0) + offset
+                    all_words.append(w)
 
-    def _run_word_pipeline(self, filepath: str, total_ms: int) -> tuple:
-        """
-        HYBRID AI+DSP pipeline for prayer audio segmentation.
-        
-        Uses Whisper AI solely as a "Scout" to find the rough timestamp of 
-        structural words (Amin, Takbeer). 
-        Uses PyDub to mathematically scan the raw physical waveform around those
-        timestamps to find the absolute deepest point of silence (zero-energy),
-        preventing any AI-induced time shifting or clipping.
-        
-        Returns: (fatiha_segments, surah_segments, full_segments)
-        """
-        # === STEP 1: Get Whisper Word Transcription ===
-        logger.info("=== STEP 1: WHISPER AI SCOUTING ===")
-        chunk_duration_ms = 10 * 60 * 1000
-        all_words = []
+            if all_words or all_segments:
+                fatiha, surah, full, s_names = hybrid_segment_prayer(
+                    all_words, all_segments, islands, frame_db, HOP_MS, int(total_ms)
+                )
+                if full:
+                    return fatiha, surah, full, s_names, acoustic_ctx
+                logger.warning("  Hybrid AI found 0 rakahs; falling back to Pure Acoustic Engine...")
 
-        for chunk_start in range(0, int(total_ms), chunk_duration_ms):
-            chunk_end = min(chunk_start + chunk_duration_ms, int(total_ms))
-            logger.info(f"  Transcribing chunk {chunk_start/1000:.0f}-{chunk_end/1000:.0f}s...")
-            result = self._transcribe_dual(filepath, chunk_start, chunk_end)
-            offset = chunk_start / 1000.0
-            for w in result["words"]:
-                w["start"] = w.get("start", 0) + offset
-                w["end"] = w.get("end", 0) + offset
-                all_words.append(w)
+        fatiha, surah, full = self._run_acoustic_pipeline(frame_db, islands, int(total_ms))
+        return fatiha, surah, full, [""] * len(full), acoustic_ctx
 
-        if not all_words:
-            logger.warning("  No text transcription, falling back...")
-            return self._run_fallback_pipeline(filepath, total_ms)
+    def _run_acoustic_pipeline(self, frame_db: list, islands: list, total_ms: int) -> tuple:
+        """Pure Acoustic Prayer Segmentation (zero API keys needed)."""
+        logger.info("=== PURE ACOUSTIC PRAYER SEGMENTATION ===")
+        if not islands:
+            return [], [], [(0, total_ms)]
 
-        # === STEP 2: Hybrid Physical Boundary Extraction ===
-        logger.info("=== STEP 2: HYBRID DSP BOUNDARY EXTRACTION ===")
-        all_fatiha = []
-        all_surah = []
-        all_full = []
-        
-        i = 0
-        rakah_num = 0
-        last_takbeer_end = 0
-        
-        while i < len(all_words):
-            word = all_words[i].get("word", "")
-            n_text = normalize_arabic(word)
-            
-            # Scout for Amin
-            is_amin = any(normalize_arabic(m) in n_text for m in AMIN_WORDS)
-            
-            if is_amin:
-                rakah_num += 1
-                logger.info(f"  --- Rakah {rakah_num} detected around {all_words[i]['start']:.1f}s ---")
-                
-                amin_end_ms = all_words[i]["end"] * 1000
-                
-                # --- CUT 1: Physical Fatiha Start (Scan backwards for Alhamdulillah) ---
-                fatiha_text_start = 0
-                for k in range(i - 1, max(-1, i - 60), -1):
-                    w_k = normalize_arabic(all_words[k].get("word", ""))
-                    if "الحمد" in w_k or "بسم" in w_k:
-                        fatiha_text_start = all_words[k]["start"] * 1000
-                
-                if fatiha_text_start == 0:
-                    # Fallback: Fatiha usually takes ~20 seconds
-                    fatiha_text_start = amin_end_ms - 20000
-                    
-                # Scan mathematically up to 3.5 seconds backward before the text start
-                scan_start = max(0, int(fatiha_text_start - 3500))
-                scan_end = max(0, int(fatiha_text_start + 1000))
-                
-                # Minimum duration 0.2 to avoid clicking on consonants
-                fatiha_start_ms = self._find_physical_valley(filepath, scan_start, scan_end, window_ms=100)
-                
-                # --- CUT 2: Physical Surah Start (after Amin) ---
-                surah_start_ms = self._find_physical_valley(filepath, int(amin_end_ms), int(amin_end_ms + 4000), window_ms=100)
-                
-                # --- CUT 3: Physical Surah End (Scout forward for NEXT Takbeer) ---
-                j = i + 1
-                surah_end_approx = total_ms
-                found_takbeer = False
-                
-                while j < len(all_words):
-                    w_j = all_words[j]
-                    n_j = normalize_arabic(w_j.get("word", ""))
-                    
-                    if "الله" in n_j and "اكبر" in n_j:
-                        found_takbeer = True
-                    elif any(normalize_arabic(m) in n_j for m in TAKBEER_WORD_1) and j+1 < len(all_words):
-                        w_j2 = normalize_arabic(all_words[j+1].get("word", ""))
-                        if any(normalize_arabic(m) in w_j2 for m in TAKBEER_WORD_2):
-                            found_takbeer = True
-                            
-                    if found_takbeer:
-                        surah_end_approx = all_words[j]["start"] * 1000
-                        break
-                        
-                    # Also stop if we hit another Amin (meaning we missed the Takbeer completely)
-                    if any(normalize_arabic(m) in n_j for m in AMIN_WORDS):
-                        surah_end_approx = all_words[j]["start"] * 1000
-                        # We don't advance j past the Amin, we want the next loop iteration to process it.
-                        break
-                        
-                    j += 1
-                
-                # Scan mathematically backward from the upcoming Takbeer
-                scan_s = max(int(surah_end_approx - 3000), int(surah_start_ms + 1000))
-                surah_end_ms = self._find_physical_valley(filepath, scan_s, int(surah_end_approx + 1000), window_ms=100)
-                
-                if surah_end_ms - surah_start_ms >= 3000:
-                    all_fatiha.append((fatiha_start_ms, surah_start_ms))
-                    all_surah.append((surah_start_ms, surah_end_ms))
-                    all_full.append((fatiha_start_ms, surah_end_ms))
-                    
-                    logger.info(f"  FATIHA: {fatiha_start_ms/1000:.3f} - {surah_start_ms/1000:.3f}s ")
-                    logger.info(f"  SURAH:  {surah_start_ms/1000:.3f} - {surah_end_ms/1000:.3f}s ")
-                else:
-                    logger.warning(f"  Skipping Rakah {rakah_num}: surah too short")
-                
-                i = j
-            else:
-                i += 1
-                
-        logger.info(f"=== RESULT: {len(all_fatiha)} Fatiha, {len(all_surah)} Surah, {len(all_full)} Full ===")
-        return all_fatiha, all_surah, all_full
+        kept_idx = prune_transition_islands(islands, total_ms)
+        if not kept_idx:
+            logger.info("  All islands looked short; keeping full audio safely")
+            return [], [], [(0, total_ms)]
 
+        rakah_groups = group_rakahs_acoustic(islands, kept_idx)
+        logger.info(f"  Acoustic engine isolated {len(rakah_groups)} rakah block(s)")
 
-    def _run_fallback_pipeline(self, filepath: str, total_ms: int) -> tuple:
-        """Fallback pipeline using only ffmpeg silencedetect (no AI)."""
-        logger.info("=== FALLBACK: ffmpeg silencedetect pipeline ===")
-
-        silences = self._detect_silences(filepath, min_dur=3.0, noise_db=-35)
-        if not silences:
-            silences = self._detect_silences(filepath, min_dur=3.0, noise_db=-30)
-        if not silences:
-            silences = self._detect_silences(filepath, min_dur=2.5, noise_db=-25)
-
-        if not silences:
-            return [], [], [(0, int(total_ms))]
-
-        # Estimate rakahs from duration (A typical rakah is 1-3 minutes)
-        minutes = total_ms / 60000
-        if minutes < 1.5:
-            expected_rakahs = 1
-        elif minutes < 4.0:
-            expected_rakahs = 2
-        elif minutes < 10.0:
-            expected_rakahs = 4
-        else:
-            expected_rakahs = max(1, int(minutes / 2.5))
-
-        max_boundaries = expected_rakahs - 1
-        logger.info(f"  Expected {expected_rakahs} rakahs → looking for {max_boundaries} boundaries")
-
-        if max_boundaries <= 0:
-            # Single rakah
-            all_full = [(0, int(total_ms))]
-            all_fatiha = []
-            all_surah = []
-
-            split = self._find_fatiha_split_ffmpeg(filepath, 0, int(total_ms))
-            if split > 0:
-                all_fatiha.append((0, split))
-                all_surah.append((split, int(total_ms)))
-            else:
-                all_surah.append((0, int(total_ms)))
-
-            return all_fatiha, all_surah, all_full
-
-        # Select top N deepest/longest silences as boundaries
-        margin = 10000
-        candidates = [s for s in silences
-                      if s["start_ms"] > margin and s["end_ms"] < total_ms - margin]
-
-        candidates.sort(key=lambda s: s["dur_ms"], reverse=True)
-
-        selected = []
-        for s in candidates:
-            if len(selected) >= max_boundaries:
-                break
-            mid = (s["start_ms"] + s["end_ms"]) / 2
-            too_close = any(abs(mid - (x["start_ms"] + x["end_ms"]) / 2) < 30000 for x in selected)
-            if not too_close:
-                selected.append(s)
-
-        selected.sort(key=lambda s: s["start_ms"])
-        logger.info(f"  Selected {len(selected)} boundaries")
-
-        # Build rakahs
         all_fatiha = []
         all_surah = []
         all_full = []
 
-        last_end = 0
-        boundary_list = [(s["start_ms"], s["end_ms"]) for s in selected]
+        for r_idx, group in enumerate(rakah_groups):
+            r_start = group[0][0]
+            r_end = group[-1][1]
+            if r_end - r_start < 3000:
+                continue
 
-        for bnd_s, bnd_e in boundary_list:
-            if bnd_s - last_end > 5000:
-                r_start = last_end
-                r_end = bnd_s
-                all_full.append((r_start, r_end))
-
-                split = self._find_fatiha_split_ffmpeg(filepath, r_start, r_end)
-                if split > 0:
-                    all_fatiha.append((r_start, split))
-                    all_surah.append((split, r_end))
-                else:
-                    r_dur = (r_end - r_start) / 1000.0
-                    if r_dur < 60:
-                        all_fatiha.append((r_start, r_end))
-                    else:
-                        all_surah.append((r_start, r_end))
-            last_end = bnd_e
-
-        # Last rakah
-        if int(total_ms) - last_end > 5000:
-            r_start = last_end
-            r_end = int(total_ms)
+            split_ms = find_fatiha_split_acoustic(group, frame_db, HOP_MS)
             all_full.append((r_start, r_end))
-
-            split = self._find_fatiha_split_ffmpeg(filepath, r_start, r_end)
-            if split > 0:
-                all_fatiha.append((r_start, split))
-                all_surah.append((split, r_end))
+            if split_ms > r_start + 3000 and r_end - split_ms >= 3000:
+                all_fatiha.append((r_start, split_ms))
+                all_surah.append((split_ms, r_end))
+                logger.info(
+                    f"  Rakah {r_idx+1}: Fatiha {r_start/1000:.2f}-{split_ms/1000:.2f}s | "
+                    f"Surah {split_ms/1000:.2f}-{r_end/1000:.2f}s"
+                )
             else:
-                r_dur = (r_end - r_start) / 1000.0
-                if r_dur < 60:
-                    all_fatiha.append((r_start, r_end))
-                else:
-                    all_surah.append((r_start, r_end))
+                all_surah.append((r_start, r_end))
+                logger.info(f"  Rakah {r_idx+1}: Full block {r_start/1000:.2f}-{r_end/1000:.2f}s (no Fatiha split)")
 
         return all_fatiha, all_surah, all_full
 
-    def _find_fatiha_split_ffmpeg(self, filepath: str, start_ms: int, end_ms: int) -> int:
-        """Fine-grained silence detection within a Rakah to find Fatiha boundary."""
-        dur_s = (end_ms - start_ms) / 1000.0
-        if dur_s < 30:
-            return -1
-
-        cmd = [
-            "ffmpeg", "-hide_banner",
-            "-ss", str(start_ms / 1000.0),
-            "-i", filepath,
-            "-t", str(dur_s),
-            "-af", "silencedetect=noise=-30dB:d=1.0",
-            "-f", "null", "-"
-        ]
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            stderr = result.stderr
-        except Exception:
-            return -1
-
-        starts = re.findall(r'silence_start:\s*([\d.]+)', stderr)
-        ends = re.findall(r'silence_end:\s*([\d.]+)', stderr)
-
-        # Look for first silence gap after 15s and before 70s
-        for i in range(min(len(starts), len(ends))):
-            sil_start = float(starts[i])
-            sil_dur = float(ends[i]) - sil_start
-            if 15.0 <= sil_start <= 70.0 and sil_dur >= 0.8:
-                logger.info(f"  Fatiha split at {sil_start:.1f}s (silence {sil_dur:.1f}s)")
-                return start_ms + int(float(ends[i]) * 1000)
-
-        return -1
-
-    # ══════════════════════════════════════════════════════════════
-    #   PROCESSING MODES (API for bot.py)
-    # ══════════════════════════════════════════════════════════════
+    # ═══════════════════════════════════════════════════════════════
+    #   PUBLIC PROCESSING MODES (API for bot.py)
+    # ═══════════════════════════════════════════════════════════════
 
     def process_recitation_only(self, filepath: str, title: str,
-                                  output_dir: str, merged: bool = True) -> list:
-        fatiha, surah, full = self._run_pipeline(filepath)
+                                output_dir: str, merged: bool = True) -> list:
+        """Extract Surah recitations (removing Fatiha if enabled, Takbeers, Ruku, Sujud)."""
+        os.makedirs(output_dir, exist_ok=True)
+        _, surah, full, surah_names, ctx = self._run_pipeline(filepath)
 
         if not full:
             return self._export_single(filepath, title, output_dir, "تلاوة")
@@ -653,180 +1194,307 @@ class PrayerProcessor:
         else:
             keep = full
 
-        return self._build_output(filepath, keep, title, output_dir, merged, "تلاوة")
+        return self._build_output(filepath, keep, surah_names, title, output_dir, merged, "تلاوة", ctx)
 
     def process_full_auto(self, filepath: str, title: str,
-                           output_dir: str, merged: bool = True) -> list:
+                          output_dir: str, merged: bool = True) -> list:
         return self.process_recitation_only(filepath, title, output_dir, merged)
 
-    def process_split_rakahs(self, filepath: str, title: str,
-                               output_dir: str) -> list:
-        fatiha, surah, full = self._run_pipeline(filepath)
+    def process_split_rakahs(self, filepath: str, title: str, output_dir: str) -> list:
+        """
+        Split into complete Rakahs (Fatiha + Surah), removing Ruku/Sujud/Takbeers.
+        Always preserves Al-Fatiha as explicitly advertised by 'كل ركعة كاملة (فاتحة + سورة)'.
+        """
+        os.makedirs(output_dir, exist_ok=True)
+        _, _, full, surah_names, ctx = self._run_pipeline(filepath)
 
         if not full:
             return self._export_single(filepath, title, output_dir, "ركعة")
 
-        if self.remove_fatiha and surah:
-            keep = surah
-        else:
-            keep = full
+        return self._build_output(filepath, full, surah_names, title, output_dir, False, "الركعة", ctx)
 
-        files = []
+    def process_clean(self, filepath: str, title: str, output_dir: str) -> list:
+        """Clean and loudness-normalize the audio file."""
+        os.makedirs(output_dir, exist_ok=True)
+        return self._export_single(filepath, title, output_dir, "صوت_نظيف")
+
+    # ═══════════════════════════════════════════════════════════════
+    #   SAMPLE-ACCURATE FFMPEG EXPORT & TELEGRAM SIZE HANDLING
+    # ═══════════════════════════════════════════════════════════════
+
+    def _extract_batch_to_files(self, filepath: str, ranges: list, out_paths: list,
+                                codec_args: list, apply_loudnorm: bool = False,
+                                denoise: bool = True) -> list:
+        """
+        Extract up to 8 segments in a single sequential read of `filepath`
+        using sample-accurate `atrim` without `asplit+concat` RAM buffering.
+        """
+        if not ranges or len(ranges) != len(out_paths):
+            return []
+
+        avail = _get_available_filters()
+        pre_chain = ["aformat=sample_rates=44100:channel_layouts=stereo"]
+        if not avail or "highpass" in avail:
+            pre_chain.append("highpass=f=80")
+        if denoise and "afftdn" in avail:
+            pre_chain.append("afftdn=nf=-25")
+
+        n = len(ranges)
+        lines = []
+        if n == 1:
+            lines.append(f"[0:a]{','.join(pre_chain)}[prep0]")
+        else:
+            split_labels = "".join(f"[prep{k}]" for k in range(n))
+            lines.append(f"[0:a]{','.join(pre_chain)},asplit={n}{split_labels}")
+
+        for k, (s_ms, e_ms) in enumerate(ranges):
+            s_s = max(0.0, s_ms / 1000.0)
+            e_s = max(s_s + 0.3, e_ms / 1000.0)
+            dur_s = e_s - s_s
+            fi = min(FADE_IN_S, dur_s / 4.0)
+            fo = min(FADE_OUT_S, dur_s / 4.0)
+            fo_start = max(0.0, dur_s - fo)
+            tail = (
+                f",loudnorm=I=-16:TP=-1.5:LRA=11"
+                if (apply_loudnorm and dur_s >= 3.0 and (not avail or "loudnorm" in avail))
+                else ""
+            )
+            lines.append(
+                f"[prep{k}]atrim=start={s_s:.3f}:end={e_s:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=in:st=0:d={fi:.3f},afade=t=out:st={fo_start:.3f}:d={fo:.3f}{tail}[seg{k}]"
+            )
+
+        script_path = os.path.join(DOWNLOADS_DIR, f"fc_{uuid.uuid4().hex[:8]}.txt")
+        try:
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write(";\n".join(lines))
+
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", filepath,
+                   "-filter_complex_script", script_path]
+            for k, op in enumerate(out_paths):
+                cmd += ["-map", f"[seg{k}]", *codec_args, op]
+
+            subprocess.run(cmd, capture_output=True, text=True, check=True)
+            return [op for op in out_paths if os.path.exists(op) and os.path.getsize(op) > 0]
+        except Exception as e:
+            logger.error(f"Batch FFmpeg extraction failed: {e}")
+            return []
+        finally:
+            if os.path.exists(script_path):
+                try:
+                    os.remove(script_path)
+                except OSError:
+                    pass
+
+    def _export_ranges_single_pass(self, filepath: str, ranges: list, out_path: str,
+                                   gap_s: float = 0.0, denoise: bool = True) -> bool:
+        """
+        Extract and optionally concatenate multiple [start_ms, end_ms] ranges
+        with sample-accurate `atrim` and low memory footprint.
+        """
+        if not ranges:
+            return False
+
+        if len(ranges) == 1:
+            ok = self._extract_batch_to_files(
+                filepath, ranges, [out_path],
+                codec_args=["-b:a", str(self.bitrate)],
+                apply_loudnorm=True,
+                denoise=denoise,
+            )
+            return bool(ok)
+
+        # Multi-segment merge: extract lossless intermediate FLACs in batches of 8,
+        # then concatenate sequentially with a single loudness normalization pass.
+        temp_files = []
+        gap_file = ""
+        try:
+            for b_start in range(0, len(ranges), 8):
+                batch_ranges = ranges[b_start:b_start + 8]
+                batch_outs = [
+                    os.path.join(DOWNLOADS_DIR, f"part_{uuid.uuid4().hex[:8]}.flac")
+                    for _ in batch_ranges
+                ]
+                done = self._extract_batch_to_files(
+                    filepath, batch_ranges, batch_outs,
+                    codec_args=["-c:a", "flac"],
+                    apply_loudnorm=False,
+                    denoise=denoise,
+                )
+                if len(done) != len(batch_ranges):
+                    return False
+                temp_files.extend(done)
+
+            if gap_s > 0.05:
+                gap_file = os.path.join(DOWNLOADS_DIR, f"gap_{uuid.uuid4().hex[:8]}.flac")
+                subprocess.run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-t", f"{gap_s:.3f}",
+                    "-i", "anullsrc=r=44100:cl=stereo",
+                    "-c:a", "flac", gap_file,
+                ], capture_output=True, text=True, check=True)
+
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+            inputs_order = []
+            for idx, tf in enumerate(temp_files):
+                inputs_order.append(tf)
+                if gap_file and idx < len(temp_files) - 1:
+                    inputs_order.append(gap_file)
+
+            for ip in inputs_order:
+                cmd += ["-i", ip]
+
+            total_dur_s = sum((e - s) / 1000.0 for s, e in ranges)
+            avail = _get_available_filters()
+            in_labels = "".join(f"[{i}:a]" for i in range(len(inputs_order)))
+            if total_dur_s >= 3.0 and (not avail or "loudnorm" in avail):
+                fc = f"{in_labels}concat=n={len(inputs_order)}:v=0:a=1,loudnorm=I=-16:TP=-1.5:LRA=11[outa]"
+            else:
+                fc = f"{in_labels}concat=n={len(inputs_order)}:v=0:a=1[outa]"
+
+            cmd += ["-filter_complex", fc, "-map", "[outa]", "-b:a", str(self.bitrate), out_path]
+            subprocess.run(cmd, capture_output=True, text=True, check=True)
+            return os.path.exists(out_path) and os.path.getsize(out_path) > 0
+        except Exception as e:
+            logger.error(f"Merged FFmpeg export failed: {e}")
+            return False
+        finally:
+            for tf in temp_files:
+                if os.path.exists(tf):
+                    try:
+                        os.remove(tf)
+                    except OSError:
+                        pass
+            if gap_file and os.path.exists(gap_file):
+                try:
+                    os.remove(gap_file)
+                except OSError:
+                    pass
+
+    def _trim_segment(self, filepath: str, start_ms: int, end_ms: int) -> str:
+        """Fallback single-segment exporter."""
+        temp = os.path.join(DOWNLOADS_DIR, f"seg_{uuid.uuid4().hex[:8]}.mp3")
+        if self._export_ranges_single_pass(filepath, [(start_ms, end_ms)], temp, gap_s=0.0):
+            return temp
+        if os.path.exists(temp):
+            try:
+                os.remove(temp)
+            except OSError:
+                pass
+        return ""
+
+    def _build_output(self, filepath: str, segments: list, surah_names: list,
+                      title: str, output_dir: str, merged: bool, label: str,
+                      acoustic_ctx: dict = None) -> list:
         safe_title = self._safe(title)
         date = datetime.now().strftime("%Y-%m-%d")
+        islands = (acoustic_ctx or {}).get("islands", [])
+        frame_db = (acoustic_ctx or {}).get("frame_db", [])
 
-        for i, (s, e) in enumerate(keep):
-            part = self._trim_segment(filepath, s, e)
-            if not part:
-                continue
-            name = f"{safe_title}_الركعة_{i+1}_{date}.mp3" if safe_title \
-                else f"الركعة_{i+1}_{date}_{uuid.uuid4().hex[:6]}.mp3"
-            final = os.path.join(output_dir, name)
-            if os.path.exists(final):
-                os.remove(final)
-            os.rename(part, final)
-            files.extend(self._enforce_telegram_limit(final))
+        # Optionally strip >3s dead-air gaps inside each kept segment
+        def _expand_dead_air(seg_s: int, seg_e: int) -> list:
+            if islands and frame_db:
+                return compress_dead_air_ranges(seg_s, seg_e, islands, frame_db, HOP_MS, max_pause_ms=3000)
+            return [(seg_s, seg_e)]
+
+        if merged:
+            expanded = []
+            for s, e in segments:
+                expanded.extend(_expand_dead_air(s, e))
+
+            detected_surahs = [n for n in surah_names if n]
+            unique_surahs = list(dict.fromkeys(detected_surahs))
+            surah_tag = ""
+            if len(unique_surahs) == 1:
+                surah_tag = f"سورة_{self._safe(unique_surahs[0])}"
+            elif 1 < len(unique_surahs) <= 3:
+                surah_tag = "_".join(self._safe(n) for n in unique_surahs)
+
+            parts_name = [p for p in (safe_title, surah_tag or label, date) if p]
+            name = f"{'_'.join(parts_name)}.mp3"
+            out_path = os.path.join(output_dir, name)
+            if os.path.exists(out_path):
+                out_path = os.path.join(output_dir, f"{'_'.join(parts_name)}_{uuid.uuid4().hex[:4]}.mp3")
+
+            ok = self._export_ranges_single_pass(filepath, expanded, out_path, gap_s=self.silence_gap)
+            if not ok:
+                return []
+            return self._enforce_telegram_limit(out_path)
+
+        files = []
+        single_batch = []
+        for idx, (s, e) in enumerate(segments):
+            sub_ranges = _expand_dead_air(s, e)
+            s_name = surah_names[idx] if idx < len(surah_names) and surah_names[idx] else ""
+            surah_tag = f"سورة_{self._safe(s_name)}" if s_name else ""
+
+            name_parts = [p for p in (safe_title, f"{label}_{idx + 1}", surah_tag, date) if p]
+            out_path = os.path.join(output_dir, f"{'_'.join(name_parts)}.mp3")
+            if os.path.exists(out_path):
+                out_path = os.path.join(output_dir, f"{'_'.join(name_parts)}_{uuid.uuid4().hex[:4]}.mp3")
+
+            if len(sub_ranges) == 1:
+                single_batch.append((sub_ranges[0], out_path))
+            else:
+                if self._export_ranges_single_pass(filepath, sub_ranges, out_path, gap_s=0.6):
+                    files.extend(self._enforce_telegram_limit(out_path))
+
+        for b_start in range(0, len(single_batch), 8):
+            chunk = single_batch[b_start:b_start + 8]
+            done = self._extract_batch_to_files(
+                filepath,
+                [rng for rng, _ in chunk],
+                [op for _, op in chunk],
+                codec_args=["-b:a", str(self.bitrate)],
+                apply_loudnorm=True,
+                denoise=True,
+            )
+            for op in done:
+                files.extend(self._enforce_telegram_limit(op))
 
         return files
 
-    def process_clean(self, filepath: str, title: str, output_dir: str) -> list:
-        return self._export_single(filepath, title, output_dir, "")
-
-    # ══════════════════════════════════════════════════════════════
-    #   HELPERS
-    # ══════════════════════════════════════════════════════════════
-
-    def _trim_segment(self, filepath: str, start_ms: int, end_ms: int) -> str:
-        trim_s = max(0, start_ms)
-        trim_e = max(end_ms, trim_s + 500)
-
-        start_s = trim_s / 1000.0
-        dur_s = (trim_e - trim_s) / 1000.0
-        fade_d = FADE_MS / 1000.0
-        fade_out = max(0, dur_s - fade_d)
-
-        temp = os.path.join(DOWNLOADS_DIR, f"seg_{uuid.uuid4().hex[:8]}.mp3")
-        af = f"afade=t=in:st=0:d={fade_d},afade=t=out:st={fade_out}:d={fade_d}"
-
-        # CRITICAL: -ss AFTER -i = frame-accurate seek (not keyframe-based)
-        # Keyframe-based seek (-ss before -i) can be off by 1-2 seconds!
-        cmd = [
-            "ffmpeg", "-hide_banner", "-y",
-            "-i", filepath,
-            "-ss", str(start_s), "-t", str(dur_s),
-            "-af", af,
-            "-b:a", str(self.bitrate), temp
-        ]
-        try:
-            subprocess.run(cmd, capture_output=True, check=True)
-            return temp
-        except Exception as e:
-            logger.error(f"Segment extraction failed: {e}")
-            return ""
-
-    def _concat_parts(self, parts: list) -> str:
-        list_path = os.path.join(DOWNLOADS_DIR, f"concat_{uuid.uuid4().hex[:6]}.txt")
-        with open(list_path, "w", encoding="utf-8") as f:
-            for p in parts:
-                safe_p = os.path.abspath(p).replace("\\", "/")
-                f.write(f"file '{safe_p}'\n")
-
-        out = os.path.join(DOWNLOADS_DIR, f"merged_{uuid.uuid4().hex[:6]}.mp3")
-        subprocess.run([
-            "ffmpeg", "-hide_banner", "-y", "-f", "concat",
-            "-safe", "0", "-i", list_path,
-            "-c", "copy", out
-        ], capture_output=True, check=True)
-
-        for p in parts:
-            if os.path.exists(p):
-                os.remove(p)
-        if os.path.exists(list_path):
-            os.remove(list_path)
-
-        return out if os.path.exists(out) else ""
-
-    def _build_output(self, filepath: str, segments: list,
-                       title: str, output_dir: str,
-                       merged: bool, label: str) -> list:
+    def _export_single(self, filepath: str, title: str, output_dir: str, label: str) -> list:
         safe_title = self._safe(title)
         date = datetime.now().strftime("%Y-%m-%d")
+        parts = [p for p in (safe_title, label, date) if p]
+        if not parts:
+            parts = ["audio", date, uuid.uuid4().hex[:6]]
+        path = os.path.join(output_dir, f"{'_'.join(parts)}.mp3")
+        if os.path.exists(path):
+            path = os.path.join(output_dir, f"{'_'.join(parts)}_{uuid.uuid4().hex[:4]}.mp3")
 
-        if merged:
-            parts = [self._trim_segment(filepath, s, e) for s, e in segments]
-            parts = [p for p in parts if p]
-            if not parts:
-                return []
+        dur_s = max(1.0, self._get_duration_ms(filepath) / 1000.0)
+        af = _build_clean_filters(dur_s=dur_s, denoise=True, normalize_loudness=True)
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", filepath, "-vn"]
+        if af:
+            cmd += ["-af", af]
+        cmd += ["-b:a", str(self.bitrate), path]
 
-            name = f"{safe_title}_{label}_{date}.mp3" if safe_title \
-                else f"{label}_{date}_{uuid.uuid4().hex[:6]}.mp3"
-            path = os.path.join(output_dir, name)
-
-            if len(parts) == 1:
-                if os.path.exists(path):
-                    os.remove(path)
-                os.rename(parts[0], path)
-            else:
-                merged_path = self._concat_parts(parts)
-                if merged_path:
-                    if os.path.exists(path):
-                        os.remove(path)
-                    os.rename(merged_path, path)
-                else:
-                    return []
-
-            return self._enforce_telegram_limit(path)
-        else:
-            files = []
-            for i, (s, e) in enumerate(segments):
-                part = self._trim_segment(filepath, s, e)
-                if not part:
-                    continue
-                name = f"{safe_title}_{label}_{i+1}_{date}.mp3" if safe_title \
-                    else f"{label}_{i+1}_{date}_{uuid.uuid4().hex[:6]}.mp3"
-                final = os.path.join(output_dir, name)
-                if os.path.exists(final):
-                    os.remove(final)
-                os.rename(part, final)
-                files.extend(self._enforce_telegram_limit(final))
-            return files
-
-    def _export_single(self, filepath: str, title: str,
-                        output_dir: str, label: str) -> list:
-        safe_title = self._safe(title)
-        date = datetime.now().strftime("%Y-%m-%d")
-        name = f"{safe_title}_{date}.mp3" if safe_title \
-            else f"{label}_{date}_{uuid.uuid4().hex[:6]}.mp3"
-        path = os.path.join(output_dir, name)
-
-        subprocess.run([
-            "ffmpeg", "-hide_banner", "-y",
-            "-i", filepath,
-            "-b:a", str(self.bitrate), path
-        ], capture_output=True, check=True)
+        subprocess.run(cmd, capture_output=True, text=True, check=True)
         return self._enforce_telegram_limit(path)
 
     def _enforce_telegram_limit(self, filepath: str) -> list:
         try:
-            sz_mb = os.path.getsize(filepath) / 1048576
-            if sz_mb <= 48.0:
+            sz_mb = os.path.getsize(filepath) / 1048576.0
+            if sz_mb <= TELEGRAM_MAX_UPLOAD_MB:
                 return [filepath]
 
             dur_ms = self._get_duration_ms(filepath)
             if dur_ms:
                 dur_sec = dur_ms / 1000.0
-                target_kbps = int((48.0 * 8 * 1024) / dur_sec)
-                if target_kbps >= 16:
-                    target_kbps = min(target_kbps, 64)
+                target_kbps = int((TELEGRAM_MAX_UPLOAD_MB * 8 * 1024) / dur_sec)
+                if target_kbps >= 24:
+                    target_kbps = min(target_kbps, 96)
                     compressed = filepath.replace(".mp3", "_c.mp3")
                     subprocess.run([
-                        "ffmpeg", "-hide_banner", "-y",
+                        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                         "-i", filepath,
                         "-b:a", f"{target_kbps}k", "-ac", "1",
-                        compressed
+                        compressed,
                     ], capture_output=True, check=True)
-                    new_sz = os.path.getsize(compressed) / 1048576
-                    if new_sz <= 48.0:
+                    new_sz = os.path.getsize(compressed) / 1048576.0
+                    if new_sz <= TELEGRAM_MAX_UPLOAD_MB:
                         os.remove(filepath)
                         os.rename(compressed, filepath)
                         return [filepath]
@@ -839,10 +1507,10 @@ class PrayerProcessor:
             base, ext = os.path.splitext(filepath)
             pattern = f"{base}_جزء%02d{ext}"
             subprocess.run([
-                "ffmpeg", "-hide_banner", "-y",
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                 "-i", filepath, "-f", "segment",
                 "-segment_time", str(seg_time),
-                "-c", "copy", pattern
+                "-c", "copy", pattern,
             ], capture_output=True, check=True)
 
             chunked = sorted(glob.glob(f"{base}_جزء*{ext}"))
@@ -856,8 +1524,11 @@ class PrayerProcessor:
 
     @staticmethod
     def _safe(text: str) -> str:
+        if not text:
+            return ""
         safe = ""
         for ch in text:
             if ch.isalnum() or ch in " _-" or "\u0600" <= ch <= "\u06FF":
                 safe += ch
-        return safe.strip()[:80]
+        safe = re.sub(r'\s+', ' ', safe).strip()
+        return safe[:70]

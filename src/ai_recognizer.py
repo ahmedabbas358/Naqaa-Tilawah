@@ -1,16 +1,18 @@
 """
-Production-grade Quran Surah recognizer.
+Lightweight Quran Surah recognizer from Arabic transcription text.
 
-Uses faster-whisper for Arabic speech-to-text and N-gram matching
-against a comprehensive Quran database for reliable Surah identification.
+Uses `quran_data.SURAHS` with Arabic normalization, Basmalah stripping,
+word-prefix overlap, and character trigram similarity. Optionally supports
+`faster-whisper` when installed locally, without failing if absent.
 """
 
 import logging
 import os
 import re
 from collections import Counter
+
 from config import MODELS_DIR
-from quran_data import SURAHS, get_all_surah_starts
+from quran_data import SURAHS
 
 logger = logging.getLogger(__name__)
 
@@ -19,63 +21,62 @@ try:
     WHISPER_AVAILABLE = True
 except ImportError:
     WHISPER_AVAILABLE = False
-    logger.warning("faster-whisper not installed. Run: pip install faster-whisper")
+
+_BASMALAH_VARIANTS = (
+    "بسم الله الرحمن الرحيم",
+    "بسم اللة الرحمن الرحيم",
+)
 
 
 def _ngrams(text: str, n: int = 3) -> list:
     """Generate character n-grams from text."""
     text = text.strip()
     if len(text) < n:
-        return [text]
-    return [text[i:i+n] for i in range(len(text) - n + 1)]
+        return [text] if text else []
+    return [text[i:i + n] for i in range(len(text) - n + 1)]
 
 
 def _ngram_similarity(text1: str, text2: str, n: int = 3) -> float:
-    """
-    Compute n-gram similarity between two texts.
-    More robust than SequenceMatcher for Arabic with diacritics variations.
-    """
+    """Compute Dice/overlap n-gram similarity between two normalized Arabic strings."""
     if not text1 or not text2:
         return 0.0
-    
+
     grams1 = Counter(_ngrams(text1, n))
     grams2 = Counter(_ngrams(text2, n))
-    
-    # Intersection count
+    if not grams1 or not grams2:
+        return 0.0
+
     common = sum((grams1 & grams2).values())
     total = max(sum(grams1.values()), sum(grams2.values()))
-    
-    if total == 0:
-        return 0.0
-    return common / total
+    return common / total if total else 0.0
 
 
 def _clean_arabic(text: str) -> str:
-    """Normalize Arabic text for comparison."""
-    # Remove tashkeel
-    text = re.sub(r'[\u064B-\u065F\u0670]', '', text)
-    # Normalize alef
-    text = re.sub(r'[إأآٱ]', 'ا', text)
-    # Normalize taa marbuta
-    text = text.replace('ة', 'ه')
-    # Normalize ya
-    text = text.replace('ى', 'ي')
-    # Remove tatweel
+    """Normalize Arabic text for robust matching across diacritics & punctuation."""
+    if not text:
+        return ""
+    text = re.sub(r'[\u064B-\u065F\u0670\u06D6-\u06ED]', '', text)
+    text = re.sub(r'[إأآٱا]', 'ا', text)
+    text = text.replace('ؤ', 'و').replace('ئ', 'ي')
+    text = text.replace('ة', 'ه').replace('ى', 'ي')
     text = text.replace('\u0640', '')
-    # Collapse spaces
+    text = re.sub(r'[^\w\s]', ' ', text)
     text = re.sub(r'\s+', ' ', text).strip()
     return text
 
 
+def _strip_basmalah(cleaned_text: str) -> str:
+    """Remove leading Basmalah so Surahs starting with Basmalah match cleanly."""
+    for bas in _BASMALAH_VARIANTS:
+        if cleaned_text.startswith(bas + " "):
+            return cleaned_text[len(bas) + 1:].strip()
+        if cleaned_text == bas:
+            return ""
+    return cleaned_text
+
+
 class AIRecognizer:
-    """
-    Production-grade Surah recognizer.
-    
-    Uses:
-    - faster-whisper (CTranslate2) for fast, accurate Arabic STT
-    - Character trigram matching for robust Surah identification
-    - Multiple matching strategies with confidence scoring
-    """
+    """Identifies Quran Surahs from Arabic text transcripts (and optionally local audio)."""
 
     def __init__(self, model_size: str = "small"):
         self.model_size = model_size
@@ -85,7 +86,6 @@ class AIRecognizer:
         self._prepare_surah_index()
 
     def _prepare_surah_index(self):
-        """Pre-process all Surah starts for fast matching."""
         for num, data in SURAHS.items():
             cleaned = _clean_arabic(data["start"])
             self._surah_cache[num] = {
@@ -97,103 +97,112 @@ class AIRecognizer:
             }
 
     def _ensure_model(self):
-        """Lazy-load Whisper model."""
         if self._loaded:
             return
         self._loaded = True
         if not WHISPER_AVAILABLE:
             return
         try:
+            os.makedirs(MODELS_DIR, exist_ok=True)
             logger.info(f"Loading Whisper '{self.model_size}'...")
             self.model = WhisperModel(
-                self.model_size, device="cpu", compute_type="int8",
-                download_root=MODELS_DIR
+                self.model_size,
+                device="cpu",
+                compute_type="int8",
+                download_root=MODELS_DIR,
             )
-            logger.info("✅ Whisper loaded!")
         except Exception as e:
             logger.error(f"Whisper load failed: {e}")
 
     def transcribe(self, filepath: str, max_seconds: float = 120) -> str:
-        """Transcribe audio file (up to max_seconds)."""
+        """Transcribe audio file locally when faster-whisper is available."""
         self._ensure_model()
         if not self.model:
-            logger.warning("Whisper not available for transcription")
             return ""
 
-        logger.info(f"Transcribing: {os.path.basename(filepath)} (max {max_seconds}s)")
         try:
-            segments, info = self.model.transcribe(
+            segments, _ = self.model.transcribe(
                 filepath,
                 beam_size=5,
                 language="ar",
                 initial_prompt="بسم الله الرحمن الرحيم الحمد لله رب العالمين",
                 vad_filter=True,
-                vad_parameters=dict(
-                    min_silence_duration_ms=300,
-                    speech_pad_ms=200,
-                ),
+                vad_parameters=dict(min_silence_duration_ms=300, speech_pad_ms=200),
             )
-
             parts = []
             for seg in segments:
                 if seg.start > max_seconds:
                     break
                 parts.append(seg.text.strip())
-
-            text = " ".join(parts)
-            logger.info(f"Transcribed ({len(text)} chars): {text[:200]}...")
-            return text
+            return " ".join(parts)
         except Exception as e:
             logger.error(f"Transcription error: {e}")
             return ""
 
-    def identify_surah(self, text: str) -> dict:
+    def identify_surah(self, text: str, exclude_fatiha: bool = False) -> dict:
         """
-        Identify which Surah the text belongs to using multi-strategy matching.
-        
-        Strategies (in order of reliability):
-        1. Exact substring match of Surah opening
-        2. Word-level overlap matching
-        3. Character trigram similarity
+        Identify which Surah the text belongs to.
+
+        Args:
+            text: Raw Arabic transcript text.
+            exclude_fatiha: Skip Al-Fatiha (number 1) when identifying the Surah
+                recited after Al-Fatiha.
         """
-        empty = {"number": 0, "name_ar": "غير معروفة", "name_en": "Unknown", "confidence": 0.0}
-        
+        empty = {
+            "number": 0,
+            "name_ar": "غير معروفة",
+            "name_en": "Unknown",
+            "confidence": 0.0,
+        }
         if not text or len(text.strip()) < 5:
             return empty
 
-        cleaned = _clean_arabic(text)
+        cleaned_raw = _clean_arabic(text)
+        cleaned = _strip_basmalah(cleaned_raw) or cleaned_raw
         cleaned_words = cleaned.split()
+        if len(cleaned_words) < 2:
+            return empty
 
+        head_text = " ".join(cleaned_words[:30])
+        head_words = cleaned_words[:18]
         best = dict(empty)
 
         for num, cache in self._surah_cache.items():
+            if exclude_fatiha and num == 1:
+                continue
+
             ref = cache["cleaned"]
             ref_words = cache["words"]
             score = 0.0
 
-            # Strategy 1: First 20 chars of reference found in first 400 chars of text
+            # Strategy 1: Exact opening phrase match in head of Surah
             if len(ref) >= 10:
-                search_ref = ref[:min(25, len(ref))]
-                if search_ref in cleaned[:400]:
-                    score = 0.95
+                prefix = ref[:min(24, len(ref))]
+                if prefix in head_text[:300]:
+                    score = 0.96
 
-            # Strategy 2: Word overlap in first N words
-            if score < 0.8 and len(ref_words) >= 2:
-                # Check how many of the first 5 reference words appear
-                # in the first 20 words of the text
-                text_first = set(cleaned_words[:25])
-                ref_first = ref_words[:min(5, len(ref_words))]
-                matches = sum(1 for w in ref_first if w in text_first)
-                word_score = matches / len(ref_first)
-                if word_score > 0.6:
-                    score = max(score, 0.5 + word_score * 0.4)
+            # Strategy 2: Ordered opening word match
+            if score < 0.90 and len(ref_words) >= 2:
+                check_n = min(len(ref_words), 6)
+                ref_head = ref_words[:check_n]
+                matched = 0
+                pos = 0
+                for rw in ref_head:
+                    for idx in range(pos, min(len(head_words), pos + 5)):
+                        if head_words[idx] == rw:
+                            matched += 1
+                            pos = idx + 1
+                            break
+                ratio = matched / check_n
+                if ratio >= 0.65:
+                    score = max(score, 0.55 + ratio * 0.35)
 
-            # Strategy 3: Trigram similarity
-            if score < 0.7:
-                # Compare against first portion of text
-                text_portion = cleaned[:min(len(ref) + 100, len(cleaned))]
+            # Strategy 3: Character trigram similarity against matched prefix window
+            if score < 0.70:
+                text_portion = head_text[:min(len(ref) + 40, len(head_text))]
                 tri_score = _ngram_similarity(text_portion, ref)
-                score = max(score, tri_score)
+                if tri_score >= 0.40:
+                    score = max(score, tri_score * 0.9)
 
             if score > best["confidence"]:
                 best = {
@@ -203,44 +212,26 @@ class AIRecognizer:
                     "confidence": round(score, 3),
                 }
 
-        # If best match is Al-Fatiha with low-mid confidence,
-        # it might just be that the transcription starts with Fatiha
-        # (which is always recited). In that case, try matching
-        # against the SECOND half of the text.
-        if best["number"] == 1 and 0.5 < best["confidence"] < 0.9 and len(cleaned) > 100:
-            second_half = cleaned[len(cleaned)//3:]
-            second_best = dict(empty)
-            for num, cache in self._surah_cache.items():
-                if num == 1:
-                    continue
-                ref = cache["cleaned"]
-                tri_score = _ngram_similarity(second_half[:len(ref)+80], ref)
-                if tri_score > second_best["confidence"]:
-                    second_best = {
-                        "number": num,
-                        "name_ar": cache["name_ar"],
-                        "name_en": cache["name_en"],
-                        "confidence": round(tri_score, 3),
-                    }
-            if second_best["confidence"] > 0.35:
-                logger.info(f"Overriding Fatiha match with: {second_best['name_ar']} ({second_best['confidence']})")
-                best = second_best
+        # Fallback: if Al-Fatiha was somehow matched at start of unsplit audio
+        if best["number"] == 1 and not exclude_fatiha and best["confidence"] < 0.90 and len(cleaned_words) > 25:
+            later_text = " ".join(cleaned_words[len(cleaned_words) // 3:])
+            later_best = self.identify_surah(later_text, exclude_fatiha=True)
+            if later_best["confidence"] > 0.50:
+                best = later_best
 
-        logger.info(f"Result: سورة {best['name_ar']} (conf={best['confidence']})")
         return best
 
     def recognize_from_file(self, filepath: str) -> dict:
-        """Full pipeline: transcribe → identify."""
         text = self.transcribe(filepath, max_seconds=120)
         if not text:
             return {"number": 0, "name_ar": "غير معروفة", "name_en": "Unknown", "confidence": 0.0}
         return self.identify_surah(text)
 
 
-# ─── Singleton ───
 _instance = None
 
-def get_recognizer(model_size="small") -> AIRecognizer:
+
+def get_recognizer(model_size: str = "small") -> AIRecognizer:
     global _instance
     if _instance is None:
         _instance = AIRecognizer(model_size)

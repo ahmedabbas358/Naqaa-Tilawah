@@ -56,6 +56,8 @@ def make_rakah():
 
 def main():
     import logging
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     print("=" * 60)
     print("TEST: Synthetic 2-Rakah Prayer Processing")
