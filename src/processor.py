@@ -1332,6 +1332,7 @@ class PrayerProcessor:
         self.remove_fatiha = s.get("remove_fatiha", True)
         self.silence_gap = float(s.get("silence_gap", 0.8))
         self.sensitivity = s.get("sensitivity", "normal")
+        self.allow_ai = bool(s.get("allow_ai", True))
         self.output_format = "mp3"
         self.bitrate = QUALITY_PRESETS.get(self.quality, QUALITY_PRESETS["high"])["bitrate"]
         self.last_run_meta = {
@@ -1507,12 +1508,19 @@ class PrayerProcessor:
             return [], [], [], [], None
 
         frame_db, islands = self._extract_acoustic_map(filepath, total_ms)
-        acoustic_ctx = {"frame_db": frame_db, "islands": islands, "total_ms": int(total_ms)}
+        noise_floor_db, _, speech_p85_db = _estimate_thresholds(frame_db) if frame_db else (-45.0, -30.0, -15.0)
+        acoustic_ctx = {
+            "frame_db": frame_db,
+            "islands": islands,
+            "total_ms": int(total_ms),
+            "noise_floor_db": round(noise_floor_db, 2),
+            "speech_p85_db": round(speech_p85_db, 2),
+        }
 
         ml_enabled = bool(db.get_config("ml_enabled", True))
         ml_weight = float(db.get_config("ml_blend_weight", 0.55)) if ml_enabled else 0.0
 
-        use_ai = _has_groq_key()
+        use_ai = _has_groq_key() and self.allow_ai and bool(db.get_config("allow_ai", True))
         logger.info(f"=== PIPELINE START (duration: {total_ms/1000:.1f}s, AI: {'YES' if use_ai else 'NO'}, ML: {'ON' if ml_weight > 0 else 'OFF'}) ===")
 
         if use_ai:
@@ -1551,6 +1559,8 @@ class PrayerProcessor:
                         "surahs": [n for n in s_names if n],
                         "fatiha_ranges": fatiha,
                         "surah_ranges": surah,
+                        "noise_floor_db": acoustic_ctx["noise_floor_db"],
+                        "speech_p85_db": acoustic_ctx["speech_p85_db"],
                         "features_snapshot": snapshot,
                     }
                     return fatiha, surah, full, s_names, acoustic_ctx
@@ -1568,6 +1578,8 @@ class PrayerProcessor:
             "surahs": [],
             "fatiha_ranges": fatiha,
             "surah_ranges": surah,
+            "noise_floor_db": acoustic_ctx["noise_floor_db"],
+            "speech_p85_db": acoustic_ctx["speech_p85_db"],
             "features_snapshot": snapshot,
         }
         return fatiha, surah, full, [""] * len(full), acoustic_ctx

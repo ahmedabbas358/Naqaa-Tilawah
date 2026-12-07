@@ -1,0 +1,197 @@
+export interface AdminUser {
+  user_id: string;
+  email: string | null;
+  display_name: string;
+  role: "guest" | "user" | "vip" | "admin";
+  is_banned: boolean;
+  ban_reason: string;
+  custom_rate_sec: number | null;
+  daily_quota: number | null;
+  jobs_count: number;
+  total_audio_sec: number;
+  created_at: number;
+  last_seen: number;
+}
+
+export interface RemoteConfig {
+  maintenance_mode: boolean;
+  maintenance_msg: string;
+  min_app_version: string;
+  latest_app_version: string;
+  force_update_url: string;
+  release_notes: string;
+  github_repo: string;
+  platform_download_urls: Record<string, string>;
+  allow_youtube: boolean;
+  allow_ai: boolean;
+  ml_enabled: boolean;
+  ml_blend_weight: number;
+  max_upload_mb: number;
+  rate_limit_sec: number;
+  default_daily_quota: number;
+  guest_enabled: boolean;
+}
+
+export interface AnnouncementItem {
+  id: string;
+  title: string;
+  body: string;
+  level: string;
+  active: boolean;
+  created_at: number;
+}
+
+export interface AppJob {
+  job_id: string;
+  user_id: string;
+  title: string;
+  mode: string;
+  source_type: string;
+  status: string;
+  progress: number;
+  stage: string;
+  stage_msg: string;
+  duration_sec: number;
+  rakahs_detected: number;
+  surahs: string[];
+  purity_score: number;
+  analysis: Record<string, unknown>;
+  feedback: string;
+  error_msg: string;
+  engine_used: string;
+  processing_ms: number;
+  created_at: number;
+}
+
+export interface OverviewStats {
+  users_total: number;
+  users_24h: number;
+  users_vip: number;
+  users_banned: number;
+  jobs_total: number;
+  jobs_completed: number;
+  jobs_failed: number;
+  jobs_active: number;
+  total_audio_min: number;
+  avg_purity: number;
+  modes: Record<string, number>;
+}
+
+const TOKEN_KEY = "naqaa_admin_jwt";
+const BASE_URL = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "");
+
+export function getStoredToken(): string {
+  if (typeof window === "undefined") return "";
+  return window.localStorage.getItem(TOKEN_KEY) || "";
+}
+
+export function setStoredToken(token: string) {
+  if (typeof window === "undefined") return;
+  if (token) window.localStorage.setItem(TOKEN_KEY, token);
+  else window.localStorage.removeItem(TOKEN_KEY);
+}
+
+async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getStoredToken();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(init.headers as Record<string, string> | undefined),
+  };
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  const res = await fetch(`${BASE_URL}${path}`, { ...init, headers });
+  const text = await res.text();
+  let data: Record<string, unknown> = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = {};
+  }
+  if (!res.ok) {
+    const msg = typeof data.detail === "string" ? data.detail : `خطأ (${res.status})`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+export const adminApi = {
+  getAppInitStatus: () =>
+    req<{ admin_initialized: boolean; config: RemoteConfig }>("/api/v1/app-config"),
+
+  adminSetup: (body: { display_name: string; email: string; password: string; setup_token?: string }) =>
+    req<{ access_token: string; user: AdminUser }>("/api/v1/auth/admin-setup", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  login: (email: string, password: string) =>
+    req<{ access_token: string; user: AdminUser }>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+    }),
+
+  getMe: () => req<{ user: AdminUser }>("/api/v1/auth/me"),
+
+  getOverview: () =>
+    req<{ overview: OverviewStats; ml: Record<string, unknown>; config: RemoteConfig }>(
+      "/api/v1/admin/overview"
+    ),
+
+  updateConfig: (updates: Partial<RemoteConfig>) =>
+    req<{ config: RemoteConfig }>("/api/v1/admin/config", {
+      method: "PATCH",
+      body: JSON.stringify(updates),
+    }),
+
+  listAnnouncements: () => req<{ announcements: AnnouncementItem[] }>("/api/v1/admin/announcements"),
+
+  createAnnouncement: (body: { title: string; body: string; level: string }) =>
+    req<{ announcement: AnnouncementItem }>("/api/v1/admin/announcements", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  toggleAnnouncement: (id: string, active: boolean) =>
+    req<{ ok: boolean }>(`/api/v1/admin/announcements/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ active }),
+    }),
+
+  deleteAnnouncement: (id: string) =>
+    req<{ ok: boolean }>(`/api/v1/admin/announcements/${id}`, { method: "DELETE" }),
+
+  listUsers: (search = "", filter = "all") =>
+    req<{ users: AdminUser[]; total: number }>(
+      `/api/v1/admin/users?search=${encodeURIComponent(search)}&filter_type=${encodeURIComponent(filter)}&limit=100`
+    ),
+
+  patchUser: (userId: string, updates: Record<string, unknown>) =>
+    req<{ user: AdminUser }>(`/api/v1/admin/users/${userId}`, {
+      method: "PATCH",
+      body: JSON.stringify(updates),
+    }),
+
+  listJobs: (status = "all") =>
+    req<{ jobs: AppJob[] }>(`/api/v1/admin/jobs?status=${encodeURIComponent(status)}&limit=80`),
+
+  deleteJob: (jobId: string) =>
+    req<{ ok: boolean }>(`/api/v1/admin/jobs/${jobId}`, { method: "DELETE" }),
+
+  getMlSummary: () => req<{ ml: Record<string, unknown> }>("/api/v1/admin/ml"),
+
+  retrainMl: () => req<{ report: Record<string, unknown>; ml: Record<string, unknown> }>("/api/v1/admin/ml/retrain", { method: "POST" }),
+
+  benchmarkMl: () => req<{ results: Array<{ name: string; ok: boolean; rakahs: number; surah_dur: number[] }> }>("/api/v1/admin/ml/benchmark", { method: "POST" }),
+
+  resetMl: () => req<{ ml: Record<string, unknown> }>("/api/v1/admin/ml/reset", { method: "POST" }),
+
+  syncGithubRelease: (body: { repo?: string; force_min?: boolean }) =>
+    req<{ config: RemoteConfig; synced_version: string; assets_count: number }>(
+      "/api/v1/admin/releases/sync-github",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+};

@@ -1,0 +1,774 @@
+"""
+Naqaa Tilawah (نقاء التلاوة) — Unified FastAPI Backend & Remote Control Server.
+
+Powers:
+  - Cross-Platform Mobile App (Flutter: Android, iOS, Web)
+  - Real-time Admin Control Dashboard (Next.js on Vercel)
+  - Shared DSP + ML + AI audio core (`src/`)
+"""
+
+from contextlib import asynccontextmanager
+import hashlib
+import hmac
+import os
+import shutil
+import sys
+import threading
+import time
+import uuid
+from typing import Optional
+
+import requests
+
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    UploadFile,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
+
+BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(BACKEND_DIR)
+SRC_DIR = os.path.join(ROOT_DIR, "src")
+for _p in (ROOT_DIR, BACKEND_DIR, SRC_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from auth import create_access_token, decode_access_token, hash_password, verify_password
+from config import DOWNLOADS_DIR
+from ml_benchmark import run_ml_benchmark
+from ml_engine import ml_engine
+from storage import delete_job_files, resolve_local_job_file
+from store import DEFAULT_REMOTE_CONFIG, app_store
+from worker import record_app_feedback, restore_ml_from_store, run_audio_job, sync_ml_to_store
+
+
+def _ensure_ffmpeg():
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        return
+    try:
+        import static_ffmpeg
+        bin_root = os.path.join(os.path.dirname(static_ffmpeg.__file__), "bin")
+        if os.path.isdir(bin_root):
+            for root_dir, _, files in os.walk(bin_root):
+                if "ffmpeg.exe" in files or "ffmpeg" in files:
+                    os.environ["PATH"] = root_dir + os.pathsep + os.environ.get("PATH", "")
+                    break
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _ensure_ffmpeg()
+    os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+    restore_ml_from_store()
+    yield
+
+
+app = FastAPI(
+    title="Naqaa Tilawah Control API",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+_rate_lock = threading.Lock()
+_rate_map: dict = {}
+
+
+# ═══════════════════════════════════════
+#   AUTH & PERMISSION DEPENDENCIES
+# ═══════════════════════════════════════
+
+def _extract_bearer(authorization: Optional[str]) -> Optional[dict]:
+    if not authorization:
+        return None
+    parts = authorization.split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    return decode_access_token(parts[1].strip())
+
+
+def get_current_user(authorization: Optional[str] = Header(default=None)) -> dict:
+    payload = _extract_bearer(authorization)
+    if not payload:
+        raise HTTPException(status_code=401, detail="يرجى تسجيل الدخول للمتابعة.")
+    user = app_store.get_user(payload["sub"])
+    if not user:
+        raise HTTPException(status_code=401, detail="الحساب غير موجود.")
+    app_store.touch_user(user["user_id"])
+    return user
+
+
+def get_active_user(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("is_banned"):
+        reason = user.get("ban_reason") or "مخالفة شروط الاستخدام"
+        raise HTTPException(status_code=403, detail=f"تم إيقاف حسابك: {reason}")
+    return user
+
+
+def require_admin(user: dict = Depends(get_active_user)) -> dict:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="هذا المسار مخصص للإدارة فقط.")
+    return user
+
+
+def _enforce_job_gates(user: dict, is_youtube: bool = False):
+    cfg = app_store.get_all_config()
+    if cfg.get("maintenance_mode") and user.get("role") != "admin":
+        raise HTTPException(
+            status_code=503,
+            detail=cfg.get("maintenance_msg") or "التطبيق في وضع الصيانة المؤقتة.",
+        )
+    if is_youtube and not cfg.get("allow_youtube", True) and user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="التحميل من الروابط متوقف مؤقتاً من الإدارة.")
+
+    if user.get("role") != "admin":
+        # Rate limiting
+        custom_rate = user.get("custom_rate_sec")
+        rate_sec = int(custom_rate) if custom_rate is not None else int(cfg.get("rate_limit_sec", 10))
+        if user.get("role") == "vip" and custom_rate is None:
+            rate_sec = min(rate_sec, 3)
+        now = time.time()
+        with _rate_lock:
+            last = _rate_map.get(user["user_id"], 0.0)
+            if now - last < rate_sec:
+                wait_s = max(1, int(rate_sec - (now - last)))
+                raise HTTPException(status_code=429, detail=f"يرجى الانتظار {wait_s} ثانية قبل إرسال معالجة جديدة.")
+            _rate_map[user["user_id"]] = now
+
+        # Daily quota check
+        quota = user.get("daily_quota")
+        if quota is None and user.get("role") != "vip":
+            quota = int(cfg.get("default_daily_quota", 50))
+        if quota is not None:
+            used_today = app_store.count_user_jobs_today(user["user_id"])
+            if used_today >= int(quota):
+                raise HTTPException(status_code=429, detail=f"استنفدت الحد اليومي للمعالجات ({quota} عملية).")
+
+
+# ═══════════════════════════════════════
+#   REQUEST SCHEMAS
+# ═══════════════════════════════════════
+
+class RegisterIn(BaseModel):
+    display_name: str = Field(min_length=2, max_length=60)
+    email: str = Field(min_length=4, max_length=120)
+    password: str = Field(min_length=6, max_length=128)
+
+
+class LoginIn(BaseModel):
+    email: str
+    password: str
+
+
+class GuestIn(BaseModel):
+    display_name: str = "زائر كريم"
+
+
+class AdminSetupIn(BaseModel):
+    display_name: str = Field(min_length=2, max_length=60)
+    email: str = Field(min_length=4, max_length=120)
+    password: str = Field(min_length=8, max_length=128)
+    setup_token: str = ""
+
+
+class SettingsUpdateIn(BaseModel):
+    quality: Optional[str] = None
+    remove_fatiha: Optional[bool] = None
+    silence_gap: Optional[float] = None
+    output_format: Optional[str] = None
+
+
+class UrlJobIn(BaseModel):
+    url: str
+    title: str = ""
+    mode: str = "merged"
+    remove_fatiha: Optional[bool] = None
+    quality: Optional[str] = None
+    sensitivity: Optional[str] = None
+    silence_gap: Optional[float] = None
+
+
+class SyncReleaseIn(BaseModel):
+    repo: Optional[str] = None
+    force_min: bool = False
+
+
+class ReleaseWebhookIn(BaseModel):
+    version: str
+    release_notes: str = ""
+    html_url: str = ""
+    platform_download_urls: dict = Field(default_factory=dict)
+    force_min: bool = False
+
+
+class FeedbackIn(BaseModel):
+    feedback: str
+    retry: bool = False
+
+
+class AdminUserPatchIn(BaseModel):
+    role: Optional[str] = None
+    is_banned: Optional[bool] = None
+    ban_reason: Optional[str] = None
+    daily_quota: Optional[int] = None
+    custom_rate_sec: Optional[int] = None
+    display_name: Optional[str] = None
+
+
+class AnnouncementIn(BaseModel):
+    title: str = Field(min_length=2, max_length=100)
+    body: str = Field(min_length=2, max_length=400)
+    level: str = "info"
+
+
+class AnnouncementToggleIn(BaseModel):
+    active: bool
+
+
+# ═══════════════════════════════════════
+#   HEALTH & REMOTE APP CONFIG
+# ═══════════════════════════════════════
+
+@app.get("/api/v1/health")
+def health():
+    return {
+        "ok": True,
+        "service": "naqaa-tilawah-api",
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "ml_version": ml_engine.version,
+        "db": "postgres" if app_store.is_postgres else "sqlite",
+    }
+
+
+@app.get("/api/v1/app-config")
+def get_app_config(app_version: str = "1.0.0"):
+    cfg = app_store.get_all_config()
+    announcements = app_store.list_announcements(active_only=True, limit=10)
+
+    def _ver_tuple(v: str) -> tuple:
+        parts = []
+        for p in (v or "0.0.0").split(".")[:3]:
+            digits = "".join(ch for ch in p if ch.isdigit())
+            parts.append(int(digits or 0))
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts)
+
+    update_required = _ver_tuple(app_version) < _ver_tuple(cfg.get("min_app_version", "1.0.0"))
+    return {
+        "config": cfg,
+        "update_required": update_required,
+        "announcements": announcements,
+        "admin_initialized": app_store.count_admins() > 0,
+    }
+
+
+# ═══════════════════════════════════════
+#   AUTHENTICATION
+# ═══════════════════════════════════════
+
+@app.post("/api/v1/auth/admin-setup")
+def admin_first_setup(body: AdminSetupIn):
+    """One-time secure initialization for the first admin account when none exist."""
+    if app_store.count_admins() > 0:
+        raise HTTPException(status_code=403, detail="تم إعداد حساب الإدارة مسبقاً.")
+    env_token = os.getenv("ADMIN_SETUP_TOKEN", "").strip()
+    if env_token and body.setup_token != env_token:
+        raise HTTPException(status_code=403, detail="رمز التهيئة الأولية غير صحيح.")
+    if app_store.get_user_with_secret_by_email(body.email):
+        raise HTTPException(status_code=409, detail="البريد الإلكتروني مسجل بالفعل.")
+
+    user = app_store.create_user(
+        display_name=body.display_name,
+        email=body.email,
+        password_hash=hash_password(body.password),
+        role="admin",
+    )
+    token = create_access_token(user["user_id"], user["role"])
+    return {"access_token": token, "user": user}
+
+
+@app.post("/api/v1/auth/register")
+def register(body: RegisterIn):
+    if app_store.get_user_with_secret_by_email(body.email):
+        raise HTTPException(status_code=409, detail="البريد الإلكتروني مستخدم بالفعل.")
+    user = app_store.create_user(
+        display_name=body.display_name,
+        email=body.email,
+        password_hash=hash_password(body.password),
+        role="user",
+    )
+    token = create_access_token(user["user_id"], user["role"])
+    return {"access_token": token, "user": user}
+
+
+@app.post("/api/v1/auth/login")
+def login(body: LoginIn):
+    row = app_store.get_user_with_secret_by_email(body.email)
+    if not row or not verify_password(body.password, row.get("password_hash", "")):
+        raise HTTPException(status_code=401, detail="البريد الإلكتروني أو كلمة المرور غير صحيحة.")
+    user = app_store.get_user(row["user_id"])
+    app_store.touch_user(user["user_id"])
+    token = create_access_token(user["user_id"], user["role"])
+    return {"access_token": token, "user": user}
+
+
+@app.post("/api/v1/auth/guest")
+def guest_login(body: GuestIn):
+    cfg = app_store.get_all_config()
+    if not cfg.get("guest_enabled", True):
+        raise HTTPException(status_code=403, detail="الدخول كزائر معطل من الإدارة؛ يرجى إنشاء حساب.")
+    user = app_store.create_user(display_name=body.display_name, role="guest")
+    token = create_access_token(user["user_id"], user["role"])
+    return {"access_token": token, "user": user}
+
+
+@app.get("/api/v1/auth/me")
+def get_me(user: dict = Depends(get_current_user)):
+    used_today = app_store.count_user_jobs_today(user["user_id"])
+    cfg = app_store.get_all_config()
+    effective_quota = (
+        None if user.get("role") == "admin"
+        else user.get("daily_quota") if user.get("daily_quota") is not None
+        else (None if user.get("role") == "vip" else cfg.get("default_daily_quota", 50))
+    )
+    return {
+        "user": user,
+        "quota": {"used_today": used_today, "daily_limit": effective_quota},
+    }
+
+
+@app.put("/api/v1/users/me/settings")
+def update_my_settings(body: SettingsUpdateIn, user: dict = Depends(get_active_user)):
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    updated = app_store.update_user_settings(user["user_id"], updates)
+    return {"user": updated}
+
+
+# ═══════════════════════════════════════
+#   AUDIO JOBS, STREAMING & FEEDBACK
+# ═══════════════════════════════════════
+
+@app.post("/api/v1/jobs/upload")
+async def create_upload_job(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    mode: str = Form("merged"),
+    title: str = Form(""),
+    remove_fatiha: Optional[str] = Form(default=None),
+    quality: Optional[str] = Form(default=None),
+    sensitivity: str = Form("normal"),
+    silence_gap: Optional[float] = Form(default=None),
+    user: dict = Depends(get_active_user),
+):
+    _enforce_job_gates(user, is_youtube=False)
+    cfg = app_store.get_all_config()
+    max_mb = int(cfg.get("max_upload_mb", 120))
+
+    raw_name = os.path.basename(file.filename or "audio.mp3")
+    ext = os.path.splitext(raw_name)[1].lower() or ".mp3"
+    job_id = uuid.uuid4().hex[:10]
+    os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+    input_path = os.path.join(DOWNLOADS_DIR, f"app_{job_id}{ext}")
+
+    total_bytes = 0
+    limit_bytes = max_mb * 1024 * 1024
+    with open(input_path, "wb") as out_fh:
+        while True:
+            chunk = await file.read(1024 * 256)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > limit_bytes:
+                out_fh.close()
+                try:
+                    os.remove(input_path)
+                except OSError:
+                    pass
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"حجم الملف يتجاوز الحد الأقصى المسموح ({max_mb} MB).",
+                )
+            out_fh.write(chunk)
+
+    clean_title = (title or os.path.splitext(raw_name)[0]).strip()[:80] or "تلاوة صلاة"
+    eff_settings = dict(user["settings"])
+    if remove_fatiha is not None:
+        eff_settings["remove_fatiha"] = str(remove_fatiha).lower() in ("true", "1", "yes")
+    if quality in ("high", "medium", "low"):
+        eff_settings["quality"] = quality
+    if silence_gap is not None:
+        eff_settings["silence_gap"] = max(0.2, min(3.0, float(silence_gap)))
+    eff_sens = sensitivity if sensitivity in ("normal", "missed_fatiha", "clipped_surah", "kept_takbeer") else "normal"
+
+    job = app_store.create_job(job_id, user["user_id"], clean_title, mode, source_type="file")
+    background_tasks.add_task(
+        run_audio_job, job_id, input_path, clean_title, mode, "file", "", eff_settings, eff_sens
+    )
+    return {"job": job}
+
+
+@app.post("/api/v1/jobs/url")
+def create_url_job(
+    body: UrlJobIn,
+    background_tasks: BackgroundTasks,
+    user: dict = Depends(get_active_user),
+):
+    _enforce_job_gates(user, is_youtube=True)
+    url = body.url.strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="يرجى إدخال رابط صحيح يبدأ بـ http أو https.")
+
+    job_id = uuid.uuid4().hex[:10]
+    clean_title = body.title.strip()[:80] or "تلاوة من رابط"
+    eff_settings = dict(user["settings"])
+    if body.remove_fatiha is not None:
+        eff_settings["remove_fatiha"] = body.remove_fatiha
+    if body.quality in ("high", "medium", "low"):
+        eff_settings["quality"] = body.quality
+    if body.silence_gap is not None:
+        eff_settings["silence_gap"] = max(0.2, min(3.0, float(body.silence_gap)))
+    eff_sens = body.sensitivity if body.sensitivity in ("normal", "missed_fatiha", "clipped_surah", "kept_takbeer") else "normal"
+
+    job = app_store.create_job(job_id, user["user_id"], clean_title, body.mode, source_type="url", source_url=url)
+    background_tasks.add_task(
+        run_audio_job, job_id, "", clean_title, body.mode, "url", url, eff_settings, eff_sens
+    )
+    return {"job": job}
+
+
+@app.get("/api/v1/jobs")
+def list_my_jobs(status: str = "all", limit: int = 40, user: dict = Depends(get_active_user)):
+    jobs = app_store.list_jobs(user_id=user["user_id"], status=status, limit=min(100, limit))
+    return {"jobs": jobs}
+
+
+@app.get("/api/v1/jobs/{job_id}")
+def get_my_job(job_id: str, user: dict = Depends(get_active_user)):
+    job = app_store.get_job(job_id)
+    if not job or (job["user_id"] != user["user_id"] and user.get("role") != "admin"):
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة.")
+    return {"job": job}
+
+
+@app.post("/api/v1/jobs/{job_id}/cancel")
+def cancel_my_job(job_id: str, user: dict = Depends(get_active_user)):
+    job = app_store.get_job(job_id)
+    if not job or (job["user_id"] != user["user_id"] and user.get("role") != "admin"):
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة.")
+    app_store.cancel_job(job_id)
+    return {"ok": True}
+
+
+@app.delete("/api/v1/jobs/{job_id}")
+def delete_my_job(job_id: str, user: dict = Depends(get_active_user)):
+    job = app_store.get_job(job_id)
+    if not job or (job["user_id"] != user["user_id"] and user.get("role") != "admin"):
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة.")
+    delete_job_files(job_id, job.get("output_files", []))
+    app_store.delete_job(job_id)
+    return {"ok": True}
+
+
+@app.post("/api/v1/jobs/{job_id}/feedback")
+def submit_feedback(job_id: str, body: FeedbackIn, user: dict = Depends(get_active_user)):
+    job = app_store.get_job(job_id)
+    if not job or (job["user_id"] != user["user_id"] and user.get("role") != "admin"):
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة.")
+    allowed = {"good", "missed_fatiha", "clipped_surah", "kept_takbeer"}
+    if body.feedback not in allowed:
+        raise HTTPException(status_code=400, detail="نوع التقييم غير مدعوم.")
+    learned = record_app_feedback(job_id, body.feedback)
+    return {"ok": True, "learned_samples": learned}
+
+
+@app.get("/api/v1/analytics/me")
+def get_my_analytics(user: dict = Depends(get_active_user)):
+    return {"analytics": app_store.get_user_analytics(user["user_id"])}
+
+
+@app.get("/api/v1/files/{job_id}/{filename}")
+def stream_output_file(job_id: str, filename: str, request: Request, download: bool = False):
+    """Serve processed audio with Range support or redirect to Vercel Blob CDN."""
+    job = app_store.get_job(job_id)
+    if job:
+        for item in job.get("output_files", []):
+            if item.get("filename") == filename and item.get("blob_url"):
+                return RedirectResponse(url=item["blob_url"], status_code=307)
+
+    path = resolve_local_job_file(job_id, filename)
+    if not path:
+        raise HTTPException(status_code=404, detail="الملف غير متوفر.")
+
+    file_size = os.path.getsize(path)
+    range_header = request.headers.get("range")
+    disposition = f'attachment; filename="{os.path.basename(filename)}"' if download else "inline"
+
+    if range_header and range_header.startswith("bytes="):
+        try:
+            byte_range = range_header.replace("bytes=", "").split("-", 1)
+            start = int(byte_range[0]) if byte_range[0] else 0
+            end = int(byte_range[1]) if len(byte_range) > 1 and byte_range[1] else file_size - 1
+            start = max(0, start)
+            end = min(file_size - 1, end)
+            length = end - start + 1
+
+            def _iter_file():
+                with open(path, "rb") as fh:
+                    fh.seek(start)
+                    rem = length
+                    while rem > 0:
+                        data = fh.read(min(65536, rem))
+                        if not data:
+                            break
+                        rem -= len(data)
+                        yield data
+
+            return StreamingResponse(
+                _iter_file(),
+                status_code=206,
+                media_type="audio/mpeg",
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(length),
+                    "Content-Disposition": disposition,
+                },
+            )
+        except Exception:
+            pass
+
+    return FileResponse(
+        path,
+        media_type="audio/mpeg",
+        headers={"Accept-Ranges": "bytes", "Content-Disposition": disposition},
+    )
+
+
+# ═══════════════════════════════════════
+#   ADMIN CONTROL PLANE
+# ═══════════════════════════════════════
+
+@app.get("/api/v1/admin/overview")
+def admin_overview(_admin: dict = Depends(require_admin)):
+    return {
+        "overview": app_store.get_admin_overview(),
+        "ml": ml_engine.get_summary(),
+        "config": app_store.get_all_config(),
+    }
+
+
+@app.get("/api/v1/admin/config")
+def admin_get_config(_admin: dict = Depends(require_admin)):
+    return {"config": app_store.get_all_config(), "schema_keys": list(DEFAULT_REMOTE_CONFIG.keys())}
+
+
+@app.patch("/api/v1/admin/config")
+def admin_patch_config(updates: dict, _admin: dict = Depends(require_admin)):
+    updated = app_store.update_config(updates)
+    return {"config": updated}
+
+
+@app.get("/api/v1/admin/announcements")
+def admin_list_announcements(_admin: dict = Depends(require_admin)):
+    return {"announcements": app_store.list_announcements(active_only=False, limit=50)}
+
+
+@app.post("/api/v1/admin/announcements")
+def admin_create_announcement(body: AnnouncementIn, _admin: dict = Depends(require_admin)):
+    ann = app_store.create_announcement(body.title, body.body, body.level)
+    return {"announcement": ann}
+
+
+@app.patch("/api/v1/admin/announcements/{ann_id}")
+def admin_toggle_announcement(ann_id: str, body: AnnouncementToggleIn, _admin: dict = Depends(require_admin)):
+    app_store.toggle_announcement(ann_id, body.active)
+    return {"ok": True}
+
+
+@app.delete("/api/v1/admin/announcements/{ann_id}")
+def admin_delete_announcement(ann_id: str, _admin: dict = Depends(require_admin)):
+    app_store.delete_announcement(ann_id)
+    return {"ok": True}
+
+
+@app.get("/api/v1/admin/users")
+def admin_list_users(search: str = "", filter_type: str = "all",
+                     limit: int = 50, offset: int = 0, _admin: dict = Depends(require_admin)):
+    users, total = app_store.list_users(search=search, filter_type=filter_type, limit=limit, offset=offset)
+    return {"users": users, "total": total}
+
+
+@app.patch("/api/v1/admin/users/{user_id}")
+def admin_patch_user(user_id: str, body: AdminUserPatchIn, admin_user: dict = Depends(require_admin)):
+    if user_id == admin_user["user_id"] and (body.is_banned or (body.role and body.role != "admin")):
+        raise HTTPException(status_code=400, detail="لا يمكن حظر أو تخفيض صلاحية حسابك الإداري الحالي.")
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    updated = app_store.update_user_admin(user_id, updates)
+    if not updated:
+        raise HTTPException(status_code=404, detail="المستخدم غير موجود.")
+    return {"user": updated}
+
+
+@app.get("/api/v1/admin/jobs")
+def admin_list_jobs(status: str = "all", limit: int = 50, _admin: dict = Depends(require_admin)):
+    return {"jobs": app_store.list_jobs(user_id=None, status=status, limit=min(100, limit))}
+
+
+@app.delete("/api/v1/admin/jobs/{job_id}")
+def admin_delete_job(job_id: str, _admin: dict = Depends(require_admin)):
+    job = app_store.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="العملية غير موجودة.")
+    delete_job_files(job_id, job.get("output_files", []))
+    app_store.delete_job(job_id)
+    return {"ok": True}
+
+
+@app.get("/api/v1/admin/ml")
+def admin_ml_summary(_admin: dict = Depends(require_admin)):
+    return {"ml": ml_engine.get_summary()}
+
+
+@app.post("/api/v1/admin/ml/retrain")
+def admin_ml_retrain(_admin: dict = Depends(require_admin)):
+    report = ml_engine.retrain(force_promote=False)
+    sync_ml_to_store()
+    return {"report": report, "ml": ml_engine.get_summary()}
+
+
+@app.post("/api/v1/admin/ml/benchmark")
+def admin_ml_benchmark(_admin: dict = Depends(require_admin)):
+    results = run_ml_benchmark()
+    return {"results": results}
+
+
+@app.post("/api/v1/admin/ml/reset")
+def admin_ml_reset(_admin: dict = Depends(require_admin)):
+    report = ml_engine.reset_to_bootstrap()
+    sync_ml_to_store()
+    return {"report": report, "ml": ml_engine.get_summary()}
+
+
+def _clean_semver(tag: str) -> str:
+    cleaned = (tag or "").strip().lstrip("vV")
+    parts = []
+    for p in cleaned.split(".")[:3]:
+        digits = "".join(ch for ch in p if ch.isdigit())
+        if digits:
+            parts.append(str(int(digits)))
+    return ".".join(parts) if parts else "1.0.0"
+
+
+def _extract_platform_downloads(assets: list, fallback_url: str) -> dict:
+    urls = {}
+    for asset in assets or []:
+        name = str(asset.get("name", "")).lower()
+        dl = str(asset.get("browser_download_url", "")).strip()
+        if not dl:
+            continue
+        if name.endswith(".apk"):
+            if "universal" in name or "android" not in urls:
+                urls["android"] = dl
+        elif name.endswith(".aab"):
+            urls["android_aab"] = dl
+        elif "windows" in name or name.endswith((".exe", ".msix")):
+            urls["windows"] = dl
+        elif "linux" in name or name.endswith((".appimage", ".tar.gz")):
+            urls["linux"] = dl
+        elif "ios" in name or name.endswith(".ipa"):
+            urls["ios"] = dl
+        elif "macos" in name or name.endswith(".dmg"):
+            urls["macos"] = dl
+        elif "web" in name:
+            urls["web"] = dl
+    if fallback_url and "release" not in urls:
+        urls["release"] = fallback_url
+    return urls
+
+
+@app.post("/api/v1/admin/releases/sync-github")
+def admin_sync_github_release(body: SyncReleaseIn, _admin: dict = Depends(require_admin)):
+    cfg = app_store.get_all_config()
+    repo = (body.repo or cfg.get("github_repo") or "ahmedabbas358/Naqaa-Tilawah").strip().strip("/")
+    if repo.count("/") != 1:
+        raise HTTPException(status_code=400, detail="صيغة المستودع يجب أن تكون owner/repo.")
+
+    try:
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "Naqaa-Tilawah-Control"}
+        gh_tok = os.getenv("GITHUB_TOKEN", "").strip()
+        if gh_tok:
+            headers["Authorization"] = f"Bearer {gh_tok}"
+        resp = requests.get(
+            f"https://api.github.com/repos/{repo}/releases/latest",
+            headers=headers,
+            timeout=12,
+        )
+        if resp.status_code == 404:
+            raise HTTPException(status_code=404, detail="لا توجد إصدارات منشورة في GitHub Releases حتى الآن.")
+        if not resp.ok:
+            raise HTTPException(status_code=502, detail=f"تعذر جلب الإصدار من GitHub ({resp.status_code}).")
+        rel = resp.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"خطأ أثناء الاتصال بـ GitHub: {exc}")
+
+    version = _clean_semver(str(rel.get("tag_name") or rel.get("name") or "1.0.0"))
+    html_url = str(rel.get("html_url") or f"https://github.com/{repo}/releases/latest")
+    notes = str(rel.get("body") or "").strip()[:1200]
+    platform_urls = _extract_platform_downloads(rel.get("assets") or [], html_url)
+
+    updates = {
+        "github_repo": repo,
+        "latest_app_version": version,
+        "force_update_url": html_url,
+        "release_notes": notes,
+        "platform_download_urls": platform_urls,
+    }
+    if body.force_min:
+        updates["min_app_version"] = version
+    updated_cfg = app_store.update_config(updates)
+    return {"config": updated_cfg, "synced_version": version, "assets_count": len(platform_urls)}
+
+
+@app.post("/api/v1/releases/github-webhook")
+def github_release_webhook(
+    body: ReleaseWebhookIn,
+    x_release_secret: Optional[str] = Header(default=None, alias="X-Release-Secret"),
+):
+    """Allow GitHub Actions release pipeline to automatically publish release metadata to Vercel."""
+    expected = os.getenv("RELEASE_SYNC_SECRET", "").strip()
+    if not expected or not x_release_secret or not hmac.compare_digest(x_release_secret, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized release sync webhook.")
+    version = _clean_semver(body.version)
+    updates = {
+        "latest_app_version": version,
+        "release_notes": (body.release_notes or "").strip()[:1200],
+    }
+    if body.html_url:
+        updates["force_update_url"] = body.html_url.strip()
+    if body.platform_download_urls:
+        updates["platform_download_urls"] = body.platform_download_urls
+    if body.force_min:
+        updates["min_app_version"] = version
+    updated_cfg = app_store.update_config(updates)
+    return {"ok": True, "config": updated_cfg}

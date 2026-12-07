@@ -1,0 +1,580 @@
+"""
+Unified Dual Persistence Store for the Cross-Platform App & Vercel Control Plane.
+
+Supports:
+  - PostgreSQL (`DATABASE_URL` via psycopg3 — Neon / Supabase / Prisma on Vercel)
+  - Local SQLite (`BACKEND_DB_PATH` — zero-setup local execution)
+"""
+
+import json
+import os
+import sqlite3
+import threading
+import time
+import uuid
+from typing import Any, Optional
+
+from config import DEFAULT_SETTINGS, SETTINGS_DIR
+
+DEFAULT_APP_DB_PATH = os.getenv(
+    "BACKEND_DB_PATH", os.path.join(SETTINGS_DIR, "app_backend.db")
+)
+
+DEFAULT_REMOTE_CONFIG = {
+    "maintenance_mode": False,
+    "maintenance_msg": "نقاء التلاوة في صيانة مجدولة قصيرة لتحسين الجودة. سنعود قريباً بإذن الله.",
+    "min_app_version": "1.0.0",
+    "latest_app_version": "1.0.0",
+    "force_update_url": "",
+    "release_notes": "",
+    "github_repo": "ahmedabbas358/Naqaa-Tilawah",
+    "platform_download_urls": {},
+    "allow_youtube": True,
+    "allow_ai": True,
+    "ml_enabled": True,
+    "ml_blend_weight": 0.45,
+    "max_upload_mb": 120,
+    "rate_limit_sec": 10,
+    "default_daily_quota": 50,
+    "guest_enabled": True,
+}
+
+
+def _safe_json_loads(raw: Any, fallback: Any):
+    if isinstance(raw, (dict, list)):
+        return raw
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except Exception:
+        return fallback
+
+
+class AppControlStore:
+    """Thread-safe Postgres/SQLite store for users, jobs, config, and broadcasts."""
+
+    def __init__(self, db_path: str = DEFAULT_APP_DB_PATH, database_url: str = ""):
+        self.database_url = (database_url or os.getenv("DATABASE_URL", "")).strip()
+        self.is_postgres = self.database_url.startswith(("postgres://", "postgresql://"))
+        self.db_path = db_path
+        self._lock = threading.RLock()
+        self._conn = None
+
+        if self.is_postgres:
+            self._connect_postgres()
+        else:
+            os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+            self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=20.0)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+
+        self._init_schema()
+        self._seed_defaults()
+
+    def _connect_postgres(self):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+        self._conn = psycopg.connect(
+            self.database_url, row_factory=dict_row, autocommit=True
+        )
+
+    def _sql(self, query: str) -> str:
+        return query.replace("?", "%s") if self.is_postgres else query
+
+    def _run_with_retry(self, fn):
+        with self._lock:
+            try:
+                return fn()
+            except Exception as exc:
+                if self.is_postgres and exc.__class__.__name__ in ("OperationalError", "InterfaceError", "DatabaseError"):
+                    self._connect_postgres()
+                    return fn()
+                raise
+
+    def _exec(self, query: str, params: tuple = ()):
+        def _do():
+            cur = self._conn.cursor()
+            cur.execute(self._sql(query), params)
+            if not self.is_postgres:
+                self._conn.commit()
+            return cur
+        return self._run_with_retry(_do)
+
+    def _fetchone(self, query: str, params: tuple = ()) -> Optional[dict]:
+        def _do():
+            cur = self._conn.cursor()
+            cur.execute(self._sql(query), params)
+            row = cur.fetchone()
+            return dict(row) if row is not None else None
+        return self._run_with_retry(_do)
+
+    def _fetchall(self, query: str, params: tuple = ()) -> list:
+        def _do():
+            cur = self._conn.cursor()
+            cur.execute(self._sql(query), params)
+            return [dict(r) for r in cur.fetchall()]
+        return self._run_with_retry(_do)
+
+    def _init_schema(self):
+        ddl_statements = [
+            """
+            CREATE TABLE IF NOT EXISTS app_users (
+                user_id TEXT PRIMARY KEY,
+                email TEXT UNIQUE DEFAULT NULL,
+                password_hash TEXT DEFAULT '',
+                display_name TEXT DEFAULT '',
+                role TEXT DEFAULT 'user',
+                is_banned INTEGER DEFAULT 0,
+                ban_reason TEXT DEFAULT '',
+                custom_rate_sec INTEGER DEFAULT NULL,
+                daily_quota INTEGER DEFAULT NULL,
+                settings_json TEXT NOT NULL,
+                jobs_count INTEGER DEFAULT 0,
+                total_audio_sec DOUBLE PRECISION DEFAULT 0.0,
+                created_at DOUBLE PRECISION NOT NULL,
+                last_seen DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS app_jobs (
+                job_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                title TEXT DEFAULT '',
+                mode TEXT NOT NULL,
+                source_type TEXT DEFAULT 'file',
+                source_url TEXT DEFAULT '',
+                status TEXT DEFAULT 'queued',
+                progress INTEGER DEFAULT 0,
+                stage TEXT DEFAULT 'preparing',
+                stage_msg TEXT DEFAULT '',
+                duration_sec DOUBLE PRECISION DEFAULT 0.0,
+                rakahs_detected INTEGER DEFAULT 0,
+                surahs_json TEXT DEFAULT '[]',
+                purity_score INTEGER DEFAULT 0,
+                analysis_json TEXT DEFAULT '{}',
+                output_files_json TEXT DEFAULT '[]',
+                feedback TEXT DEFAULT '',
+                error_msg TEXT DEFAULT '',
+                features_json TEXT DEFAULT '{}',
+                engine_used TEXT DEFAULT '',
+                processing_ms INTEGER DEFAULT 0,
+                created_at DOUBLE PRECISION NOT NULL,
+                completed_at DOUBLE PRECISION DEFAULT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS app_config (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS announcements (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                level TEXT DEFAULT 'info',
+                active INTEGER DEFAULT 1,
+                created_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS system_kv (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_app_jobs_user ON app_jobs(user_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_app_jobs_created ON app_jobs(created_at DESC)",
+        ]
+        for stmt in ddl_statements:
+            self._exec(stmt)
+
+    def _seed_defaults(self):
+        now = time.time()
+        for k, v in DEFAULT_REMOTE_CONFIG.items():
+            existing = self._fetchone("SELECT key FROM app_config WHERE key=?", (k,))
+            if not existing:
+                self._exec(
+                    "INSERT INTO app_config (key, value_json, updated_at) VALUES (?, ?, ?)",
+                    (k, json.dumps(v, ensure_ascii=False), now),
+                )
+
+    # ── Remote Config ──
+
+    def get_config(self, key: str, default: Any = None) -> Any:
+        row = self._fetchone("SELECT value_json FROM app_config WHERE key=?", (key,))
+        if not row:
+            return DEFAULT_REMOTE_CONFIG.get(key, default)
+        return _safe_json_loads(row["value_json"], DEFAULT_REMOTE_CONFIG.get(key, default))
+
+    def get_all_config(self) -> dict:
+        cfg = dict(DEFAULT_REMOTE_CONFIG)
+        for r in self._fetchall("SELECT key, value_json FROM app_config"):
+            cfg[r["key"]] = _safe_json_loads(r["value_json"], cfg.get(r["key"]))
+        return cfg
+
+    def update_config(self, updates: dict) -> dict:
+        now = time.time()
+        for k, v in updates.items():
+            if k not in DEFAULT_REMOTE_CONFIG:
+                continue
+            payload = json.dumps(v, ensure_ascii=False)
+            if self._fetchone("SELECT key FROM app_config WHERE key=?", (k,)):
+                self._exec(
+                    "UPDATE app_config SET value_json=?, updated_at=? WHERE key=?",
+                    (payload, now, k),
+                )
+            else:
+                self._exec(
+                    "INSERT INTO app_config (key, value_json, updated_at) VALUES (?, ?, ?)",
+                    (k, payload, now),
+                )
+        return self.get_all_config()
+
+    def set_system_kv(self, key: str, value: Any):
+        payload = json.dumps(value, ensure_ascii=False)
+        now = time.time()
+        if self._fetchone("SELECT key FROM system_kv WHERE key=?", (key,)):
+            self._exec(
+                "UPDATE system_kv SET value_json=?, updated_at=? WHERE key=?",
+                (payload, now, key),
+            )
+        else:
+            self._exec(
+                "INSERT INTO system_kv (key, value_json, updated_at) VALUES (?, ?, ?)",
+                (key, payload, now),
+            )
+
+    def get_system_kv(self, key: str, default: Any = None) -> Any:
+        row = self._fetchone("SELECT value_json FROM system_kv WHERE key=?", (key,))
+        if not row:
+            return default
+        return _safe_json_loads(row["value_json"], default)
+
+    # ── Users ──
+
+    def _hydrate_user(self, row: Optional[dict]) -> Optional[dict]:
+        if not row:
+            return None
+        d = dict(row)
+        d.pop("password_hash", None)
+        d["settings"] = {**DEFAULT_SETTINGS, **_safe_json_loads(d.pop("settings_json", "{}"), {})}
+        d["is_banned"] = bool(d.get("is_banned", 0))
+        return d
+
+    def count_admins(self) -> int:
+        row = self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE role='admin'")
+        return int(row["c"]) if row else 0
+
+    def create_user(self, display_name: str, email: Optional[str] = None,
+                    password_hash: str = "", role: str = "user") -> dict:
+        now = time.time()
+        uid = uuid.uuid4().hex[:16]
+        norm_email = email.strip().lower() if email else None
+        self._exec(
+            """
+            INSERT INTO app_users
+            (user_id, email, password_hash, display_name, role, settings_json, created_at, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uid,
+                norm_email,
+                password_hash,
+                display_name.strip() or "مستخدم نقاء",
+                role,
+                json.dumps(DEFAULT_SETTINGS, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        return self.get_user(uid)
+
+    def get_user_with_secret_by_email(self, email: str) -> Optional[dict]:
+        return self._fetchone("SELECT * FROM app_users WHERE email=?", (email.strip().lower(),))
+
+    def get_user(self, user_id: str) -> Optional[dict]:
+        return self._hydrate_user(
+            self._fetchone("SELECT * FROM app_users WHERE user_id=?", (user_id,))
+        )
+
+    def touch_user(self, user_id: str):
+        self._exec("UPDATE app_users SET last_seen=? WHERE user_id=?", (time.time(), user_id))
+
+    def update_user_settings(self, user_id: str, updates: dict) -> Optional[dict]:
+        u = self.get_user(user_id)
+        if not u:
+            return None
+        merged = {**u["settings"], **updates}
+        self._exec(
+            "UPDATE app_users SET settings_json=?, last_seen=? WHERE user_id=?",
+            (json.dumps(merged, ensure_ascii=False), time.time(), user_id),
+        )
+        return self.get_user(user_id)
+
+    def update_user_admin(self, user_id: str, updates: dict) -> Optional[dict]:
+        allowed = {"role", "is_banned", "ban_reason", "daily_quota", "custom_rate_sec", "display_name"}
+        sets = []
+        vals = []
+        for k, v in updates.items():
+            if k not in allowed:
+                continue
+            if k == "is_banned":
+                v = 1 if v else 0
+            sets.append(f"{k}=?")
+            vals.append(v)
+        if not sets:
+            return self.get_user(user_id)
+        vals.append(user_id)
+        self._exec(f"UPDATE app_users SET {', '.join(sets)} WHERE user_id=?", tuple(vals))
+        return self.get_user(user_id)
+
+    def list_users(self, search: str = "", filter_type: str = "all",
+                   limit: int = 50, offset: int = 0) -> tuple:
+        clauses = []
+        params = []
+        if filter_type == "banned":
+            clauses.append("is_banned=1")
+        elif filter_type in ("vip", "admin", "guest", "user"):
+            clauses.append("role=?")
+            params.append(filter_type)
+        if search.strip():
+            q = f"%{search.strip()}%"
+            clauses.append("(display_name LIKE ? OR email LIKE ? OR user_id LIKE ?)")
+            params.extend([q, q, q])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        total_row = self._fetchone(f"SELECT COUNT(*) AS c FROM app_users {where}", tuple(params))
+        rows = self._fetchall(
+            f"SELECT * FROM app_users {where} ORDER BY last_seen DESC LIMIT ? OFFSET ?",
+            tuple(params + [limit, offset]),
+        )
+        return [self._hydrate_user(r) for r in rows], int(total_row["c"] if total_row else 0)
+
+    def count_user_jobs_today(self, user_id: str) -> int:
+        day_start = time.time() - 86400
+        row = self._fetchone(
+            "SELECT COUNT(*) AS c FROM app_jobs WHERE user_id=? AND created_at>=? AND status!='failed' AND status!='canceled'",
+            (user_id, day_start),
+        )
+        return int(row["c"]) if row else 0
+
+    # ── Jobs & Real Analysis ──
+
+    def _hydrate_job(self, row: Optional[dict], include_features: bool = False) -> Optional[dict]:
+        if not row:
+            return None
+        d = dict(row)
+        d["surahs"] = _safe_json_loads(d.pop("surahs_json", "[]"), [])
+        d["analysis"] = _safe_json_loads(d.pop("analysis_json", "{}"), {})
+        d["output_files"] = _safe_json_loads(d.pop("output_files_json", "[]"), [])
+        raw_feats = d.pop("features_json", "{}")
+        if include_features:
+            d["features"] = _safe_json_loads(raw_feats, {})
+        return d
+
+    def create_job(self, job_id: str, user_id: str, title: str, mode: str,
+                   source_type: str = "file", source_url: str = "") -> dict:
+        now = time.time()
+        self._exec(
+            """
+            INSERT INTO app_jobs
+            (job_id, user_id, title, mode, source_type, source_url, status, progress, stage, stage_msg, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'queued', 5, 'preparing', 'جاري استلام وتجهيز التسجيل...', ?)
+            """,
+            (job_id, user_id, title or "تلاوة صلاة", mode, source_type, source_url, now),
+        )
+        return self.get_job(job_id)
+
+    def update_job_progress(self, job_id: str, progress: int, stage: str, stage_msg: str):
+        self._exec(
+            "UPDATE app_jobs SET status='processing', progress=?, stage=?, stage_msg=? WHERE job_id=? AND status!='canceled'",
+            (int(progress), stage, stage_msg, job_id),
+        )
+
+    def complete_job(self, job_id: str, duration_sec: float, rakahs_detected: int,
+                     surahs: list, purity_score: int, analysis: dict, output_files: list,
+                     features_snapshot: dict, engine_used: str, processing_ms: int):
+        now = time.time()
+        row = self._fetchone("SELECT user_id, status FROM app_jobs WHERE job_id=?", (job_id,))
+        if row and row.get("status") == "canceled":
+            return
+        self._exec(
+            """
+            UPDATE app_jobs
+            SET status='completed', progress=100, stage='completed', stage_msg='تمت المعالجة بنجاح',
+                duration_sec=?, rakahs_detected=?, surahs_json=?, purity_score=?,
+                analysis_json=?, output_files_json=?, features_json=?, engine_used=?,
+                processing_ms=?, completed_at=?
+            WHERE job_id=?
+            """,
+            (
+                float(duration_sec),
+                int(rakahs_detected),
+                json.dumps(surahs or [], ensure_ascii=False),
+                int(purity_score),
+                json.dumps(analysis or {}, ensure_ascii=False),
+                json.dumps(output_files or [], ensure_ascii=False),
+                json.dumps(features_snapshot or {}, ensure_ascii=False),
+                engine_used,
+                int(processing_ms),
+                now,
+                job_id,
+            ),
+        )
+        if row:
+            self._exec(
+                "UPDATE app_users SET jobs_count = jobs_count + 1, total_audio_sec = total_audio_sec + ?, last_seen=? WHERE user_id=?",
+                (float(duration_sec), now, row["user_id"]),
+            )
+
+    def fail_job(self, job_id: str, error_msg: str):
+        self._exec(
+            """
+            UPDATE app_jobs
+            SET status='failed', stage='failed', stage_msg=?, error_msg=?, completed_at=?
+            WHERE job_id=? AND status!='canceled'
+            """,
+            ((error_msg or "")[:300], (error_msg or "")[:500], time.time(), job_id),
+        )
+
+    def cancel_job(self, job_id: str):
+        self._exec(
+            "UPDATE app_jobs SET status='canceled', stage='canceled', stage_msg='تم إلغاء المعالجة', completed_at=? WHERE job_id=?",
+            (time.time(), job_id),
+        )
+
+    def set_job_feedback(self, job_id: str, feedback: str):
+        self._exec("UPDATE app_jobs SET feedback=? WHERE job_id=?", (feedback, job_id))
+
+    def delete_job(self, job_id: str):
+        self._exec("DELETE FROM app_jobs WHERE job_id=?", (job_id,))
+
+    def get_job(self, job_id: str, include_features: bool = False) -> Optional[dict]:
+        return self._hydrate_job(
+            self._fetchone("SELECT * FROM app_jobs WHERE job_id=?", (job_id,)),
+            include_features=include_features,
+        )
+
+    def list_jobs(self, user_id: Optional[str] = None, status: str = "",
+                  limit: int = 40, offset: int = 0) -> list:
+        clauses = []
+        params = []
+        if user_id:
+            clauses.append("user_id=?")
+            params.append(user_id)
+        if status and status != "all":
+            clauses.append("status=?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._fetchall(
+            f"SELECT * FROM app_jobs {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            tuple(params + [limit, offset]),
+        )
+        return [self._hydrate_job(r) for r in rows]
+
+    # ── Announcements ──
+
+    def create_announcement(self, title: str, body: str, level: str = "info") -> dict:
+        aid = uuid.uuid4().hex[:12]
+        now = time.time()
+        self._exec(
+            "INSERT INTO announcements (id, title, body, level, active, created_at) VALUES (?, ?, ?, ?, 1, ?)",
+            (aid, title.strip(), body.strip(), level, now),
+        )
+        return self._fetchone("SELECT * FROM announcements WHERE id=?", (aid,))
+
+    def list_announcements(self, active_only: bool = True, limit: int = 20) -> list:
+        where = "WHERE active=1" if active_only else ""
+        rows = self._fetchall(
+            f"SELECT * FROM announcements {where} ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        )
+        for r in rows:
+            r["active"] = bool(r.get("active", 1))
+        return rows
+
+    def toggle_announcement(self, ann_id: str, active: bool):
+        self._exec("UPDATE announcements SET active=? WHERE id=?", (1 if active else 0, ann_id))
+
+    def delete_announcement(self, ann_id: str):
+        self._exec("DELETE FROM announcements WHERE id=?", (ann_id,))
+
+    # ── Analytics & Admin Overview ──
+
+    def get_user_analytics(self, user_id: str) -> dict:
+        jobs = self.list_jobs(user_id=user_id, limit=200)
+        completed = [j for j in jobs if j["status"] == "completed"]
+        purities = [j["purity_score"] for j in completed if j.get("purity_score", 0) > 0]
+        avg_purity = round(sum(purities) / len(purities)) if purities else 0
+        total_rakahs = sum(int(j.get("rakahs_detected", 0)) for j in completed)
+        total_audio_min = round(sum(float(j.get("duration_sec", 0.0)) for j in completed) / 60.0, 1)
+        removed_sec = sum(float((j.get("analysis") or {}).get("removed_sec", 0.0)) for j in completed)
+        trend = [
+            {
+                "label": (j.get("title") or "تلاوة")[:14],
+                "purity": int(j.get("purity_score", 0)),
+                "created_at": j["created_at"],
+            }
+            for j in reversed(completed[:10])
+        ]
+        dist = {
+            "excellent": sum(1 for p in purities if p >= 90),
+            "very_good": sum(1 for p in purities if 75 <= p < 90),
+            "good": sum(1 for p in purities if p < 75),
+        }
+        return {
+            "total_jobs": len(jobs),
+            "completed_jobs": len(completed),
+            "avg_purity": avg_purity,
+            "total_rakahs": total_rakahs,
+            "total_audio_min": total_audio_min,
+            "removed_non_recitation_min": round(removed_sec / 60.0, 1),
+            "trend": trend,
+            "distribution": dist,
+        }
+
+    def get_admin_overview(self) -> dict:
+        now = time.time()
+        day_ago = now - 86400
+        u_total = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users")["c"])
+        u_24h = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE last_seen>=?", (day_ago,))["c"])
+        u_vip = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE role='vip'")["c"])
+        u_banned = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE is_banned=1")["c"])
+
+        j_total = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs")["c"])
+        j_ok = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE status='completed'")["c"])
+        j_fail = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE status='failed'")["c"])
+        j_active = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE status IN ('queued','processing')")["c"])
+        dur_row = self._fetchone("SELECT COALESCE(SUM(duration_sec), 0.0) AS s FROM app_jobs WHERE status='completed'")
+        pur_row = self._fetchone("SELECT COALESCE(AVG(purity_score), 0.0) AS p FROM app_jobs WHERE status='completed' AND purity_score>0")
+
+        modes = {}
+        for r in self._fetchall("SELECT mode, COUNT(*) AS c FROM app_jobs GROUP BY mode"):
+            modes[r["mode"]] = int(r["c"])
+
+        return {
+            "users_total": u_total,
+            "users_24h": u_24h,
+            "users_vip": u_vip,
+            "users_banned": u_banned,
+            "jobs_total": j_total,
+            "jobs_completed": j_ok,
+            "jobs_failed": j_fail,
+            "jobs_active": j_active,
+            "total_audio_min": round(float(dur_row["s"] if dur_row else 0.0) / 60.0, 1),
+            "avg_purity": round(float(pur_row["p"] if pur_row else 0.0), 1),
+            "modes": modes,
+        }
+
+
+app_store = AppControlStore()

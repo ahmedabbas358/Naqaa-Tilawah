@@ -1,5 +1,6 @@
 # Environment
 .env
+.vercel/
 
 # Python
 __pycache__/
@@ -15,3 +16,12 @@ models/
 # IDE
 .vscode/
 .idea/
+
+# Web & Mobile build artifacts
+admin-web/node_modules/
+admin-web/.next/
+admin-web/out/
+mobile/build/
+mobile/.dart_tool/
+mobile/*.iml
+

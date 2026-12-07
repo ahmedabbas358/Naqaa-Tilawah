@@ -1,0 +1,188 @@
+import 'package:flutter/material.dart';
+import '../core/app_state.dart';
+import '../core/models.dart';
+import '../core/theme.dart';
+import '../widgets/cinematic_effects.dart';
+import '../widgets/progress_ring.dart';
+import '../widgets/waveform_view.dart';
+
+class ProcessingScreen extends StatefulWidget {
+  final NaqaaAppState state;
+  final VoidCallback onCancel;
+  final ValueChanged<JobRecord> onDone;
+
+  const ProcessingScreen({
+    super.key,
+    required this.state,
+    required this.onCancel,
+    required this.onDone,
+  });
+
+  @override
+  State<ProcessingScreen> createState() => _ProcessingScreenState();
+}
+
+class _ProcessingScreenState extends State<ProcessingScreen> {
+  bool _didComplete = false;
+
+  static const _steps = [
+    (key: 'preparing', label: 'استلام وتجهيز الملف الصوتي'),
+    (key: 'analyzing', label: 'تحليل الخريطة الصوتية ونموذج ML'),
+    (key: 'segmenting', label: 'عزل الركعات واكتشاف السور'),
+    (key: 'exporting', label: 'تنقية الصوت وتصدير النتائج'),
+  ];
+
+  int _stageRank(String stage) {
+    switch (stage) {
+      case 'preparing':
+        return 0;
+      case 'analyzing':
+        return 1;
+      case 'segmenting':
+        return 2;
+      case 'exporting':
+        return 3;
+      case 'completed':
+        return 4;
+      default:
+        return 0;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final job = widget.state.activeJob;
+    final progress = (job?.progress ?? 12).toDouble();
+    final rank = _stageRank(job?.stage ?? 'preparing');
+
+    if (!_didComplete && job != null && job.status == 'completed') {
+      _didComplete = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onDone(job);
+      });
+    }
+
+    return Scaffold(
+      backgroundColor: NaqaaColors.deepForest,
+      body: CinematicAuroraBackdrop(
+        forceDark: true,
+        child: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              children: [
+                const StaggeredReveal(
+                  index: 0,
+                  child: Text(
+                    'جاري معالجة التسجيل...',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 21,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  job?.stageMsg ?? 'قد تستغرق العملية بضع لحظات حسب طول التسجيل',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: NaqaaColors.textMutedDark, fontSize: 13),
+                ),
+                const Spacer(),
+                GlowingProgressRing(
+                  percent: progress,
+                  size: 204,
+                  title: 'نقاء التلاوة',
+                  subtitle: job?.title ?? '',
+                ),
+                const SizedBox(height: 24),
+                InteractiveWaveform(
+                  progress: (progress / 100.0).clamp(0.05, 0.98),
+                  height: 46,
+                  darkSurface: true,
+                  showPlayhead: false,
+                ),
+                const Spacer(),
+                if (job?.status == 'failed')
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(16),
+                      color: NaqaaColors.danger.withValues(alpha: 0.16),
+                    ),
+                    child: Text(
+                      job!.errorMsg,
+                      style: const TextStyle(color: Color(0xFFFFB4B0)),
+                      textAlign: TextAlign.center,
+                    ),
+                  )
+                else
+                  Column(
+                    children: List.generate(_steps.length, (i) {
+                      final done = i < rank;
+                      final active = i == rank;
+                      return StaggeredReveal(
+                        index: i + 1,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          child: Row(
+                            children: [
+                              AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 240),
+                                child: Icon(
+                                  done
+                                      ? Icons.check_circle
+                                      : (active
+                                          ? Icons.radio_button_checked
+                                          : Icons.circle_outlined),
+                                  key: ValueKey('${i}_${done}_$active'),
+                                  color: done
+                                      ? NaqaaColors.emeraldBright
+                                      : (active ? NaqaaColors.gold : Colors.white24),
+                                  size: 20,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Text(
+                                _steps[i].label,
+                                style: TextStyle(
+                                  color: done || active
+                                      ? Colors.white
+                                      : NaqaaColors.textMutedDark,
+                                  fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    }),
+                  ),
+                const Spacer(),
+                SizedBox(
+                  width: double.infinity,
+                  height: 50,
+                  child: OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: const BorderSide(color: Colors.white24),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                    onPressed: () async {
+                      await widget.state.cancelActiveJob();
+                      widget.onCancel();
+                    },
+                    child: Text(job?.status == 'failed' ? 'إغلاق' : 'إلغاء المعالجة'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

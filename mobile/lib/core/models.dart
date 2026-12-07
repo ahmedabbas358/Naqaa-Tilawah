@@ -1,0 +1,379 @@
+import 'package:flutter/foundation.dart' show TargetPlatform;
+
+class RemoteAppConfig {
+  final bool maintenanceMode;
+  final String maintenanceMsg;
+  final String minAppVersion;
+  final String latestAppVersion;
+  final String forceUpdateUrl;
+  final String releaseNotes;
+  final String githubRepo;
+  final Map<String, String> platformDownloadUrls;
+  final bool allowYoutube;
+  final bool allowAi;
+  final bool mlEnabled;
+  final bool guestEnabled;
+  final int maxUploadMb;
+  final int rateLimitSec;
+  final int defaultDailyQuota;
+  final bool updateRequired;
+
+  const RemoteAppConfig({
+    this.maintenanceMode = false,
+    this.maintenanceMsg = '',
+    this.minAppVersion = '1.0.0',
+    this.latestAppVersion = '1.0.0',
+    this.forceUpdateUrl = '',
+    this.releaseNotes = '',
+    this.githubRepo = 'ahmedabbas358/Naqaa-Tilawah',
+    this.platformDownloadUrls = const {},
+    this.allowYoutube = true,
+    this.allowAi = true,
+    this.mlEnabled = true,
+    this.guestEnabled = true,
+    this.maxUploadMb = 120,
+    this.rateLimitSec = 10,
+    this.defaultDailyQuota = 50,
+    this.updateRequired = false,
+  });
+
+  String resolveDownloadUrl(TargetPlatform platform, {required bool isWeb}) {
+    if (isWeb && (platformDownloadUrls['web']?.isNotEmpty == true)) {
+      return platformDownloadUrls['web']!;
+    }
+    switch (platform) {
+      case TargetPlatform.android:
+        return platformDownloadUrls['android'] ?? forceUpdateUrl;
+      case TargetPlatform.windows:
+        return platformDownloadUrls['windows'] ?? forceUpdateUrl;
+      case TargetPlatform.linux:
+        return platformDownloadUrls['linux'] ?? forceUpdateUrl;
+      case TargetPlatform.macOS:
+        return platformDownloadUrls['macos'] ?? forceUpdateUrl;
+      case TargetPlatform.iOS:
+        return platformDownloadUrls['ios'] ?? forceUpdateUrl;
+      default:
+        return forceUpdateUrl;
+    }
+  }
+
+  factory RemoteAppConfig.fromPayload(Map<String, dynamic> payload) {
+    final cfg = (payload['config'] as Map<String, dynamic>?) ?? payload;
+    final rawUrls = (cfg['platform_download_urls'] as Map<String, dynamic>?) ?? const {};
+    return RemoteAppConfig(
+      maintenanceMode: cfg['maintenance_mode'] == true,
+      maintenanceMsg: (cfg['maintenance_msg'] ?? '').toString(),
+      minAppVersion: (cfg['min_app_version'] ?? '1.0.0').toString(),
+      latestAppVersion: (cfg['latest_app_version'] ?? '1.0.0').toString(),
+      forceUpdateUrl: (cfg['force_update_url'] ?? '').toString(),
+      releaseNotes: (cfg['release_notes'] ?? '').toString(),
+      githubRepo: (cfg['github_repo'] ?? 'ahmedabbas358/Naqaa-Tilawah').toString(),
+      platformDownloadUrls: rawUrls.map((k, v) => MapEntry(k, v.toString())),
+      allowYoutube: cfg['allow_youtube'] != false,
+      allowAi: cfg['allow_ai'] != false,
+      mlEnabled: cfg['ml_enabled'] != false,
+      guestEnabled: cfg['guest_enabled'] != false,
+      maxUploadMb: (cfg['max_upload_mb'] as num?)?.toInt() ?? 120,
+      rateLimitSec: (cfg['rate_limit_sec'] as num?)?.toInt() ?? 10,
+      defaultDailyQuota: (cfg['default_daily_quota'] as num?)?.toInt() ?? 50,
+      updateRequired: payload['update_required'] == true,
+    );
+  }
+}
+
+class AppAnnouncement {
+  final String id;
+  final String title;
+  final String body;
+  final String level;
+  final double createdAt;
+
+  const AppAnnouncement({
+    required this.id,
+    required this.title,
+    required this.body,
+    required this.level,
+    required this.createdAt,
+  });
+
+  factory AppAnnouncement.fromJson(Map<String, dynamic> json) {
+    return AppAnnouncement(
+      id: (json['id'] ?? '').toString(),
+      title: (json['title'] ?? '').toString(),
+      body: (json['body'] ?? '').toString(),
+      level: (json['level'] ?? 'info').toString(),
+      createdAt: (json['created_at'] as num?)?.toDouble() ?? 0,
+    );
+  }
+}
+
+class UserSettings {
+  final String quality;
+  final bool removeFatiha;
+  final double silenceGap;
+
+  const UserSettings({
+    this.quality = 'medium',
+    this.removeFatiha = true,
+    this.silenceGap = 0.8,
+  });
+
+  factory UserSettings.fromJson(Map<String, dynamic>? json) {
+    final m = json ?? const {};
+    return UserSettings(
+      quality: (m['quality'] ?? 'medium').toString(),
+      removeFatiha: m['remove_fatiha'] != false,
+      silenceGap: (m['silence_gap'] as num?)?.toDouble() ?? 0.8,
+    );
+  }
+}
+
+class UserProfile {
+  final String userId;
+  final String? email;
+  final String displayName;
+  final String role;
+  final bool isBanned;
+  final String banReason;
+  final int jobsCount;
+  final double totalAudioSec;
+  final UserSettings settings;
+
+  const UserProfile({
+    required this.userId,
+    this.email,
+    required this.displayName,
+    this.role = 'user',
+    this.isBanned = false,
+    this.banReason = '',
+    this.jobsCount = 0,
+    this.totalAudioSec = 0,
+    this.settings = const UserSettings(),
+  });
+
+  factory UserProfile.fromJson(Map<String, dynamic> json) {
+    return UserProfile(
+      userId: (json['user_id'] ?? '').toString(),
+      email: json['email']?.toString(),
+      displayName: (json['display_name'] ?? 'مستخدم').toString(),
+      role: (json['role'] ?? 'user').toString(),
+      isBanned: json['is_banned'] == true,
+      banReason: (json['ban_reason'] ?? '').toString(),
+      jobsCount: (json['jobs_count'] as num?)?.toInt() ?? 0,
+      totalAudioSec: (json['total_audio_sec'] as num?)?.toDouble() ?? 0,
+      settings: UserSettings.fromJson(json['settings'] as Map<String, dynamic>?),
+    );
+  }
+}
+
+class RakahSegment {
+  final int rakah;
+  final String surah;
+  final double? fatihaStartSec;
+  final double? fatihaEndSec;
+  final double? surahStartSec;
+  final double? surahEndSec;
+
+  const RakahSegment({
+    required this.rakah,
+    required this.surah,
+    this.fatihaStartSec,
+    this.fatihaEndSec,
+    this.surahStartSec,
+    this.surahEndSec,
+  });
+
+  factory RakahSegment.fromJson(Map<String, dynamic> json) {
+    return RakahSegment(
+      rakah: (json['rakah'] as num?)?.toInt() ?? 1,
+      surah: (json['surah'] ?? '').toString(),
+      fatihaStartSec: (json['fatiha_start_sec'] as num?)?.toDouble(),
+      fatihaEndSec: (json['fatiha_end_sec'] as num?)?.toDouble(),
+      surahStartSec: (json['surah_start_sec'] as num?)?.toDouble(),
+      surahEndSec: (json['surah_end_sec'] as num?)?.toDouble(),
+    );
+  }
+}
+
+class OutputAudioFile {
+  final String filename;
+  final int sizeBytes;
+  final double durationSec;
+  final String blobUrl;
+  final String streamPath;
+
+  const OutputAudioFile({
+    required this.filename,
+    required this.sizeBytes,
+    required this.durationSec,
+    required this.blobUrl,
+    required this.streamPath,
+  });
+
+  factory OutputAudioFile.fromJson(Map<String, dynamic> json) {
+    return OutputAudioFile(
+      filename: (json['filename'] ?? 'tilawah.mp3').toString(),
+      sizeBytes: (json['size_bytes'] as num?)?.toInt() ?? 0,
+      durationSec: (json['duration_sec'] as num?)?.toDouble() ?? 0,
+      blobUrl: (json['blob_url'] ?? '').toString(),
+      streamPath: (json['stream_path'] ?? '').toString(),
+    );
+  }
+}
+
+class AnalysisReport {
+  final double noiseFloorDb;
+  final double speechLevelDb;
+  final double snrDb;
+  final double originalSec;
+  final double keptSec;
+  final double removedSec;
+  final double removedPct;
+  final int mlVersion;
+  final String engineUsed;
+  final List<String> notes;
+  final List<RakahSegment> segments;
+
+  const AnalysisReport({
+    this.noiseFloorDb = -45.0,
+    this.speechLevelDb = -15.0,
+    this.snrDb = 30.0,
+    this.originalSec = 0,
+    this.keptSec = 0,
+    this.removedSec = 0,
+    this.removedPct = 0,
+    this.mlVersion = 1,
+    this.engineUsed = 'ml_acoustic',
+    this.notes = const [],
+    this.segments = const [],
+  });
+
+  factory AnalysisReport.fromJson(Map<String, dynamic>? json) {
+    final m = json ?? const {};
+    final rawNotes = (m['notes'] as List?) ?? const [];
+    final rawSegs = (m['segments'] as List?) ?? const [];
+    return AnalysisReport(
+      noiseFloorDb: (m['noise_floor_db'] as num?)?.toDouble() ?? -45.0,
+      speechLevelDb: (m['speech_level_db'] as num?)?.toDouble() ?? -15.0,
+      snrDb: (m['snr_db'] as num?)?.toDouble() ?? 28.0,
+      originalSec: (m['original_sec'] as num?)?.toDouble() ?? 0,
+      keptSec: (m['kept_sec'] as num?)?.toDouble() ?? 0,
+      removedSec: (m['removed_sec'] as num?)?.toDouble() ?? 0,
+      removedPct: (m['removed_pct'] as num?)?.toDouble() ?? 0,
+      mlVersion: (m['ml_version'] as num?)?.toInt() ?? 1,
+      engineUsed: (m['engine_used'] ?? 'ml_acoustic').toString(),
+      notes: rawNotes.map((e) => e.toString()).toList(),
+      segments: rawSegs
+          .whereType<Map<String, dynamic>>()
+          .map(RakahSegment.fromJson)
+          .toList(),
+    );
+  }
+}
+
+class JobRecord {
+  final String jobId;
+  final String title;
+  final String mode;
+  final String sourceType;
+  final String status;
+  final int progress;
+  final String stage;
+  final String stageMsg;
+  final double durationSec;
+  final int rakahsDetected;
+  final List<String> surahs;
+  final int purityScore;
+  final AnalysisReport analysis;
+  final List<OutputAudioFile> outputFiles;
+  final String feedback;
+  final String errorMsg;
+  final double createdAt;
+
+  const JobRecord({
+    required this.jobId,
+    required this.title,
+    required this.mode,
+    required this.sourceType,
+    required this.status,
+    required this.progress,
+    required this.stage,
+    required this.stageMsg,
+    required this.durationSec,
+    required this.rakahsDetected,
+    required this.surahs,
+    required this.purityScore,
+    required this.analysis,
+    required this.outputFiles,
+    required this.feedback,
+    required this.errorMsg,
+    required this.createdAt,
+  });
+
+  factory JobRecord.fromJson(Map<String, dynamic> json) {
+    final surahList = ((json['surahs'] as List?) ?? const []).map((e) => e.toString()).toList();
+    final filesList = ((json['output_files'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(OutputAudioFile.fromJson)
+        .toList();
+    return JobRecord(
+      jobId: (json['job_id'] ?? '').toString(),
+      title: (json['title'] ?? 'تلاوة صلاة').toString(),
+      mode: (json['mode'] ?? 'merged').toString(),
+      sourceType: (json['source_type'] ?? 'file').toString(),
+      status: (json['status'] ?? 'completed').toString(),
+      progress: (json['progress'] as num?)?.toInt() ?? 0,
+      stage: (json['stage'] ?? '').toString(),
+      stageMsg: (json['stage_msg'] ?? '').toString(),
+      durationSec: (json['duration_sec'] as num?)?.toDouble() ?? 0,
+      rakahsDetected: (json['rakahs_detected'] as num?)?.toInt() ?? 0,
+      surahs: surahList,
+      purityScore: (json['purity_score'] as num?)?.toInt() ?? 0,
+      analysis: AnalysisReport.fromJson(json['analysis'] as Map<String, dynamic>?),
+      outputFiles: filesList,
+      feedback: (json['feedback'] ?? '').toString(),
+      errorMsg: (json['error_msg'] ?? '').toString(),
+      createdAt: (json['created_at'] as num?)?.toDouble() ?? 0,
+    );
+  }
+}
+
+class UserAnalytics {
+  final int totalJobs;
+  final int completedJobs;
+  final int avgPurity;
+  final int totalRakahs;
+  final double totalAudioMin;
+  final double removedNonRecitationMin;
+  final List<Map<String, dynamic>> trend;
+  final Map<String, int> distribution;
+
+  const UserAnalytics({
+    this.totalJobs = 0,
+    this.completedJobs = 0,
+    this.avgPurity = 0,
+    this.totalRakahs = 0,
+    this.totalAudioMin = 0,
+    this.removedNonRecitationMin = 0,
+    this.trend = const [],
+    this.distribution = const {},
+  });
+
+  factory UserAnalytics.fromJson(Map<String, dynamic> json) {
+    final rawTrend = ((json['trend'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+    final rawDist = (json['distribution'] as Map<String, dynamic>?) ?? const {};
+    return UserAnalytics(
+      totalJobs: (json['total_jobs'] as num?)?.toInt() ?? 0,
+      completedJobs: (json['completed_jobs'] as num?)?.toInt() ?? 0,
+      avgPurity: (json['avg_purity'] as num?)?.toInt() ?? 0,
+      totalRakahs: (json['total_rakahs'] as num?)?.toInt() ?? 0,
+      totalAudioMin: (json['total_audio_min'] as num?)?.toDouble() ?? 0,
+      removedNonRecitationMin:
+          (json['removed_non_recitation_min'] as num?)?.toDouble() ?? 0,
+      trend: rawTrend,
+      distribution: rawDist.map((k, v) => MapEntry(k, (v as num?)?.toInt() ?? 0)),
+    );
+  }
+}

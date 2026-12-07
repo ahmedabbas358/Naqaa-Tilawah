@@ -1,0 +1,441 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../core/app_state.dart';
+import '../core/models.dart';
+import '../core/theme.dart';
+import '../widgets/cinematic_effects.dart';
+import '../widgets/waveform_view.dart';
+
+class ResultsScreen extends StatefulWidget {
+  final NaqaaAppState state;
+  final JobRecord job;
+  final ValueChanged<OutputAudioFile> onPlayFile;
+  final VoidCallback onOpenAnalysis;
+
+  const ResultsScreen({
+    super.key,
+    required this.state,
+    required this.job,
+    required this.onPlayFile,
+    required this.onOpenAnalysis,
+  });
+
+  @override
+  State<ResultsScreen> createState() => _ResultsScreenState();
+}
+
+class _ResultsScreenState extends State<ResultsScreen> {
+  String _feedbackSent = '';
+  bool _sendingFb = false;
+
+  Future<void> _sendFeedback(String fb) async {
+    setState(() => _sendingFb = true);
+    try {
+      final n = await widget.state.sendFeedback(widget.job.jobId, fb);
+      if (mounted) {
+        setState(() => _feedbackSent = fb);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('شكراً! تم حفظ التجربة لتدريب النموذج ($n سمة).')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('تعذر إرسال التقييم: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _sendingFb = false);
+    }
+  }
+
+  Future<void> _copyDownloadLink(OutputAudioFile file) async {
+    final url = widget.state.api.resolveAudioUrl(file);
+    await Clipboard.setData(ClipboardData(text: '$url?download=true'));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تم نسخ رابط التحميل المباشر لـ ${file.filename}')),
+      );
+    }
+  }
+
+  Future<void> _shareSummary(List<String> surahs) async {
+    final j = widget.job;
+    final url = j.outputFiles.isNotEmpty
+        ? widget.state.api.resolveAudioUrl(j.outputFiles.first)
+        : '';
+    final summary =
+        'تلاوة منقّاة عبر نقاء التلاوة\n'
+        '• ${j.title}\n'
+        '• الركعات: ${j.rakahsDetected} · درجة النقاء: ${j.purityScore}%\n'
+        '${surahs.isNotEmpty ? '• السور: ${surahs.join('، ')}\n' : ''}'
+        '${url.isNotEmpty ? 'الرابط: $url' : ''}';
+    await Clipboard.setData(ClipboardData(text: summary));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('تم نسخ ملخص التلاوة ورابطها للمشاركة.')),
+      );
+    }
+  }
+
+  String _fmtDur(double sec) {
+    final m = (sec ~/ 60).toString().padLeft(2, '0');
+    final s = (sec.round() % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final job = widget.job;
+    final files = job.outputFiles;
+    final primaryFile = files.isNotEmpty ? files.first : null;
+    final surahs = job.surahs.isNotEmpty
+        ? job.surahs
+        : List.generate(job.rakahsDetected, (i) => 'الركعة ${i + 1}');
+    final outputDur = primaryFile != null && primaryFile.durationSec > 0
+        ? primaryFile.durationSec
+        : job.analysis.keptSec;
+
+    final playingThis = widget.state.currentPlayingJob?.jobId == job.jobId;
+    final fraction = (playingThis && widget.state.playerDur.inMilliseconds > 0)
+        ? (widget.state.playerPos.inMilliseconds / widget.state.playerDur.inMilliseconds)
+            .clamp(0.0, 1.0)
+        : 0.32;
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('نتائج المعالجة')),
+      body: CinematicAuroraBackdrop(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(18, 8, 18, 32),
+          children: [
+            StaggeredReveal(
+              index: 0,
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(22),
+                  child: Column(
+                    children: [
+                      SizedBox(
+                        height: 98,
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            const CelebrationSparkles(height: 98),
+                            Container(
+                              width: 72,
+                              height: 72,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: const LinearGradient(
+                                  colors: [NaqaaColors.emeraldBright, NaqaaColors.emerald],
+                                ),
+                                border: Border.all(
+                                    color: NaqaaColors.gold.withValues(alpha: 0.55), width: 1.5),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: NaqaaColors.emeraldBright.withValues(alpha: 0.35),
+                                    blurRadius: 20,
+                                  ),
+                                ],
+                              ),
+                              child: const Icon(
+                                Icons.check_rounded,
+                                color: Colors.white,
+                                size: 40,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      const Text(
+                        'تمت المعالجة بنجاح!',
+                        style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'درجة النقاء الصوتي ${job.purityScore}%',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: NaqaaColors.emeraldBright,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+
+                      const SizedBox(height: 14),
+
+                      // 3 Structured Result Summary Rows matching user mockups
+                      Row(
+                        children: [
+                          _SummaryBox(
+                            icon: Icons.menu_book_outlined,
+                            label: 'السور/المقاطع',
+                            value: '${surahs.length}',
+                          ),
+                          const SizedBox(width: 8),
+                          _SummaryBox(
+                            icon: Icons.layers_outlined,
+                            label: 'عدد الركعات',
+                            value: '${job.rakahsDetected}',
+                          ),
+                          const SizedBox(width: 8),
+                          _SummaryBox(
+                            icon: Icons.timer_outlined,
+                            label: 'مدة التلاوة',
+                            value: _fmtDur(outputDur),
+                          ),
+                        ],
+                      ),
+
+                      if (surahs.isNotEmpty) ...[
+                        const SizedBox(height: 14),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          alignment: WrapAlignment.center,
+                          children: surahs
+                              .map((s) => Chip(
+                                    label: Text(s, style: const TextStyle(fontSize: 12)),
+                                    backgroundColor: NaqaaColors.emerald.withValues(alpha: 0.14),
+                                    side: BorderSide(
+                                        color: NaqaaColors.gold.withValues(alpha: 0.4)),
+                                  ))
+                              .toList(),
+                        ),
+                      ],
+                      const SizedBox(height: 18),
+                      InteractiveWaveform(
+                        progress: fraction,
+                        height: 54,
+                        seed: job.jobId.hashCode,
+                        darkSurface: Theme.of(context).brightness == Brightness.dark,
+                      ),
+                      const SizedBox(height: 18),
+                      if (primaryFile != null)
+                        CinematicTapScale(
+                          onTap: () => widget.onPlayFile(primaryFile),
+                          child: Container(
+                            width: double.infinity,
+                            height: 52,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(15),
+                              gradient: const LinearGradient(
+                                colors: [NaqaaColors.emeraldBright, NaqaaColors.emerald],
+                              ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: NaqaaColors.emeraldBright.withValues(alpha: 0.35),
+                                  blurRadius: 14,
+                                  offset: const Offset(0, 5),
+                                ),
+                              ],
+                            ),
+                            child: const Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(Icons.play_arrow_rounded, color: Colors.white),
+                                SizedBox(width: 8),
+                                Text(
+                                  'استماع الآن',
+                                  style: TextStyle(
+                                      fontWeight: FontWeight.w800,
+                                      fontSize: 15,
+                                      color: Colors.white),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          if (primaryFile != null)
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: () => _copyDownloadLink(primaryFile),
+                                icon: const Icon(Icons.download_rounded, size: 18),
+                                label: const Text('تحميل النتائج'),
+                              ),
+                            ),
+                          if (primaryFile != null) const SizedBox(width: 8),
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: () => _shareSummary(surahs),
+                              icon: const Icon(Icons.share_outlined, size: 18),
+                              label: const Text('مشاركة'),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      TextButton.icon(
+                        onPressed: widget.onOpenAnalysis,
+                        icon: const Icon(Icons.analytics_outlined, size: 18),
+                        label: const Text('عرض تفاصيل التحليل الصوتي الكامل'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
+            if (files.length > 1) ...[
+              const SizedBox(height: 16),
+              Text(
+                'الملفات الناتجة (${files.length})',
+                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 8),
+              ...files.asMap().entries.map((entry) {
+                final f = entry.value;
+                return StaggeredReveal(
+                  index: entry.key + 1,
+                  child: Card(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    child: ListTile(
+                      leading: const Icon(Icons.audiotrack_rounded,
+                          color: NaqaaColors.emeraldBright),
+                      title: Text(f.filename,
+                          style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                      subtitle: Text(
+                          '${f.durationSec.toStringAsFixed(1)} ث · ${(f.sizeBytes / 1048576).toStringAsFixed(2)} MB'),
+                      trailing: IconButton(
+                        icon: const Icon(Icons.download_rounded, color: NaqaaColors.gold),
+                        onPressed: () => _copyDownloadLink(f),
+                      ),
+                      onTap: () => widget.onPlayFile(f),
+                    ),
+                  ),
+                );
+              }),
+            ],
+
+            const SizedBox(height: 16),
+
+            StaggeredReveal(
+              index: 2,
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'تقييمك يدرّب نموذج التعلم الآلي مباشرة:',
+                        style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5),
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          _FbChip(
+                            label: 'ممتاز ودقيق',
+                            icon: Icons.thumb_up_alt_outlined,
+                            active: _feedbackSent == 'good' || job.feedback == 'good',
+                            onTap: _sendingFb ? null : () => _sendFeedback('good'),
+                          ),
+                          _FbChip(
+                            label: 'بقيت الفاتحة',
+                            icon: Icons.menu_book_outlined,
+                            active: _feedbackSent == 'missed_fatiha',
+                            onTap: _sendingFb ? null : () => _sendFeedback('missed_fatiha'),
+                          ),
+                          _FbChip(
+                            label: 'قص من السورة',
+                            icon: Icons.content_cut,
+                            active: _feedbackSent == 'clipped_surah',
+                            onTap: _sendingFb ? null : () => _sendFeedback('clipped_surah'),
+                          ),
+                          _FbChip(
+                            label: 'بقي تكبير/ركوع',
+                            icon: Icons.warning_amber_rounded,
+                            active: _feedbackSent == 'kept_takbeer',
+                            onTap: _sendingFb ? null : () => _sendFeedback('kept_takbeer'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SummaryBox extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final String value;
+
+  const _SummaryBox({
+    required this.icon,
+    required this.label,
+    required this.value,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(14),
+          color: NaqaaColors.emerald.withValues(alpha: 0.09),
+          border: Border.all(color: NaqaaColors.emerald.withValues(alpha: 0.16)),
+        ),
+        child: Column(
+          children: [
+            Icon(icon, size: 18, color: NaqaaColors.gold),
+            const SizedBox(height: 4),
+            Text(value, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10.5,
+                color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.65),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _FbChip extends StatelessWidget {
+  final String label;
+  final IconData icon;
+  final bool active;
+  final VoidCallback? onTap;
+
+  const _FbChip({
+    required this.label,
+    required this.icon,
+    required this.active,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return ActionChip(
+      avatar: Icon(icon, size: 16, color: active ? Colors.white : NaqaaColors.emeraldBright),
+      label: Text(
+        label,
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          color: active ? Colors.white : null,
+        ),
+      ),
+      backgroundColor: active ? NaqaaColors.emerald : null,
+      onPressed: onTap,
+    );
+  }
+}

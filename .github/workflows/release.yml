@@ -1,0 +1,317 @@
+name: Multi-Platform Release & Vercel Sync
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release semver version (e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+      force_update:
+        description: "Set this release as minimum required version on Vercel"
+        required: false
+        type: boolean
+        default: false
+      release_notes:
+        description: "Arabic or bilingual release notes"
+        required: false
+        default: "إصدار جديد من نقاء التلاوة بواجهات سينمائية متكاملة على جميع المنصات وربط مباشر بلوحة التحكم السحابية على Vercel."
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-version:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      api_base: ${{ steps.meta.outputs.api_base }}
+      force_update: ${{ steps.meta.outputs.force_update }}
+      release_notes: ${{ steps.meta.outputs.release_notes }}
+    steps:
+      - id: meta
+        env:
+          INPUT_VER: ${{ inputs.version }}
+          INPUT_FORCE: ${{ inputs.force_update }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+          VAR_API_BASE: ${{ vars.NAQAA_API_BASE }}
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          else
+            VERSION="${INPUT_VER#v}"
+            TAG="v${VERSION}"
+          fi
+          BN="${{ github.run_number }}"
+          API_BASE="${VAR_API_BASE:-https://naqaa-tilawah.vercel.app}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BN}" >> "$GITHUB_OUTPUT"
+          echo "api_base=${API_BASE%/}" >> "$GITHUB_OUTPUT"
+          echo "force_update=${INPUT_FORCE:-false}" >> "$GITHUB_OUTPUT"
+          {
+            echo "release_notes<<EOF"
+            echo "${INPUT_NOTES}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  build-android:
+    name: Build Android (APK & AAB)
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Android APKs & App Bundle
+        working-directory: mobile
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          BN="${{ needs.resolve-version.outputs.build_number }}"
+          API="${{ needs.resolve-version.outputs.api_base }}"
+          flutter pub get
+          flutter build apk --release \
+            --build-name="$VER" --build-number="$BN" \
+            --dart-define="NAQAA_API_BASE=$API" \
+            --dart-define="NAQAA_APP_VERSION=$VER"
+          flutter build apk --release --split-per-abi \
+            --build-name="$VER" --build-number="$BN" \
+            --dart-define="NAQAA_API_BASE=$API" \
+            --dart-define="NAQAA_APP_VERSION=$VER"
+          flutter build appbundle --release \
+            --build-name="$VER" --build-number="$BN" \
+            --dart-define="NAQAA_API_BASE=$API" \
+            --dart-define="NAQAA_APP_VERSION=$VER"
+          mkdir -p ../dist
+          cp build/app/outputs/flutter-apk/app-release.apk "../dist/naqaa-tilawah-v${VER}-android-universal.apk"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "../dist/naqaa-tilawah-v${VER}-android-arm64-v8a.apk"
+          cp build/app/outputs/bundle/release/app-release.aab "../dist/naqaa-tilawah-v${VER}-android.aab"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-android
+          path: dist/*
+
+  build-windows:
+    name: Build Windows Desktop (x64)
+    needs: resolve-version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Windows Release
+        working-directory: mobile
+        shell: pwsh
+        run: |
+          $VER = "${{ needs.resolve-version.outputs.version }}"
+          $BN = "${{ needs.resolve-version.outputs.build_number }}"
+          $API = "${{ needs.resolve-version.outputs.api_base }}"
+          flutter pub get
+          flutter build windows --release `
+            --build-name="$VER" --build-number="$BN" `
+            --dart-define="NAQAA_API_BASE=$API" `
+            --dart-define="NAQAA_APP_VERSION=$VER"
+          New-Item -ItemType Directory -Force -Path ..\dist | Out-Null
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "..\dist\naqaa-tilawah-v${VER}-windows-x64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+
+  build-linux:
+    name: Build Linux Desktop (x64)
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Ensure Linux runner & build release
+        working-directory: mobile
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          BN="${{ needs.resolve-version.outputs.build_number }}"
+          API="${{ needs.resolve-version.outputs.api_base }}"
+          flutter create --platforms=linux .
+          flutter pub get
+          flutter build linux --release \
+            --build-name="$VER" --build-number="$BN" \
+            --dart-define="NAQAA_API_BASE=$API" \
+            --dart-define="NAQAA_APP_VERSION=$VER"
+          mkdir -p ../dist
+          tar -czf "../dist/naqaa-tilawah-v${VER}-linux-x64.tar.gz" -C build/linux/x64/release/bundle .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+
+  build-web:
+    name: Build Web App Bundle
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Flutter Web Release
+        working-directory: mobile
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          API="${{ needs.resolve-version.outputs.api_base }}"
+          flutter pub get
+          flutter build web --release \
+            --dart-define="NAQAA_API_BASE=$API" \
+            --dart-define="NAQAA_APP_VERSION=$VER"
+          mkdir -p ../dist
+          (cd build/web && zip -r "../../dist/naqaa-tilawah-v${VER}-web.zip" .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-web
+          path: dist/*
+
+  build-ios:
+    name: Build iOS (Unsigned Archive)
+    needs: resolve-version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build unsigned iOS IPA
+        working-directory: mobile
+        run: |
+          VER="${{ needs.resolve-version.outputs.version }}"
+          BN="${{ needs.resolve-version.outputs.build_number }}"
+          API="${{ needs.resolve-version.outputs.api_base }}"
+          flutter pub get
+          flutter build ios --release --no-codesign \
+            --build-name="$VER" --build-number="$BN" \
+            --dart-define="NAQAA_API_BASE=$API" \
+            --dart-define="NAQAA_APP_VERSION=$VER"
+          mkdir -p build/ios/ipa/Payload ../dist
+          cp -r build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
+          (cd build/ios/ipa && zip -r "../../../dist/naqaa-tilawah-v${VER}-ios-unsigned.ipa" Payload)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-ios
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release & Sync Vercel
+    needs: [resolve-version, build-android, build-windows, build-linux, build-web, build-ios]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        id: gh_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-version.outputs.tag }}
+          name: "نقاء التلاوة ${{ needs.resolve-version.outputs.tag }}"
+          body: |
+            ${{ needs.resolve-version.outputs.release_notes }}
+
+            ### المنصات المتوفرة
+            - **Android**: `naqaa-tilawah-v${{ needs.resolve-version.outputs.version }}-android-universal.apk` (+ `arm64-v8a.apk`, `.aab`)
+            - **Windows (x64)**: `naqaa-tilawah-v${{ needs.resolve-version.outputs.version }}-windows-x64.zip`
+            - **Linux (x64)**: `naqaa-tilawah-v${{ needs.resolve-version.outputs.version }}-linux-x64.tar.gz`
+            - **iOS (Unsigned IPA)**: `naqaa-tilawah-v${{ needs.resolve-version.outputs.version }}-ios-unsigned.ipa`
+            - **Web**: `naqaa-tilawah-v${{ needs.resolve-version.outputs.version }}-web.zip`
+
+            *Connected Control Plane:* `${{ needs.resolve-version.outputs.api_base }}`
+          files: release-artifacts/*
+          draft: false
+          prerelease: false
+
+      - name: Notify Vercel Control Plane
+        if: ${{ secrets.RELEASE_SYNC_SECRET != '' }}
+        env:
+          API_BASE: ${{ needs.resolve-version.outputs.api_base }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          VER: ${{ needs.resolve-version.outputs.version }}
+          FORCE: ${{ needs.resolve-version.outputs.force_update }}
+          NOTES: ${{ needs.resolve-version.outputs.release_notes }}
+          REPO: ${{ github.repository }}
+          SYNC_SECRET: ${{ secrets.RELEASE_SYNC_SECRET }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          ver = os.environ["VER"]
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+          payload = {
+              "version": ver,
+              "release_notes": os.environ["NOTES"],
+              "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "force_min": os.environ.get("FORCE", "false").lower() == "true",
+              "platform_download_urls": {
+                  "android": f"{base}/naqaa-tilawah-v{ver}-android-universal.apk",
+                  "android_aab": f"{base}/naqaa-tilawah-v{ver}-android.aab",
+                  "windows": f"{base}/naqaa-tilawah-v{ver}-windows-x64.zip",
+                  "linux": f"{base}/naqaa-tilawah-v{ver}-linux-x64.tar.gz",
+                  "ios": f"{base}/naqaa-tilawah-v{ver}-ios-unsigned.ipa",
+                  "web": f"{base}/naqaa-tilawah-v{ver}-web.zip",
+              },
+          }
+          req = urllib.request.Request(
+              f"{os.environ['API_BASE']}/api/v1/releases/github-webhook",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "X-Release-Secret": os.environ["SYNC_SECRET"],
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              print("Vercel sync:", resp.status, resp.read().decode())
+          PY

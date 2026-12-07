@@ -1,0 +1,15 @@
+.git
+.venv
+__pycache__
+*.pyc
+mobile/
+downloads/
+output/
+user_data/
+models/
+admin-web/node_modules/
+admin-web/.next/
+admin-web/out/
+*.txt
+test_*.py
+debug_ffmpeg.py

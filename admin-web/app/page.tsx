@@ -1,0 +1,233 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { Brain, LayoutDashboard, ListMusic, LogOut, RefreshCw, Sliders, Users } from "lucide-react";
+import {
+  adminApi,
+  AdminUser,
+  AnnouncementItem,
+  AppJob,
+  getStoredToken,
+  OverviewStats,
+  RemoteConfig,
+  setStoredToken,
+} from "@/lib/api";
+import AuthGate from "@/components/AuthGate";
+import JobsTab from "@/components/JobsTab";
+import MLTab from "@/components/MLTab";
+import OverviewTab from "@/components/OverviewTab";
+import RemoteControlTab from "@/components/RemoteControlTab";
+import UsersTab from "@/components/UsersTab";
+
+type TabId = "overview" | "remote" | "users" | "jobs" | "ml";
+
+export default function AdminDashboardPage() {
+  const [booting, setBooting] = useState(true);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [adminUser, setAdminUser] = useState<AdminUser | null>(null);
+
+  const [tab, setTab] = useState<TabId>("overview");
+  const [overview, setOverview] = useState<OverviewStats | null>(null);
+  const [config, setConfig] = useState<RemoteConfig | null>(null);
+  const [ml, setMl] = useState<Record<string, unknown>>({});
+  const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([]);
+  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [userSearch, setUserSearch] = useState("");
+  const [userFilter, setUserFilter] = useState("all");
+  const [jobs, setJobs] = useState<AppJob[]>([]);
+  const [jobFilter, setJobFilter] = useState("all");
+
+  const loadAll = useCallback(async () => {
+    const [ov, anns, us, js] = await Promise.all([
+      adminApi.getOverview(),
+      adminApi.listAnnouncements(),
+      adminApi.listUsers(userSearch, userFilter),
+      adminApi.listJobs(jobFilter),
+    ]);
+    setOverview(ov.overview);
+    setConfig(ov.config);
+    setMl(ov.ml);
+    setAnnouncements(anns.announcements);
+    setUsers(us.users);
+    setJobs(js.jobs);
+  }, [userSearch, userFilter, jobFilter]);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const init = await adminApi.getAppInitStatus();
+        if (!active) return;
+        setNeedsSetup(!init.admin_initialized);
+        const tok = getStoredToken();
+        if (tok && init.admin_initialized) {
+          const me = await adminApi.getMe();
+          if (me.user.role === "admin") {
+            setAdminUser(me.user);
+            await loadAll();
+          } else {
+            setStoredToken("");
+          }
+        }
+      } catch {
+        setStoredToken("");
+      } finally {
+        if (active) setBooting(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [loadAll]);
+
+  if (booting) {
+    return (
+      <div className="min-h-screen flex items-center justify-center text-[#9ec4b2] text-sm">
+        جاري الاتصال بخادم نقاء التلاوة...
+      </div>
+    );
+  }
+
+  if (!adminUser) {
+    return (
+      <AuthGate
+        needsSetup={needsSetup}
+        onAuthenticated={async (u) => {
+          setNeedsSetup(false);
+          setAdminUser(u);
+          await loadAll();
+        }}
+      />
+    );
+  }
+
+  const navItems: Array<{ id: TabId; label: string; icon: typeof LayoutDashboard }> = [
+    { id: "overview", label: "نظرة عامة", icon: LayoutDashboard },
+    { id: "remote", label: "التحكم بالتطبيق", icon: Sliders },
+    { id: "users", label: "المستخدمون", icon: Users },
+    { id: "jobs", label: "المعالجات", icon: ListMusic },
+    { id: "ml", label: "التعلم الآلي", icon: Brain },
+  ];
+
+  return (
+    <div className="min-h-screen flex flex-col lg:flex-row">
+      <aside className="lg:w-64 bg-[#071f17]/95 border-b lg:border-b-0 lg:border-l border-[#1ca675]/20 p-5 flex flex-col justify-between gap-6">
+        <div className="space-y-6">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#1ca675] to-[#0b3e2d] border border-[#d4af37]/50 flex items-center justify-center font-extrabold text-[#d4af37]">
+                ن
+              </div>
+              <div>
+                <div className="font-bold text-sm text-[#f6f3ea]">نقاء التلاوة</div>
+                <div className="text-[11px] text-[#8fb8a4]">لوحة الإدارة والتحكم</div>
+              </div>
+            </div>
+            <button
+              onClick={() => {
+                setStoredToken("");
+                setAdminUser(null);
+              }}
+              title="تسجيل الخروج"
+              className="lg:hidden p-2 rounded-lg text-red-300 hover:bg-red-500/15"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+
+          <nav className="flex lg:flex-col gap-1.5 overflow-x-auto">
+            {navItems.map((n) => (
+              <button
+                key={n.id}
+                onClick={() => setTab(n.id)}
+                className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition whitespace-nowrap ${
+                  tab === n.id
+                    ? "bg-gradient-to-l from-[#1ca675] to-[#12704e] text-white shadow"
+                    : "text-[#a6c9b8] hover:bg-[#103629]/60"
+                }`}
+              >
+                <n.icon className="w-4 h-4" />
+                {n.label}
+              </button>
+            ))}
+          </nav>
+        </div>
+
+        <div className="hidden lg:flex items-center justify-between pt-4 border-t border-[#1ca675]/20 text-xs">
+          <div>
+            <div className="font-bold text-[#f6f3ea]">{adminUser.display_name}</div>
+            <div className="text-[11px] text-[#7da793]">مدير المنصة</div>
+          </div>
+          <button
+            onClick={() => {
+              setStoredToken("");
+              setAdminUser(null);
+            }}
+            title="تسجيل الخروج"
+            className="p-2 rounded-lg text-red-300 hover:bg-red-500/15"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        </div>
+      </aside>
+
+      <main className="flex-1 p-5 lg:p-8 space-y-6 max-w-7xl w-full mx-auto">
+        <header className="flex items-center justify-between gap-4">
+          <h1 className="text-xl font-extrabold text-[#f6f3ea]">
+            {navItems.find((i) => i.id === tab)?.label}
+          </h1>
+          <button
+            onClick={() => loadAll()}
+            className="rounded-xl card-glass px-3.5 py-2 text-xs text-[#cce3d8] flex items-center gap-1.5 hover:border-[#d4af37]/50"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            تحديث
+          </button>
+        </header>
+
+        {tab === "overview" && overview && config && (
+          <OverviewTab overview={overview} config={config} ml={ml} />
+        )}
+
+        {tab === "remote" && config && (
+          <RemoteControlTab
+            config={config}
+            announcements={announcements}
+            onConfigSaved={(c) => setConfig(c)}
+            onAnnouncementsChanged={loadAll}
+          />
+        )}
+
+        {tab === "users" && (
+          <UsersTab
+            users={users}
+            search={userSearch}
+            filterType={userFilter}
+            onFilterChange={async (s, f) => {
+              setUserSearch(s);
+              setUserFilter(f);
+              const res = await adminApi.listUsers(s, f);
+              setUsers(res.users);
+            }}
+            onReload={loadAll}
+          />
+        )}
+
+        {tab === "jobs" && (
+          <JobsTab
+            jobs={jobs}
+            statusFilter={jobFilter}
+            onFilterChange={async (st) => {
+              setJobFilter(st);
+              const res = await adminApi.listJobs(st);
+              setJobs(res.jobs);
+            }}
+            onReload={loadAll}
+          />
+        )}
+
+        {tab === "ml" && <MLTab ml={ml} onUpdated={(next) => setMl(next)} />}
+      </main>
+    </div>
+  );
+}

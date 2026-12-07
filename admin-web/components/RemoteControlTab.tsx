@@ -1,0 +1,385 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { DownloadCloud, ExternalLink, Megaphone, Power, RefreshCw, Save, Smartphone, Trash2 } from "lucide-react";
+import { adminApi, AnnouncementItem, RemoteConfig } from "@/lib/api";
+
+export default function RemoteControlTab({
+  config,
+  announcements,
+  onConfigSaved,
+  onAnnouncementsChanged,
+}: {
+  config: RemoteConfig;
+  announcements: AnnouncementItem[];
+  onConfigSaved: (cfg: RemoteConfig) => void;
+  onAnnouncementsChanged: () => void;
+}) {
+  const [draft, setDraft] = useState<RemoteConfig>(config);
+  const [saving, setSaving] = useState(false);
+  const [syncingGh, setSyncingGh] = useState(false);
+  const [forceSyncMin, setForceSyncMin] = useState(false);
+  const [savedBanner, setSavedBanner] = useState("");
+  const [errorBanner, setErrorBanner] = useState("");
+
+  useEffect(() => {
+    setDraft(config);
+  }, [config]);
+
+  const [annTitle, setAnnTitle] = useState("");
+  const [annBody, setAnnBody] = useState("");
+  const [annLevel, setAnnLevel] = useState("feature");
+  const [annLoading, setAnnLoading] = useState(false);
+
+  async function saveConfig() {
+    setSaving(true);
+    setSavedBanner("");
+    setErrorBanner("");
+    try {
+      const res = await adminApi.updateConfig(draft);
+      onConfigSaved(res.config);
+      setSavedBanner("تم حفظ ونشر التعديلات فوراً على جميع أجهزة المستخدمين.");
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "تعذر حفظ الإعدادات.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function syncGithubRelease() {
+    setSyncingGh(true);
+    setSavedBanner("");
+    setErrorBanner("");
+    try {
+      const res = await adminApi.syncGithubRelease({
+        repo: draft.github_repo,
+        force_min: forceSyncMin,
+      });
+      setDraft(res.config);
+      onConfigSaved(res.config);
+      setSavedBanner(
+        `تمت مزامنة الإصدار v${res.synced_version} من GitHub Releases (${res.assets_count} ملف/منصة).`
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "تعذر جلب الإصدار من GitHub.");
+    } finally {
+      setSyncingGh(false);
+    }
+  }
+
+  async function publishAnnouncement(e: React.FormEvent) {
+    e.preventDefault();
+    if (!annTitle.trim() || !annBody.trim()) return;
+    setAnnLoading(true);
+    setErrorBanner("");
+    try {
+      await adminApi.createAnnouncement({ title: annTitle, body: annBody, level: annLevel });
+      setAnnTitle("");
+      setAnnBody("");
+      onAnnouncementsChanged();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "تعذر نشر الإعلان.");
+    } finally {
+      setAnnLoading(false);
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="card-glass rounded-2xl p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1ca675]/20 pb-4">
+          <div>
+            <h2 className="text-lg font-bold text-[#f6f3ea] flex items-center gap-2">
+              <Smartphone className="w-5 h-5 text-[#d4af37]" />
+              التحكم الحي عن بُعد في تطبيق الموبايل
+            </h2>
+            <p className="text-xs text-[#8fb8a4] mt-1">
+              أي تعديل هنا يُطبّق مباشرة على التطبيق عند المستخدمين دون الحاجة لتحديث المتاجر.
+            </p>
+          </div>
+          <button
+            onClick={saveConfig}
+            disabled={saving}
+            className="rounded-xl bg-gradient-to-l from-[#1ca675] to-[#12704e] px-5 py-2.5 text-sm font-bold text-white flex items-center gap-2 hover:brightness-110 disabled:opacity-50"
+          >
+            <Save className="w-4 h-4" />
+            {saving ? "جاري الحفظ..." : "حفظ وتطبيق الآن"}
+          </button>
+        </div>
+
+        {savedBanner && (
+          <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/40 px-4 py-2.5 text-xs text-emerald-200">
+            {savedBanner}
+          </div>
+        )}
+
+        {errorBanner && (
+          <div className="rounded-xl bg-red-500/15 border border-red-400/40 px-4 py-2.5 text-xs text-red-200">
+            {errorBanner}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="rounded-xl bg-[#072017] p-4 border border-amber-400/25 space-y-3">
+            <label className="flex items-center justify-between cursor-pointer">
+              <span className="text-sm font-bold text-[#f6f3ea] flex items-center gap-2">
+                <Power className="w-4 h-4 text-amber-400" />
+                إيقاف التطبيق (وضع الصيانة الإجباري)
+              </span>
+              <input
+                type="checkbox"
+                checked={draft.maintenance_mode}
+                onChange={(e) => setDraft({ ...draft, maintenance_mode: e.target.checked })}
+                className="w-5 h-5 accent-[#d4af37]"
+              />
+            </label>
+            <textarea
+              rows={2}
+              value={draft.maintenance_msg}
+              onChange={(e) => setDraft({ ...draft, maintenance_msg: e.target.value })}
+              placeholder="رسالة الصيانة التي تظهر في التطبيق"
+              className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 p-2.5 text-xs text-[#f6f3ea]"
+            />
+          </div>
+
+          <div className="rounded-xl bg-[#072017] p-4 border border-[#1ca675]/25 space-y-3">
+            <div className="text-sm font-bold text-[#f6f3ea]">إجبار التحديث وإصدار التطبيق</div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] text-[#8fb8a4] mb-1">أقل إصدار مسموح</label>
+                <input
+                  value={draft.min_app_version}
+                  onChange={(e) => setDraft({ ...draft, min_app_version: e.target.value })}
+                  className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-xs text-[#f6f3ea]"
+                  dir="ltr"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#8fb8a4] mb-1">أحدث إصدار متاح</label>
+                <input
+                  value={draft.latest_app_version}
+                  onChange={(e) => setDraft({ ...draft, latest_app_version: e.target.value })}
+                  className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-xs text-[#f6f3ea]"
+                  dir="ltr"
+                />
+              </div>
+            </div>
+            <input
+              value={draft.force_update_url}
+              onChange={(e) => setDraft({ ...draft, force_update_url: e.target.value })}
+              placeholder="رابط صفحة التحديث (GitHub Release / Store)"
+              className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-xs text-[#f6f3ea]"
+              dir="ltr"
+            />
+            <textarea
+              rows={2}
+              value={draft.release_notes || ""}
+              onChange={(e) => setDraft({ ...draft, release_notes: e.target.value })}
+              placeholder="ملاحظات التحديث للمستخدمين..."
+              className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 p-2 text-xs text-[#f6f3ea]"
+            />
+          </div>
+        </div>
+
+        {/* GitHub Releases Sync Bar */}
+        <div className="rounded-xl bg-[#072017] p-4 border border-[#d4af37]/30 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-sm font-bold text-[#f6f3ea]">
+              <DownloadCloud className="w-4 h-4 text-[#d4af37]" />
+              ربط ومزامنة نسخ GitHub Releases تلقائياً
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-1.5 text-xs text-[#c7ddd2] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={forceSyncMin}
+                  onChange={(e) => setForceSyncMin(e.target.checked)}
+                  className="w-4 h-4 accent-[#d4af37]"
+                />
+                جعله تحديثاً إجبارياً
+              </label>
+              <button
+                type="button"
+                onClick={syncGithubRelease}
+                disabled={syncingGh}
+                className="rounded-xl bg-[#0b3828] border border-[#d4af37]/45 px-3.5 py-2 text-xs font-bold text-[#d4af37] hover:bg-[#104934] flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingGh ? "animate-spin" : ""}`} />
+                {syncingGh ? "جاري الجلب..." : "جلب أحدث إصدار من GitHub"}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
+            <input
+              value={draft.github_repo || "ahmedabbas358/Naqaa-Tilawah"}
+              onChange={(e) => setDraft({ ...draft, github_repo: e.target.value })}
+              placeholder="owner/repo"
+              className="rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-xs text-[#f6f3ea]"
+              dir="ltr"
+            />
+            <div className="flex flex-wrap gap-1.5">
+              {Object.entries(draft.platform_download_urls || {}).map(([plat, url]) => (
+                <a
+                  key={plat}
+                  href={url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#051811] border border-[#1ca675]/30 text-[11px] text-[#9ec4b2] hover:text-[#d4af37]"
+                >
+                  <span>{plat}</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              ))}
+              {Object.keys(draft.platform_download_urls || {}).length === 0 && (
+                <span className="text-[11px] text-[#7da793]">
+                  اضغط جلب عند نشر أي إصدار على GitHub لربط روابط Android وWindows وWeb تلقائياً.
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {[
+            { key: "allow_youtube", label: "استيراد يوتيوب والروابط" },
+            { key: "ml_enabled", label: "محرك التعلم الآلي ML" },
+            { key: "allow_ai", label: "التسمية الذكية AI" },
+            { key: "guest_enabled", label: "السماح بدخول الزوار" },
+          ].map((item) => (
+            <label
+              key={item.key}
+              className="rounded-xl bg-[#072017] p-3.5 border border-[#1ca675]/25 flex items-center justify-between cursor-pointer"
+            >
+              <span className="text-xs font-semibold text-[#e6f0eb]">{item.label}</span>
+              <input
+                type="checkbox"
+                checked={Boolean(draft[item.key as keyof RemoteConfig])}
+                onChange={(e) => setDraft({ ...draft, [item.key]: e.target.checked })}
+                className="w-4 h-4 accent-[#1ca675]"
+              />
+            </label>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div>
+            <label className="block text-xs text-[#8fb8a4] mb-1">وزن ML ({draft.ml_blend_weight})</label>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              value={draft.ml_blend_weight}
+              onChange={(e) => setDraft({ ...draft, ml_blend_weight: Number(e.target.value) })}
+              className="w-full accent-[#d4af37]"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-[#8fb8a4] mb-1">أقصى حجم رفع (MB)</label>
+            <input
+              type="number"
+              value={draft.max_upload_mb}
+              onChange={(e) => setDraft({ ...draft, max_upload_mb: Number(e.target.value) })}
+              className="w-full rounded-lg bg-[#072017] border border-[#1ca675]/30 px-3 py-1.5 text-xs text-[#f6f3ea]"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-[#8fb8a4] mb-1">الحد الزمني بين الطلبات (ث)</label>
+            <input
+              type="number"
+              value={draft.rate_limit_sec}
+              onChange={(e) => setDraft({ ...draft, rate_limit_sec: Number(e.target.value) })}
+              className="w-full rounded-lg bg-[#072017] border border-[#1ca675]/30 px-3 py-1.5 text-xs text-[#f6f3ea]"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-[#8fb8a4] mb-1">الحصة اليومية الافتراضية</label>
+            <input
+              type="number"
+              value={draft.default_daily_quota}
+              onChange={(e) => setDraft({ ...draft, default_daily_quota: Number(e.target.value) })}
+              className="w-full rounded-lg bg-[#072017] border border-[#1ca675]/30 px-3 py-1.5 text-xs text-[#f6f3ea]"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Announcements Broadcast Panel */}
+      <div className="card-glass rounded-2xl p-6 space-y-4">
+        <h3 className="text-base font-bold text-[#f6f3ea] flex items-center gap-2">
+          <Megaphone className="w-5 h-5 text-[#1ca675]" />
+          إشعارات وإعلانات التطبيق الحية
+        </h3>
+        <form onSubmit={publishAnnouncement} className="grid grid-cols-1 md:grid-cols-4 gap-3">
+          <input
+            value={annTitle}
+            onChange={(e) => setAnnTitle(e.target.value)}
+            placeholder="عنوان الإشعار..."
+            className="rounded-xl bg-[#072017] border border-[#1ca675]/30 px-3 py-2 text-xs text-[#f6f3ea]"
+          />
+          <input
+            value={annBody}
+            onChange={(e) => setAnnBody(e.target.value)}
+            placeholder="نص الرسالة التي تظهر داخل التطبيق..."
+            className="md:col-span-2 rounded-xl bg-[#072017] border border-[#1ca675]/30 px-3 py-2 text-xs text-[#f6f3ea]"
+          />
+          <div className="flex gap-2">
+            <select
+              value={annLevel}
+              onChange={(e) => setAnnLevel(e.target.value)}
+              className="rounded-xl bg-[#072017] border border-[#1ca675]/30 px-2.5 py-2 text-xs text-[#f6f3ea]"
+            >
+              <option value="feature">ميزة جديدة</option>
+              <option value="info">تنويه عام</option>
+              <option value="warning">تنبيه مهم</option>
+            </select>
+            <button
+              type="submit"
+              disabled={annLoading}
+              className="flex-1 rounded-xl bg-[#1ca675] text-white text-xs font-bold px-3 py-2 hover:brightness-110"
+            >
+              نشر
+            </button>
+          </div>
+        </form>
+
+        <div className="space-y-2">
+          {announcements.map((a) => (
+            <div
+              key={a.id}
+              className="rounded-xl bg-[#072017] border border-[#1ca675]/20 px-4 py-3 flex items-center justify-between gap-4"
+            >
+              <div>
+                <div className="text-sm font-bold text-[#f6f3ea]">{a.title}</div>
+                <div className="text-xs text-[#9ec4b2]">{a.body}</div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={async () => {
+                    await adminApi.toggleAnnouncement(a.id, !a.active);
+                    onAnnouncementsChanged();
+                  }}
+                  className={`px-3 py-1 rounded-lg text-xs font-semibold ${
+                    a.active ? "bg-emerald-500/20 text-emerald-300" : "bg-zinc-700/40 text-zinc-400"
+                  }`}
+                >
+                  {a.active ? "نشط" : "معطل"}
+                </button>
+                <button
+                  onClick={async () => {
+                    await adminApi.deleteAnnouncement(a.id);
+                    onAnnouncementsChanged();
+                  }}
+                  className="p-1.5 rounded-lg text-red-300 hover:bg-red-500/15"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
