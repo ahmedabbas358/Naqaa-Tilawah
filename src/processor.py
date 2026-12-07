@@ -46,6 +46,13 @@ import uuid
 
 from ai_recognizer import AIRecognizer
 from config import QUALITY_PRESETS, DOWNLOADS_DIR, TELEGRAM_MAX_UPLOAD_MB
+from database import db
+from ml_engine import (
+    extract_boundary_features,
+    extract_fatiha_gap_features,
+    extract_island_features,
+    ml_engine,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -393,15 +400,27 @@ def find_quietest_ms(frame_db: list, hop_ms: int, start_ms: int, end_ms: int) ->
     return max(start_ms, min(end_ms, best_ms))
 
 
-def prune_transition_islands(islands: list, total_ms: int) -> list:
+def prune_transition_islands(islands: list, total_ms: int, frame_db: list = None,
+                             hop_ms: int = HOP_MS, ml_weight: float = 0.0,
+                             sensitivity: str = "normal", collector: dict = None) -> list:
     """
     Classify each acoustic island as 'recitation' or 'transition'
-    (Takbeers, Tasmi', Tasleem, isolated clicks).
-    Returns list of kept indices into `islands`.
+    (Takbeers, Tasmi', Tasleem, isolated clicks) combining structural rules
+    and the trained MLP classifier when `frame_db` & `ml_weight > 0` are provided.
     """
     n = len(islands)
     if n == 0:
         return []
+
+    speech_p85, exit_thresh = -15.0, -30.0
+    if frame_db:
+        _, exit_thresh, speech_p85 = _estimate_thresholds(frame_db)
+
+    sens_bias = 0.0
+    if sensitivity == "kept_takbeer":
+        sens_bias = 0.12
+    elif sensitivity == "clipped_surah":
+        sens_bias = -0.14
 
     kept = []
     for k, (s_ms, e_ms) in enumerate(islands):
@@ -409,33 +428,60 @@ def prune_transition_islands(islands: list, total_ms: int) -> list:
         gap_before = s_ms - (islands[k - 1][1] if k > 0 else 0)
         gap_after = (islands[k + 1][0] if k + 1 < n else total_ms) - e_ms
 
-        is_transition = False
+        heur_trans = False
 
         # 1. Middle Ruku/Sujud/Sitting burst (Takbeer / Tasmi')
         if dur <= 5200:
             if gap_before >= 2000 and gap_after >= 2000:
-                is_transition = True
+                heur_trans = True
             elif (gap_before >= 2800 and gap_after >= 1200) or (gap_after >= 2800 and gap_before >= 1200):
-                is_transition = True
+                heur_trans = True
 
         # 2. Opening Takbeer at file start
-        if not is_transition and k == 0 and dur <= 2400 and gap_after >= 350 and n > 1:
-            is_transition = True
+        if not heur_trans and k == 0 and dur <= 2400 and gap_after >= 350 and n > 1:
+            heur_trans = True
 
         # 3. Trailing Takbeer attached before a clear Ruku/Sujud silence (>=2.8s)
-        if not is_transition and dur <= 2400 and gap_before >= 250 and gap_after >= 2800:
-            is_transition = True
+        if not heur_trans and dur <= 2400 and gap_before >= 250 and gap_after >= 2800:
+            heur_trans = True
 
         # 4. Rising Takbeer right after a Ruku/Sujud cluster (>=2.8s silence + prior break)
-        if not is_transition and k > 0 and dur <= 2200 and gap_before >= 2800 and gap_after >= 300:
-            # Guard against cutting Huruf Muqatta'at after a long post-Amin pause by requiring
-            # significant prior transition silence (>=4.5s since last long block)
+        if not heur_trans and k > 0 and dur <= 2200 and gap_before >= 2800 and gap_after >= 300:
             if gap_before >= 4500 or (k >= 2 and (s_ms - islands[k - 2][1]) >= 5000):
-                is_transition = True
+                heur_trans = True
 
         # 5. Final Tasleem / closing Takbeer at end of recording
-        if not is_transition and k == n - 1 and dur <= 5500 and gap_before >= 1400 and n > 1:
-            is_transition = True
+        if not heur_trans and k == n - 1 and dur <= 5500 and gap_before >= 1400 and n > 1:
+            heur_trans = True
+
+        feats = None
+        if frame_db is not None or collector is not None:
+            feats = extract_island_features(
+                k, islands, frame_db or [], hop_ms, total_ms, speech_p85, exit_thresh
+            )
+
+        if ml_weight > 0.0 and feats is not None:
+            ml_prob = ml_engine.predict("transition", feats)
+            h_score = 1.0 if heur_trans else 0.0
+            combined = (1.0 - ml_weight) * h_score + ml_weight * ml_prob + sens_bias
+            # Safety guards: never drop long recitation islands; never drop mid-verse speech
+            if dur > 6000:
+                is_transition = False
+            elif gap_before < 1200 and gap_after < 1200 and k not in (0, n - 1):
+                is_transition = False
+            else:
+                is_transition = combined >= 0.50
+        else:
+            is_transition = heur_trans
+
+        if collector is not None and feats is not None and len(collector.get("islands", [])) < 200:
+            collector.setdefault("islands", []).append({
+                "start_ms": s_ms,
+                "end_ms": e_ms,
+                "dur_ms": dur,
+                "features": feats,
+                "predicted_transition": is_transition,
+            })
 
         if not is_transition:
             kept.append(k)
@@ -443,7 +489,8 @@ def prune_transition_islands(islands: list, total_ms: int) -> list:
     return kept
 
 
-def group_rakahs_acoustic(islands: list, kept_indices: list) -> list:
+def group_rakahs_acoustic(islands: list, kept_indices: list, ml_weight: float = 0.0,
+                          collector: dict = None) -> list:
     """
     Group kept recitation islands into Rakah blocks:
     [[(s_ms, e_ms), ...], ...]
@@ -458,11 +505,48 @@ def group_rakahs_acoustic(islands: list, kept_indices: list) -> list:
         prev_end = islands[prev_idx][1]
         cur_start = islands[cur_idx][0]
         span = cur_start - prev_end
-        had_pruned_between = (cur_idx - prev_idx) > 1
+        pruned_between = max(0, (cur_idx - prev_idx) - 1)
+        had_pruned_between = pruned_between > 0
 
-        # A Rakah boundary occurred if a transition cluster was pruned with >=4.5s span
-        # OR if there is a pure silence gap >= 6.0s
-        is_new_rakah = (had_pruned_between and span >= 4500) or (span >= 6000)
+        # Compute max gap & total silence across any pruned bursts
+        max_gap_ms = span
+        total_sil_ms = span
+        if had_pruned_between:
+            pts = [islands[prev_idx][1]]
+            sil_sum = 0
+            max_g = 0
+            for j in range(prev_idx + 1, cur_idx):
+                g = max(0, islands[j][0] - pts[-1])
+                sil_sum += g
+                if g > max_g:
+                    max_g = g
+                pts.append(islands[j][1])
+            g_last = max(0, islands[cur_idx][0] - pts[-1])
+            sil_sum += g_last
+            max_gap_ms = max(max_g, g_last)
+            total_sil_ms = sil_sum
+
+        prev_block_dur = rakahs[-1][-1][1] - rakahs[-1][0][0]
+        heur_bnd = (had_pruned_between and span >= 4500) or (span >= 6000)
+
+        feats = extract_boundary_features(
+            span, pruned_between, max_gap_ms, total_sil_ms, prev_block_dur
+        )
+        if ml_weight > 0.0:
+            ml_prob = ml_engine.predict("rakah_boundary", feats)
+            h_score = 1.0 if heur_bnd else 0.0
+            combined = (1.0 - ml_weight) * h_score + ml_weight * ml_prob
+            is_new_rakah = (span >= 2500) and (combined >= 0.50)
+        else:
+            is_new_rakah = heur_bnd
+
+        if collector is not None and len(collector.get("boundaries", [])) < 100:
+            collector.setdefault("boundaries", []).append({
+                "prev_end": prev_end,
+                "cur_start": cur_start,
+                "features": feats,
+                "chosen": is_new_rakah,
+            })
 
         if is_new_rakah:
             rakahs.append([islands[cur_idx]])
@@ -472,11 +556,151 @@ def group_rakahs_acoustic(islands: list, kept_indices: list) -> list:
     return rakahs
 
 
-def find_fatiha_split_acoustic(sub_islands: list, frame_db: list, hop_ms: int) -> int:
+def trim_attached_tail_takbeer(r_start_ms: int, r_end_ms: int, frame_db: list, hop_ms: int = HOP_MS) -> int:
+    """
+    Detect an attached Ruku Takbeer ('الله أكبر') at the tail of a Rakah block
+    when a brief breath/reverb dip (5.5+ dB drop) occurred without dropping long
+    enough (<260ms) to split into a separate acoustic island.
+    Returns adjusted r_end_ms (or original r_end_ms if no attached Takbeer dip is found).
+    """
+    if not frame_db or (r_end_ms - r_start_ms) < 20000:
+        return r_end_ms
+
+    ref_s = max(r_start_ms, r_end_ms - 18000)
+    ref_e = max(ref_s + 1000, r_end_ms - 4500)
+    ref_i0 = max(0, ref_s // hop_ms)
+    ref_i1 = min(len(frame_db), ref_e // hop_ms)
+    if ref_i1 - ref_i0 < 10:
+        return r_end_ms
+
+    ref_sorted = sorted(frame_db[ref_i0:ref_i1])
+    speech_ref = ref_sorted[len(ref_sorted) // 2]
+
+    search_s = max(r_start_ms + 8000, r_end_ms - 4200)
+    search_e = r_end_ms - 750
+    i0 = max(1, search_s // hop_ms)
+    i1 = min(len(frame_db) - 2, search_e // hop_ms)
+    if i1 <= i0:
+        return r_end_ms
+
+    best_t = None
+    best_score = float("inf")
+
+    for idx in range(i0, i1 + 1):
+        # 60ms smoothed valley (3 frames)
+        valley_db = (frame_db[idx - 1] + frame_db[idx] + frame_db[idx + 1]) / 3.0
+        if valley_db > speech_ref - 5.5:
+            continue
+
+        t_ms = idx * hop_ms + hop_ms // 2
+        tail_dur = r_end_ms - t_ms
+        if not (750 <= tail_dur <= 3800):
+            continue
+
+        pre_0 = max(0, (t_ms - 1500) // hop_ms)
+        pre_1 = max(pre_0 + 1, (t_ms - 120) // hop_ms)
+        post_0 = min(len(frame_db) - 1, (t_ms + 140) // hop_ms)
+        post_1 = min(len(frame_db), max(post_0 + 1, (r_end_ms - 150) // hop_ms))
+
+        pre_peak = max(frame_db[pre_0:pre_1])
+        post_peak = max(frame_db[post_0:post_1])
+
+        if pre_peak >= valley_db + 5.5 and post_peak >= valley_db + 5.5:
+            # Prefer deepest valley (slightly favoring typical ~1.8-2.6s Takbeer tail)
+            dist_penalty = abs(tail_dur - 2200) * 0.001
+            score = valley_db + dist_penalty
+            if score < best_score:
+                best_score = score
+                best_t = t_ms
+
+    if best_t is not None:
+        logger.info(f"  [Tail Takbeer Trim] Trimmed attached Takbeer at {best_t/1000:.2f}s (tail {(r_end_ms-best_t)/1000:.2f}s)")
+        return int(best_t)
+    return r_end_ms
+
+
+def split_edited_taraweeh_group(group: list) -> list:
+    """
+    Detect and split edited YouTube prayer compilations (where Ruku/Sujud
+    silences were cut out by the video editor, leaving only 0.5-4.5s gaps
+    or single Takbeer bursts between Rakahs).
+
+    Looks for repeating consistent-length Al-Fatiha blocks (15-55s, +-25%)
+    alternating with longer Surah recitations across >=120s audio.
+    Returns [group] unchanged if no clear repeating Fatiha pattern exists.
+    """
+    if len(group) < 4 or (group[-1][1] - group[0][0]) < 120000:
+        return [group]
+
+    major_idx = [idx for idx, (s, e) in enumerate(group) if (e - s) >= 15000]
+    if len(major_idx) < 4:
+        return [group]
+
+    f0_dur = group[major_idx[0]][1] - group[major_idx[0]][0]
+    if not (15000 <= f0_dur <= 55000):
+        return [group]
+
+    rakah_start_majors = [0]  # indices into `major_idx`
+    m_pos = 1
+    while m_pos < len(major_idx):
+        cur_gi = major_idx[m_pos]
+        cur_dur = group[cur_gi][1] - group[cur_gi][0]
+        prev_gi = major_idx[m_pos - 1]
+        prev_dur = group[prev_gi][1] - group[prev_gi][0]
+
+        # Must have progressed past at least one Surah block since last Fatiha start
+        if m_pos - rakah_start_majors[-1] >= 2:
+            matches_f0 = (0.75 * f0_dur <= cur_dur <= 1.25 * f0_dur)
+            has_surah_follow = (m_pos + 1 < len(major_idx))
+            between_bursts = [group[k] for k in range(prev_gi + 1, cur_gi)]
+            has_short_takbeer_between = bool(between_bursts) and all((e - s) <= 4500 for s, e in between_bursts)
+            direct_gap = group[cur_gi][0] - group[prev_gi][1]
+
+            if matches_f0 and has_surah_follow and (has_short_takbeer_between or direct_gap >= 1400):
+                # Extra safety: previous block before boundary shouldn't just be a tiny fragment
+                if prev_dur >= 15000:
+                    rakah_start_majors.append(m_pos)
+                    m_pos += 2
+                    continue
+        m_pos += 1
+
+    if len(rakah_start_majors) < 2:
+        return [group]
+
+    if len(rakah_start_majors) == 2:
+        # Strict 2-rakah guard to prevent false splits on a single long Surah
+        if len(major_idx) != 4:
+            return [group]
+        s1_dur = group[major_idx[1]][1] - group[major_idx[1]][0]
+        s2_dur = group[major_idx[3]][1] - group[major_idx[3]][0]
+        if s1_dur < 1.25 * f0_dur or s2_dur < 1.25 * f0_dur:
+            return [group]
+
+    sub_groups = []
+    for r_i, start_m in enumerate(rakah_start_majors):
+        g_start_idx = major_idx[start_m]
+        if r_i + 1 < len(rakah_start_majors):
+            next_f_gi = major_idx[rakah_start_majors[r_i + 1]]
+            # Trim any short Takbeer bursts right before next Fatiha
+            g_end_idx = next_f_gi - 1
+            while g_end_idx > g_start_idx and (group[g_end_idx][1] - group[g_end_idx][0]) <= 4500:
+                g_end_idx -= 1
+            sub = group[g_start_idx:g_end_idx + 1]
+        else:
+            sub = group[g_start_idx:]
+        if sub:
+            sub_groups.append(sub)
+
+    return sub_groups if len(sub_groups) >= 2 else [group]
+
+
+def find_fatiha_split_acoustic(sub_islands: list, frame_db: list, hop_ms: int,
+                               ml_weight: float = 0.0, sensitivity: str = "normal",
+                               collector: dict = None) -> int:
     """
     Given the sub-islands of a single Rakah recitation block (Fatiha + Surah),
-    find the optimal split millisecond immediately after Al-Fatiha (+ Amin).
-    Returns -1 if no reliable Fatiha split is detected.
+    find the optimal split millisecond immediately after Al-Fatiha (+ Amin)
+    using heuristic structural scoring blended with the trained MLP scorer.
     """
     if len(sub_islands) < 2:
         return -1
@@ -485,23 +709,41 @@ def find_fatiha_split_acoustic(sub_islands: list, frame_db: list, hop_ms: int) -
     rec_end = sub_islands[-1][1]
     rec_dur = rec_end - rec_start
 
-    # Too short to safely assume both Fatiha and Surah exist
     if rec_dur < 18000:
         return -1
 
-    min_offset = 6500 if rec_dur < 32000 else 12000
-    max_offset = min(65000, rec_dur - 4000)
+    if sensitivity == "missed_fatiha":
+        min_offset = 6000 if rec_dur < 32000 else 9000
+        max_offset = min(72000, rec_dur - 3000)
+        min_gap_gate = 220
+    elif sensitivity == "clipped_surah":
+        min_offset = 7500 if rec_dur < 32000 else 14000
+        max_offset = min(62000, rec_dur - 4500)
+        min_gap_gate = 350
+    else:
+        min_offset = 6500 if rec_dur < 32000 else 12000
+        max_offset = min(65000, rec_dur - 4000)
+        min_gap_gate = 280
+
     if max_offset <= min_offset:
         return -1
 
+    speech_p85 = -15.0
+    if frame_db:
+        _, _, speech_p85 = _estimate_thresholds(frame_db)
+
     early_floor = 7500 if rec_dur < 32000 else 15000
     candidates = []
+    seen_gaps = []
 
     for k in range(len(sub_islands) - 1):
         g_start = sub_islands[k][1]
         g_end = sub_islands[k + 1][0]
         gap_dur = g_end - g_start
-        if gap_dur < 280:
+        prev_mean_gap = (sum(seen_gaps) / len(seen_gaps)) if seen_gaps else 400.0
+        seen_gaps.append(gap_dur)
+
+        if gap_dur < min_gap_gate:
             continue
 
         gap_mid = (g_start + g_end) / 2.0
@@ -522,10 +764,38 @@ def find_fatiha_split_acoustic(sub_islands: list, frame_db: list, hop_ms: int) -
         prev_s, prev_e = sub_islands[k]
         prev_dur = prev_e - prev_s
         prev_gap = (prev_s - sub_islands[k - 1][1]) if k > 0 else 0
+        next_gap = (sub_islands[k + 2][0] - sub_islands[k + 1][1]) if (k + 2 < len(sub_islands)) else 0
         has_amin_shape = (500 <= prev_dur <= 3000 and 180 <= prev_gap < 900)
         amin_bonus = 400.0 if has_amin_shape else 0.0
 
-        score = gap_dur * weight + amin_bonus
+        # Island energy relative to recording p85
+        prev_isl_db = speech_p85
+        if frame_db:
+            i0 = max(0, prev_s // hop_ms)
+            i1 = min(len(frame_db), max(i0 + 1, int(math.ceil(prev_e / hop_ms))))
+            sl = frame_db[i0:i1]
+            if sl:
+                prev_isl_db = sum(sl) / len(sl)
+
+        is_first_major = (
+            t_rel >= early_floor
+            and gap_dur >= 800
+            and prev_gap < 900
+            and not any(c["is_first_major"] for c in candidates)
+        )
+
+        feats = extract_fatiha_gap_features(
+            t_rel, gap_dur, prev_mean_gap, prev_dur, prev_gap, next_gap,
+            prev_isl_db, speech_p85, is_first_major,
+        )
+        heur_score = gap_dur * weight + amin_bonus
+        if ml_weight > 0.0:
+            ml_prob = ml_engine.predict("fatiha_split", feats)
+            score = heur_score * ((1.0 - ml_weight) + ml_weight * (0.4 + 1.2 * ml_prob))
+        else:
+            ml_prob = 0.5
+            score = heur_score
+
         candidates.append({
             "g_start": g_start,
             "g_end": g_end,
@@ -533,15 +803,15 @@ def find_fatiha_split_acoustic(sub_islands: list, frame_db: list, hop_ms: int) -
             "t_rel": t_rel,
             "prev_gap": prev_gap,
             "has_amin_shape": has_amin_shape,
+            "is_first_major": is_first_major,
+            "ml_prob": ml_prob,
+            "features": feats,
             "score": score,
         })
 
     if not candidates:
         return -1
 
-    # Prefer the FIRST clear post-Amin pause (>=800ms after early_floor) unless a later
-    # gap is >2.2x longer and the earlier gap was <1000ms. This avoids jumping past
-    # short Surah openings like Huruf Muqatta'at (الم / يس / طه).
     first_clear = next(
         (c for c in candidates if c["t_rel"] >= early_floor and c["gap_dur"] >= 800 and c["prev_gap"] < 900),
         None,
@@ -562,8 +832,28 @@ def find_fatiha_split_acoustic(sub_islands: list, frame_db: list, hop_ms: int) -
         if not clearly_stronger_later:
             best = first_clear
 
-    min_required = 280 if best["has_amin_shape"] else 400
-    if best["gap_dur"] < min_required:
+    if sensitivity == "missed_fatiha":
+        min_required = 220
+    elif sensitivity == "clipped_surah":
+        min_required = 450 if best["has_amin_shape"] else 550
+    else:
+        min_required = 280 if best["has_amin_shape"] else 400
+
+    valid_choice = best["gap_dur"] >= min_required
+
+    if collector is not None:
+        for c in candidates:
+            if len(collector.get("fatiha_gaps", [])) < 120:
+                collector.setdefault("fatiha_gaps", []).append({
+                    "g_start": c["g_start"],
+                    "g_end": c["g_end"],
+                    "gap_dur": c["gap_dur"],
+                    "t_rel": c["t_rel"],
+                    "features": c["features"],
+                    "chosen": bool(valid_choice and c is best),
+                })
+
+    if not valid_choice:
         return -1
 
     return find_quietest_ms(frame_db, hop_ms, best["g_start"], best["g_end"])
@@ -975,8 +1265,18 @@ class PrayerProcessor:
         self.quality = s.get("quality", "high")
         self.remove_fatiha = s.get("remove_fatiha", True)
         self.silence_gap = float(s.get("silence_gap", 0.8))
+        self.sensitivity = s.get("sensitivity", "normal")
         self.output_format = "mp3"
         self.bitrate = QUALITY_PRESETS.get(self.quality, QUALITY_PRESETS["high"])["bitrate"]
+        self.last_run_meta = {
+            "duration_sec": 0.0,
+            "rakahs_detected": 0,
+            "engine_used": "acoustic",
+            "surahs": [],
+            "fatiha_ranges": [],
+            "surah_ranges": [],
+            "features_snapshot": {},
+        }
 
     # ── FFmpeg helpers ──
 
@@ -991,6 +1291,44 @@ class PrayerProcessor:
             return float(res.stdout.strip()) * 1000.0
         except Exception:
             return 0.0
+
+    def _resolve_target_bitrate(self, filepath: str) -> str:
+        """
+        Avoid needlessly inflating low-bitrate sources (e.g., 128k -> 320k)
+        while respecting user quality limits and lossless inputs.
+        """
+        try:
+            req_kbps = int(str(self.bitrate).rstrip("kK"))
+        except ValueError:
+            req_kbps = 192
+
+        src_kbps = 0
+        try:
+            res = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "a:0",
+                    "-show_entries", "stream=bit_rate", "-of",
+                    "default=noprint_wrappers=1:nokey=1", filepath,
+                ],
+                capture_output=True, text=True, timeout=5,
+            )
+            val = res.stdout.strip()
+            if val.isdigit() and int(val) > 0:
+                src_kbps = int(val) // 1000
+        except Exception:
+            pass
+
+        if src_kbps <= 0 and os.path.exists(filepath):
+            dur_ms = self._get_duration_ms(filepath)
+            if dur_ms > 0:
+                src_kbps = int((os.path.getsize(filepath) * 8.0) / (dur_ms / 1000.0) / 1000.0)
+
+        if 0 < src_kbps < 400:
+            cap = min(req_kbps, max(128, src_kbps + 32))
+            for step in (128, 160, 192, 256, 320):
+                if step >= cap:
+                    return f"{min(step, req_kbps)}k"
+        return f"{req_kbps}k"
 
     def _extract_acoustic_map(self, filepath: str, total_ms: float) -> tuple:
         """Stream 8kHz mono s16le PCM from FFmpeg and extract (frame_db, islands)."""
@@ -1095,7 +1433,7 @@ class PrayerProcessor:
     def _run_pipeline(self, filepath: str) -> tuple:
         """
         Run Hybrid AI+Acoustic pipeline if GROQ_API_KEY is available,
-        automatically falling back to Pure Acoustic pipeline if missing or empty.
+        automatically falling back to ML+Acoustic pipeline if missing or empty.
         Returns: (fatiha_ranges, surah_ranges, full_ranges, surah_names, acoustic_ctx)
         """
         total_ms = self._get_duration_ms(filepath)
@@ -1105,8 +1443,11 @@ class PrayerProcessor:
         frame_db, islands = self._extract_acoustic_map(filepath, total_ms)
         acoustic_ctx = {"frame_db": frame_db, "islands": islands, "total_ms": int(total_ms)}
 
+        ml_enabled = bool(db.get_config("ml_enabled", True))
+        ml_weight = float(db.get_config("ml_blend_weight", 0.55)) if ml_enabled else 0.0
+
         use_ai = _has_groq_key()
-        logger.info(f"=== PIPELINE START (duration: {total_ms/1000:.1f}s, AI: {'YES' if use_ai else 'NO'}) ===")
+        logger.info(f"=== PIPELINE START (duration: {total_ms/1000:.1f}s, AI: {'YES' if use_ai else 'NO'}, ML: {'ON' if ml_weight > 0 else 'OFF'}) ===")
 
         if use_ai:
             chunk_duration_ms = 10 * 60 * 1000
@@ -1131,25 +1472,73 @@ class PrayerProcessor:
                     all_words, all_segments, islands, frame_db, HOP_MS, int(total_ms)
                 )
                 if full:
+                    snapshot = {}
+                    # Collect acoustic feature snapshot so Groq AI acts as ML Teacher
+                    _, _, _ = self._run_acoustic_pipeline(
+                        frame_db, islands, int(total_ms),
+                        ml_weight=ml_weight, collector=snapshot,
+                    )
+                    self.last_run_meta = {
+                        "duration_sec": round(total_ms / 1000.0, 2),
+                        "rakahs_detected": len(full),
+                        "engine_used": "hybrid_ai",
+                        "surahs": [n for n in s_names if n],
+                        "fatiha_ranges": fatiha,
+                        "surah_ranges": surah,
+                        "features_snapshot": snapshot,
+                    }
                     return fatiha, surah, full, s_names, acoustic_ctx
-                logger.warning("  Hybrid AI found 0 rakahs; falling back to Pure Acoustic Engine...")
+                logger.warning("  Hybrid AI found 0 rakahs; falling back to ML+Acoustic Engine...")
 
-        fatiha, surah, full = self._run_acoustic_pipeline(frame_db, islands, int(total_ms))
+        snapshot = {}
+        fatiha, surah, full = self._run_acoustic_pipeline(
+            frame_db, islands, int(total_ms),
+            ml_weight=ml_weight, collector=snapshot,
+        )
+        self.last_run_meta = {
+            "duration_sec": round(total_ms / 1000.0, 2),
+            "rakahs_detected": len(full),
+            "engine_used": "ml_acoustic" if ml_weight > 0 else "acoustic",
+            "surahs": [],
+            "fatiha_ranges": fatiha,
+            "surah_ranges": surah,
+            "features_snapshot": snapshot,
+        }
         return fatiha, surah, full, [""] * len(full), acoustic_ctx
 
-    def _run_acoustic_pipeline(self, frame_db: list, islands: list, total_ms: int) -> tuple:
-        """Pure Acoustic Prayer Segmentation (zero API keys needed)."""
-        logger.info("=== PURE ACOUSTIC PRAYER SEGMENTATION ===")
+    def _run_acoustic_pipeline(self, frame_db: list, islands: list, total_ms: int,
+                               ml_weight: float = None, collector: dict = None) -> tuple:
+        """ML + Adaptive Acoustic Prayer Segmentation (zero API keys needed)."""
+        if ml_weight is None:
+            ml_enabled = bool(db.get_config("ml_enabled", True))
+            ml_weight = float(db.get_config("ml_blend_weight", 0.55)) if ml_enabled else 0.0
+
+        logger.info(f"=== ML+ACOUSTIC PRAYER SEGMENTATION (ml_weight={ml_weight:.2f}, sens={self.sensitivity}) ===")
         if not islands:
             return [], [], [(0, total_ms)]
 
-        kept_idx = prune_transition_islands(islands, total_ms)
+        kept_idx = prune_transition_islands(
+            islands, total_ms,
+            frame_db=frame_db, hop_ms=HOP_MS,
+            ml_weight=ml_weight, sensitivity=self.sensitivity, collector=collector,
+        )
         if not kept_idx:
             logger.info("  All islands looked short; keeping full audio safely")
             return [], [], [(0, total_ms)]
 
-        rakah_groups = group_rakahs_acoustic(islands, kept_idx)
-        logger.info(f"  Acoustic engine isolated {len(rakah_groups)} rakah block(s)")
+        rakah_groups = group_rakahs_acoustic(
+            islands, kept_idx, ml_weight=ml_weight, collector=collector,
+        )
+        # Split edited YouTube prayer compilations where Ruku/Sujud silences were trimmed out
+        expanded_groups = []
+        for grp in rakah_groups:
+            split_grps = split_edited_taraweeh_group(grp)
+            expanded_groups.extend(split_grps)
+        rakah_groups = expanded_groups
+        logger.info(f"  Engine isolated {len(rakah_groups)} rakah block(s)")
+
+        # Check which Rakahs ended right at a boundary without an already-pruned Takbeer island
+        island_idx_by_end = {e: idx for idx, (_, e) in enumerate(islands)}
 
         all_fatiha = []
         all_surah = []
@@ -1161,7 +1550,24 @@ class PrayerProcessor:
             if r_end - r_start < 3000:
                 continue
 
-            split_ms = find_fatiha_split_acoustic(group, frame_db, HOP_MS)
+            # If another Rakah follows AND no separate Takbeer island was already pruned after r_end,
+            # inspect the last ~4s for a breath dip before an attached Ruku Takbeer.
+            if r_idx + 1 < len(rakah_groups):
+                next_r_start = rakah_groups[r_idx + 1][0][0]
+                end_isl_i = island_idx_by_end.get(r_end)
+                next_isl_i = island_idx_by_end.get(rakah_groups[r_idx + 1][0][1])
+                had_separate_takbeer = False
+                if end_isl_i is not None and end_isl_i + 1 < len(islands):
+                    nxt_s, nxt_e = islands[end_isl_i + 1]
+                    if nxt_e <= next_r_start and (nxt_e - nxt_s) <= 4500:
+                        had_separate_takbeer = True
+                if not had_separate_takbeer and (next_r_start - r_end) >= 1400:
+                    r_end = trim_attached_tail_takbeer(r_start, r_end, frame_db, HOP_MS)
+
+            split_ms = find_fatiha_split_acoustic(
+                group, frame_db, HOP_MS,
+                ml_weight=ml_weight, sensitivity=self.sensitivity, collector=collector,
+            )
             all_full.append((r_start, r_end))
             if split_ms > r_start + 3000 and r_end - split_ms >= 3000:
                 all_fatiha.append((r_start, split_ms))
@@ -1216,6 +1622,16 @@ class PrayerProcessor:
     def process_clean(self, filepath: str, title: str, output_dir: str) -> list:
         """Clean and loudness-normalize the audio file."""
         os.makedirs(output_dir, exist_ok=True)
+        dur_s = round(self._get_duration_ms(filepath) / 1000.0, 2)
+        self.last_run_meta = {
+            "duration_sec": dur_s,
+            "rakahs_detected": 0,
+            "engine_used": "ffmpeg_clean",
+            "surahs": [],
+            "fatiha_ranges": [],
+            "surah_ranges": [],
+            "features_snapshot": {},
+        }
         return self._export_single(filepath, title, output_dir, "صوت_نظيف")
 
     # ═══════════════════════════════════════════════════════════════
@@ -1295,10 +1711,11 @@ class PrayerProcessor:
         if not ranges:
             return False
 
+        target_bitrate = self._resolve_target_bitrate(filepath)
         if len(ranges) == 1:
             ok = self._extract_batch_to_files(
                 filepath, ranges, [out_path],
-                codec_args=["-b:a", str(self.bitrate)],
+                codec_args=["-b:a", target_bitrate],
                 apply_loudnorm=True,
                 denoise=denoise,
             )
@@ -1352,7 +1769,7 @@ class PrayerProcessor:
             else:
                 fc = f"{in_labels}concat=n={len(inputs_order)}:v=0:a=1[outa]"
 
-            cmd += ["-filter_complex", fc, "-map", "[outa]", "-b:a", str(self.bitrate), out_path]
+            cmd += ["-filter_complex", fc, "-map", "[outa]", "-b:a", target_bitrate, out_path]
             subprocess.run(cmd, capture_output=True, text=True, check=True)
             return os.path.exists(out_path) and os.path.getsize(out_path) > 0
         except Exception as e:
@@ -1439,13 +1856,14 @@ class PrayerProcessor:
                 if self._export_ranges_single_pass(filepath, sub_ranges, out_path, gap_s=0.6):
                     files.extend(self._enforce_telegram_limit(out_path))
 
+        target_bitrate = self._resolve_target_bitrate(filepath)
         for b_start in range(0, len(single_batch), 8):
             chunk = single_batch[b_start:b_start + 8]
             done = self._extract_batch_to_files(
                 filepath,
                 [rng for rng, _ in chunk],
                 [op for _, op in chunk],
-                codec_args=["-b:a", str(self.bitrate)],
+                codec_args=["-b:a", target_bitrate],
                 apply_loudnorm=True,
                 denoise=True,
             )
@@ -1465,11 +1883,12 @@ class PrayerProcessor:
             path = os.path.join(output_dir, f"{'_'.join(parts)}_{uuid.uuid4().hex[:4]}.mp3")
 
         dur_s = max(1.0, self._get_duration_ms(filepath) / 1000.0)
+        target_bitrate = self._resolve_target_bitrate(filepath)
         af = _build_clean_filters(dur_s=dur_s, denoise=True, normalize_loudness=True)
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", filepath, "-vn"]
         if af:
             cmd += ["-af", af]
-        cmd += ["-b:a", str(self.bitrate), path]
+        cmd += ["-b:a", target_bitrate, path]
 
         subprocess.run(cmd, capture_output=True, text=True, check=True)
         return self._enforce_telegram_limit(path)

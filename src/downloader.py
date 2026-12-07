@@ -131,17 +131,10 @@ def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False) -> dict
                 except Exception as e:
                     logger.warning(f"  yt-dlp auth failed: {e}")
 
-            # Pass 1: Mobile/TV clients (fast, minimal JS challenge)
-            pass1 = dict(base_opts)
-            pass1["extractor_args"] = {
-                "youtube": {
-                    "player_client": ["android_vr", "tv", "ios"],
-                    "player_skip": ["webpage", "configs", "js"],
-                }
-            }
+            # Pass 1: Default yt-dlp with Node EJS solver (most reliable in yt-dlp 2025/2026+)
             try:
-                logger.info("  yt-dlp Pass 1 (android_vr/tv/ios)...")
-                with yt_dlp.YoutubeDL(pass1) as ydl:
+                logger.info("  yt-dlp Pass 1 (default EJS)...")
+                with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
                     info = ydl.extract_info(url, download=True)
                     p = _find_downloaded_file(safe_name)
                     if p:
@@ -149,10 +142,16 @@ def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False) -> dict
             except Exception as e:
                 logger.warning(f"  yt-dlp Pass 1 failed: {e}")
 
-            # Pass 2: Default yt-dlp with Node EJS solver
+            # Pass 2: Mobile/TV clients fallback (without breaking player_skip configs)
+            pass2 = dict(base_opts)
+            pass2["extractor_args"] = {
+                "youtube": {
+                    "player_client": ["android_vr", "ios", "tv"],
+                }
+            }
             try:
-                logger.info("  yt-dlp Pass 2 (default EJS)...")
-                with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
+                logger.info("  yt-dlp Pass 2 (android_vr/ios/tv)...")
+                with yt_dlp.YoutubeDL(pass2) as ydl:
                     info = ydl.extract_info(url, download=True)
                     p = _find_downloaded_file(safe_name)
                     if p:

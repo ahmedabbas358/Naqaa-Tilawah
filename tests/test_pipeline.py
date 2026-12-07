@@ -5,9 +5,14 @@ import os
 import py_compile
 import random
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import patch
+
+_TMP_TEST_DIR = tempfile.mkdtemp(prefix="naqaa_pipe_")
+os.environ.setdefault("DB_PATH", os.path.join(_TMP_TEST_DIR, "pipe_bot.db"))
+os.environ.setdefault("ML_WEIGHTS_PATH", os.path.join(_TMP_TEST_DIR, "pipe_weights.json"))
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(ROOT_DIR, "src")
@@ -272,6 +277,41 @@ class TestAcousticPipeline(unittest.TestCase):
         for s_ms, e_ms in surah:
             self.assertAlmostEqual((e_ms - s_ms) / 1000.0, 15.8, delta=1.5)
 
+    def test_edited_youtube_taraweeh_compilation_splits_all_rakahs(self):
+        # Simulates edited YouTube Taraweeh (Ruku/Sujud trimmed to 1-3s Takbeers/gaps)
+        from processor import split_edited_taraweeh_group
+        islands = [
+            (260, 35320),      # Fatiha 1 (35.06s)
+            (36880, 37380),    # Amin
+            (38760, 133560),   # Surah 1
+            (134480, 137240),  # Takbeer bridge
+            (139260, 172640),  # Fatiha 2 (33.38s)
+            (173640, 251040),  # Surah 2
+            (251400, 253520),  # Takbeer bridge
+            (254180, 287740),  # Fatiha 3 (33.56s)
+            (289680, 369880),  # Surah 3
+            (372180, 406020),  # Fatiha 4 (33.84s, direct 2.3s gap before it)
+            (406680, 500980),  # Surah 4
+        ]
+        groups = split_edited_taraweeh_group(islands)
+        self.assertEqual(len(groups), 4)
+        self.assertEqual(groups[0][0], (260, 35320))
+        self.assertEqual(groups[1][0], (139260, 172640))
+        self.assertEqual(groups[2][0], (254180, 287740))
+        self.assertEqual(groups[3][0], (372180, 406020))
+
+    def test_trim_attached_tail_takbeer_removes_attached_takbeer(self):
+        from processor import trim_attached_tail_takbeer
+        # 30s Surah with 160ms breath dip at 27.8s before 2.2s attached Takbeer ending at 30s
+        n_frames = 30000 // HOP_MS
+        db = [-12.0] * n_frames
+        # Brief 140ms breath dip around 27.8s (-24 dB = 12dB drop, too brief for 260ms island split)
+        for idx in range(27740 // HOP_MS, 27880 // HOP_MS):
+            db[idx] = -24.0
+        trimmed = trim_attached_tail_takbeer(0, 30000, db, HOP_MS)
+        self.assertGreaterEqual(trimmed, 27700)
+        self.assertLessEqual(trimmed, 27920)
+
 
 class TestHybridAIPipelineAndSurahRecognition(unittest.TestCase):
     def _make_flat_db(self, total_ms: int, gaps: list) -> tuple:
@@ -472,11 +512,20 @@ class TestProcessorModes(unittest.TestCase):
                         files = proc.process_clean("in.mp3", "my_title_1", tmpdir)
             self.assertEqual(len(files), 1)
             self.assertTrue(os.path.exists(files[0]))
-            af_idx = calls[0].index("-af")
-            af_val = calls[0][af_idx + 1]
+            ffmpeg_cmds = [c for c in calls if c and c[0] == "ffmpeg"]
+            self.assertEqual(len(ffmpeg_cmds), 1)
+            af_idx = ffmpeg_cmds[0].index("-af")
+            af_val = ffmpeg_cmds[0][af_idx + 1]
             self.assertIn("highpass=f=80", af_val)
             self.assertIn("afftdn=nf=-25", af_val)
             self.assertIn("loudnorm=", af_val)
+
+    def test_resolve_target_bitrate_prevents_inflation(self):
+        proc = PrayerProcessor({"quality": "high"})
+        with patch("processor.subprocess.run", return_value=types.SimpleNamespace(stdout="126000\n")):
+            self.assertEqual(proc._resolve_target_bitrate("in.mp3"), "160k")
+        with patch("processor.subprocess.run", return_value=types.SimpleNamespace(stdout="1411000\n")):
+            self.assertEqual(proc._resolve_target_bitrate("in.wav"), "320k")
 
 
 class TestDownloaderHelpers(unittest.TestCase):

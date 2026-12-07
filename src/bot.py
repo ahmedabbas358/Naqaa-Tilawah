@@ -1,14 +1,14 @@
 """
-Production Telegram Bot — Smart Prayer Audio Processing.
+Production Telegram Bot — Smart Prayer Audio Processing + Self-Training ML + Admin Panel.
 
 User flow:
   1. Send audio/video file or YouTube/SoundCloud link
-  2. Choose:
-     - 📖 تلاوة مدمجة (ملف واحد نظيف)
-     - 📂 كل تلاوة ركعة في ملف منفصل
-     - ✂️ كل ركعة كاملة (فاتحة + سورة)
-     - 🔇 تنظيف الصوت فقط
-  3. Receive processed MP3 file(s)
+  2. Choose mode (merged / separate / full rakahs / clean)
+  3. Receive processed MP3 file(s) & optionally submit accuracy feedback
+     to continuously train the ML segmentation model.
+
+Admin flow (ADMIN_IDS, including 1339627053):
+  - /admin opens the full internal control panel.
 """
 
 import asyncio
@@ -35,13 +35,22 @@ from telegram.ext import (
     filters,
 )
 
+from admin_panel import (
+    cmd_admin,
+    handle_admin_callback,
+    handle_admin_text_input,
+    is_admin,
+)
 from config import (
+    ADMIN_IDS,
     DOWNLOADS_DIR,
     OUTPUT_DIR,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_MAX_DOWNLOAD_MB,
 )
+from database import db
 from downloader import download_audio_from_url
+from ml_engine import ml_engine
 from processor import PrayerProcessor
 from user_settings import user_settings
 
@@ -52,9 +61,7 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-MAX_CONCURRENT = 3
-RATE_SEC = 15
-_sem = asyncio.Semaphore(MAX_CONCURRENT)
+_sem_lock = threading.Lock()
 _rate = defaultdict(float)
 _jobs = 0
 
@@ -63,11 +70,57 @@ SUPPORTED_DOC_EXTS = {
 }
 
 
-def _ok_rate(uid: int) -> tuple:
+def _sync_user(u: Update) -> dict:
+    tg_user = u.effective_user
+    return db.upsert_user(
+        tg_user.id,
+        username=tg_user.username or "",
+        first_name=tg_user.first_name or "",
+        last_name=tg_user.last_name or "",
+    )
+
+
+def _check_access(user_rec: dict) -> tuple:
+    """Return (allowed, error_message)."""
+    uid = user_rec["user_id"]
+    if user_rec.get("is_banned"):
+        return False, "🚫 عذراً، حسابك موقوف عن استخدام البوت."
+
+    user_is_admin = is_admin(uid)
+    if db.get_config("maintenance_mode", False) and not (user_is_admin or user_rec.get("role") == "vip"):
+        msg = db.get_config(
+            "maintenance_msg",
+            "🛠️ البوت في وضع الصيانة المؤقتة. حاول لاحقاً.",
+        )
+        return False, str(msg)
+
+    quota = user_rec.get("daily_quota")
+    if quota is not None and not user_is_admin:
+        used = db.count_user_jobs_today(uid)
+        if used >= int(quota):
+            return False, f"⏳ بلغت الحد اليومي المسموح لك ({quota} عملية يومياً)."
+
+    return True, ""
+
+
+def _ok_rate(user_rec: dict) -> tuple:
+    uid = user_rec["user_id"]
+    if is_admin(uid):
+        return True, 0
+    if user_rec.get("custom_rate_sec") is not None:
+        rate_sec = int(user_rec["custom_rate_sec"])
+    elif user_rec.get("role") == "vip":
+        rate_sec = 0
+    else:
+        rate_sec = int(db.get_config("rate_limit_sec", 15))
+
+    if rate_sec <= 0:
+        return True, 0
+
     now = time.time()
     delta = now - _rate[uid]
-    if delta < RATE_SEC:
-        return False, max(1, int(RATE_SEC - delta))
+    if delta < rate_sec:
+        return False, max(1, int(rate_sec - delta))
     _rate[uid] = now
     return True, 0
 
@@ -97,7 +150,7 @@ WELCOME = (
     "📂 كل تلاوة ركعة في ملف منفصل\n"
     "✂️ كل ركعة كاملة (فاتحة + سورة)\n"
     "🔇 تنظيف الصوت وموازنته فقط\n\n"
-    "✨ <b>يعمل تلقائياً:</b>\n"
+    "✨ <b>يعمل بالذكاء الصوتي والتعلم الآلي:</b>\n"
     "• يتعرف على الركعات تلقائياً دون تحديد عددها\n"
     "• يزيل الفاتحة والتكبيرات والركوع والسجود\n"
     "• ينقّي الصوت ويزيل التشويش ويوازن المستوى\n\n"
@@ -114,7 +167,7 @@ HELP = (
     "   • 📂 <b>تلاوات منفصلة</b>: ملف لكل ركعة (بدون الفاتحة).\n"
     "   • ✂️ <b>كل ركعة كاملة</b>: ملف لكل ركعة (فاتحة + سورة) بدون ركوع أو سجود.\n"
     "   • 🔇 <b>تنظيف الصوت</b>: إزالة الضجيج وموازنة الصوت فقط.\n"
-    "3️⃣ استلم الملفات الجاهزة!"
+    "3️⃣ استلم الملفات الجاهزة وقيّم النتيجة لتحسين النموذج تلقائياً!"
 )
 
 
@@ -149,25 +202,59 @@ def kb_quality():
     ])
 
 
+def kb_feedback(job_id: str):
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ ممتاز ودقيق", callback_data=f"fb:{job_id}:good"),
+            InlineKeyboardButton("⚠️ لم يحذف الفاتحة", callback_data=f"fb:{job_id}:missed_fatiha"),
+        ],
+        [
+            InlineKeyboardButton("⚠️ قص من السورة", callback_data=f"fb:{job_id}:clipped_surah"),
+            InlineKeyboardButton("⚠️ بقي تكبير/ركوع", callback_data=f"fb:{job_id}:kept_takbeer"),
+        ],
+    ])
+
+
 # ═══════════════════════════════════════
 #               COMMANDS
 # ═══════════════════════════════════════
 
 async def cmd_start(u: Update, c: ContextTypes.DEFAULT_TYPE):
-    await u.message.reply_text(WELCOME, parse_mode="HTML")
+    user_rec = _sync_user(u)
+    ok, msg = _check_access(user_rec)
+    if not ok:
+        await u.message.reply_text(msg)
+        return
+    markup = (
+        InlineKeyboardMarkup([[InlineKeyboardButton("🛡️ لوحة الإدارة الداخلية", callback_data="adm:home")]])
+        if is_admin(u.effective_user.id)
+        else None
+    )
+    await u.message.reply_text(WELCOME, parse_mode="HTML", reply_markup=markup)
 
 
 async def cmd_help(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    _sync_user(u)
     await u.message.reply_text(HELP, parse_mode="HTML")
 
 
 async def cmd_settings(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    user_rec = _sync_user(u)
+    ok, msg = _check_access(user_rec)
+    if not ok:
+        await u.message.reply_text(msg)
+        return
     s = user_settings.get(u.effective_user.id)
     await u.message.reply_text(
         "⚙️ <b>الإعدادات</b>\n━━━━━━━━━━━━",
         parse_mode="HTML",
         reply_markup=kb_settings(s),
     )
+
+
+async def cmd_admin_route(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    _sync_user(u)
+    await cmd_admin(u, c, active_jobs=_jobs)
 
 
 # ═══════════════════════════════════════
@@ -179,9 +266,26 @@ async def on_cb(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     d = q.data
     uid = u.effective_user.id
+    user_rec = _sync_user(u)
+
+    if d.startswith("adm:"):
+        await handle_admin_callback(q, c, active_jobs=_jobs)
+        return
+
+    ok, err_msg = _check_access(user_rec)
+    if not ok:
+        await q.edit_message_text(err_msg)
+        return
 
     if d == "nav:modes":
         fp = c.user_data.get("pending_file")
+        if not fp or not os.path.exists(fp):
+            db_fp, db_title, db_src = db.get_user_pending(uid)
+            if db_fp and os.path.exists(db_fp):
+                fp = db_fp
+                c.user_data["pending_file"] = db_fp
+                c.user_data["pending_title"] = db_title
+                c.user_data["pending_source"] = db_src
         if not fp or not os.path.exists(fp):
             await q.edit_message_text("⚠️ لا يوجد ملف حالي. أرسل ملفاً أو رابطاً جديداً.")
             return
@@ -212,10 +316,58 @@ async def on_cb(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if d.startswith("m:"):
         fp = c.user_data.get("pending_file")
         title = c.user_data.get("pending_title", "")
+        source_type = c.user_data.get("pending_source", "file")
+        if not fp or not os.path.exists(fp):
+            db_fp, db_title, db_src = db.get_user_pending(uid)
+            if db_fp and os.path.exists(db_fp):
+                fp, title, source_type = db_fp, db_title, db_src
+                c.user_data["pending_file"] = fp
+                c.user_data["pending_title"] = title
+                c.user_data["pending_source"] = source_type
         if not fp or not os.path.exists(fp):
             await q.edit_message_text("⚠️ انتهت صلاحية الملف أو لم يعد موجوداً. أرسل ملفاً أو رابطاً جديداً.")
             return
-        await _process(q, c, fp, d[2:], uid, title)
+        await _process(q, c, fp, d[2:], uid, title, source_type=source_type)
+        return
+
+    if d.startswith("fb:"):
+        _, job_id, fb_type = d.split(":", 2)
+        learned = await asyncio.to_thread(ml_engine.learn_from_feedback, job_id, fb_type)
+        if fb_type == "good":
+            await q.edit_message_text(
+                f"✅ شكراً لتقييمك! تم حفظ هذه التجربة لتعزيز دقة النموذج ({learned} سمة تدريبية).",
+            )
+        else:
+            job_ctx = (c.user_data.get("last_jobs") or {}).get(job_id)
+            can_retry = bool(job_ctx and os.path.exists(job_ctx["filepath"]))
+            kb = (
+                InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        "🔄 إعادة المعالجة الآن بضبط مخصص",
+                        callback_data=f"retry:{job_id}:{fb_type}",
+                    )
+                ]])
+                if can_retry
+                else None
+            )
+            await q.edit_message_text(
+                f"🧠 تم تسجيل ملاحظتك وتحديث بيانات تدريب النموذج ({learned} سمة).\n"
+                + ("يمكنك إعادة المعالجة فوراً بالضغط بالأسفل:" if can_retry else ""),
+                reply_markup=kb,
+            )
+        return
+
+    if d.startswith("retry:"):
+        _, job_id, sens = d.split(":", 2)
+        job_ctx = (c.user_data.get("last_jobs") or {}).get(job_id)
+        if not job_ctx or not os.path.exists(job_ctx["filepath"]):
+            await q.edit_message_text("⚠️ الملف المؤقت انتهت صلاحيته. أرسل الملف أو الرابط من جديد.")
+            return
+        await _process(
+            q, c, job_ctx["filepath"], job_ctx["mode"], uid,
+            job_ctx["title"], source_type=job_ctx.get("source_type", "file"),
+            sensitivity=sens,
+        )
         return
 
     if d.startswith("t:"):
@@ -257,7 +409,11 @@ async def on_cb(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 async def on_audio(u: Update, c: ContextTypes.DEFAULT_TYPE):
     msg = u.message
-    uid = u.effective_user.id
+    user_rec = _sync_user(u)
+    allowed, err_msg = _check_access(user_rec)
+    if not allowed:
+        await msg.reply_text(err_msg)
+        return
 
     fid, fname, fsize = None, "", 0
     if msg.audio:
@@ -294,7 +450,7 @@ async def on_audio(u: Update, c: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    ok, wait = _ok_rate(uid)
+    ok, wait = _ok_rate(user_rec)
     if not ok:
         await msg.reply_text(f"⏳ انتظر {wait} ثانية ثم حاول مجدداً.")
         return
@@ -309,8 +465,7 @@ async def on_audio(u: Update, c: ContextTypes.DEFAULT_TYPE):
         await tg.download_to_drive(path)
     except Exception as e:
         logger.error(f"Download: {e}")
-        err_str = str(e).lower()
-        if "too big" in err_str:
+        if "too big" in str(e).lower():
             await status.edit_text(
                 f"❌ الملف أكبر من حد تليجرام ({TELEGRAM_MAX_DOWNLOAD_MB} MB). أرسل رابط يوتيوب أو ملفاً أصغر."
             )
@@ -321,6 +476,8 @@ async def on_audio(u: Update, c: ContextTypes.DEFAULT_TYPE):
     title = os.path.splitext(fname)[0] if fname and fname != "voice.ogg" else ""
     c.user_data["pending_file"] = path
     c.user_data["pending_title"] = title
+    c.user_data["pending_source"] = "file"
+    db.set_user_pending(user_rec["user_id"], path, title, "file")
     sz = os.path.getsize(path) / 1048576.0
 
     title_line = f"📝 <b>العنوان:</b> {html.escape(title)}\n" if title else ""
@@ -344,13 +501,25 @@ def _extract_url(text: str) -> str:
 
 
 async def on_link(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    user_rec = _sync_user(u)
+    if await handle_admin_text_input(u, c):
+        return
+
+    allowed, err_msg = _check_access(user_rec)
+    if not allowed:
+        await u.message.reply_text(err_msg)
+        return
+
     url = _extract_url(u.message.text)
-    uid = u.effective_user.id
     if not url:
         await u.message.reply_text("📎 أرسل رابطاً صحيحاً (YouTube / SoundCloud) أو ملفاً صوتياً.")
         return
 
-    ok, wait = _ok_rate(uid)
+    if not db.get_config("allow_youtube", True) and not is_admin(u.effective_user.id):
+        await u.message.reply_text("🚫 التنزيل من الروابط متوقف مؤقتاً من الإدارة. يمكنك إرسال الملف الصوتي مباشرة.")
+        return
+
+    ok, wait = _ok_rate(user_rec)
     if not ok:
         await u.message.reply_text(f"⏳ انتظر {wait} ثانية ثم حاول مجدداً.")
         return
@@ -380,6 +549,13 @@ async def on_link(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
     c.user_data["pending_file"] = result["path"]
     c.user_data["pending_title"] = result.get("title", "")
+    c.user_data["pending_source"] = "youtube" if "youtu" in url.lower() else "url"
+    db.set_user_pending(
+        user_rec["user_id"],
+        result["path"],
+        c.user_data["pending_title"],
+        c.user_data["pending_source"],
+    )
     sz = os.path.getsize(result["path"]) / 1048576.0
     title = result.get("title", "")
 
@@ -397,7 +573,8 @@ async def on_link(u: Update, c: ContextTypes.DEFAULT_TYPE):
 #             PROCESSING
 # ═══════════════════════════════════════
 
-async def _process(query, ctx, filepath, mode, uid, title):
+async def _process(query, ctx, filepath, mode, uid, title,
+                   source_type: str = "file", sensitivity: str = "normal"):
     global _jobs
 
     labels = {
@@ -408,8 +585,9 @@ async def _process(query, ctx, filepath, mode, uid, title):
     }
     chat_id = query.message.chat_id
     settings = user_settings.get(uid)
+    max_conc = int(db.get_config("max_concurrent", 3))
 
-    if _jobs >= MAX_CONCURRENT:
+    if _jobs >= max_conc:
         await query.edit_message_text(
             f"🔄 <b>الخادم مشغول!</b> ({_jobs} طلب قيد المعالجة). حاول بعد دقيقة.",
             parse_mode="HTML",
@@ -421,49 +599,56 @@ async def _process(query, ctx, filepath, mode, uid, title):
         else ("لا (مشمولة)" if mode == "rakahs" else "لا")
     )
     safe_title_html = html.escape(title or "-")
+    retry_tag = " (إعادة بضبط مخصص)" if sensitivity != "normal" else ""
 
     try:
         await query.edit_message_text(
-            f"⏳ <b>جاري المعالجة...</b>\n━━━━━━━━━━━━\n"
+            f"⏳ <b>جاري المعالجة{retry_tag}...</b>\n━━━━━━━━━━━━\n"
             f"📌 {labels.get(mode, html.escape(mode))}\n"
             f"📝 {safe_title_html}\n"
             f"📖 حذف الفاتحة: {fatiha_note}\n\n"
-            f"⏱️ <i>يتم تحليل الصوت وتقطيع المقاطع وتنقيتها...</i>",
+            f"⏱️ <i>يتم تحليل الصوت بنموذج التعلم الآلي وتنقية المقاطع...</i>",
             parse_mode="HTML",
         )
     except Exception:
         pass
 
-    job_dir = os.path.join(OUTPUT_DIR, f"job_{uuid.uuid4().hex[:8]}")
+    job_id = uuid.uuid4().hex[:10]
+    job_dir = os.path.join(OUTPUT_DIR, f"job_{job_id}")
     os.makedirs(job_dir, exist_ok=True)
 
     _jobs += 1
-    processor = PrayerProcessor(settings)
+    t_start = time.time()
+    processor = PrayerProcessor({**settings, "sensitivity": sensitivity})
 
     try:
-        async with _sem:
-            if mode == "merged":
-                files = await asyncio.to_thread(
-                    processor.process_recitation_only, filepath, title, job_dir, True
-                )
-            elif mode == "separate":
-                files = await asyncio.to_thread(
-                    processor.process_recitation_only, filepath, title, job_dir, False
-                )
-            elif mode == "rakahs":
-                files = await asyncio.to_thread(
-                    processor.process_split_rakahs, filepath, title, job_dir
-                )
-            elif mode == "clean":
-                files = await asyncio.to_thread(
-                    processor.process_clean, filepath, title, job_dir
-                )
-            else:
-                files = await asyncio.to_thread(
-                    processor.process_recitation_only, filepath, title, job_dir, True
-                )
+        if mode == "merged":
+            files = await asyncio.to_thread(
+                processor.process_recitation_only, filepath, title, job_dir, True
+            )
+        elif mode == "separate":
+            files = await asyncio.to_thread(
+                processor.process_recitation_only, filepath, title, job_dir, False
+            )
+        elif mode == "rakahs":
+            files = await asyncio.to_thread(
+                processor.process_split_rakahs, filepath, title, job_dir
+            )
+        elif mode == "clean":
+            files = await asyncio.to_thread(
+                processor.process_clean, filepath, title, job_dir
+            )
+        else:
+            files = await asyncio.to_thread(
+                processor.process_recitation_only, filepath, title, job_dir, True
+            )
     except Exception as e:
+        proc_ms = int((time.time() - t_start) * 1000)
         logger.error(f"Processing error: {e}", exc_info=True)
+        db.log_job(
+            job_id=job_id, user_id=uid, mode=mode, title=title, source_type=source_type,
+            processing_ms=proc_ms, status="error", error_msg=str(e),
+        )
         try:
             await query.edit_message_text(
                 f"❌ <b>خطأ أثناء المعالجة:</b>\n<code>{html.escape(str(e)[:300])}</code>",
@@ -476,10 +661,54 @@ async def _process(query, ctx, filepath, mode, uid, title):
     finally:
         _jobs = max(0, _jobs - 1)
 
+    proc_ms = int((time.time() - t_start) * 1000)
+    meta = processor.last_run_meta
+
     if not files:
+        db.log_job(
+            job_id=job_id, user_id=uid, mode=mode, title=title, source_type=source_type,
+            duration_sec=meta.get("duration_sec", 0.0), rakahs_detected=meta.get("rakahs_detected", 0),
+            engine_used=meta.get("engine_used", ""), processing_ms=proc_ms,
+            status="error", error_msg="No output files produced",
+        )
         await query.edit_message_text("❌ لم يتم إنتاج أي ملفات صالحة من هذا التسجيل.")
         shutil.rmtree(job_dir, ignore_errors=True)
         return
+
+    db.log_job(
+        job_id=job_id,
+        user_id=uid,
+        mode=mode,
+        title=title,
+        source_type=source_type,
+        duration_sec=meta.get("duration_sec", 0.0),
+        rakahs_detected=meta.get("rakahs_detected", 0),
+        engine_used=meta.get("engine_used", ""),
+        surahs=meta.get("surahs", []),
+        processing_ms=proc_ms,
+        status="success",
+        features_snapshot=meta.get("features_snapshot", {}),
+    )
+
+    if meta.get("engine_used") == "hybrid_ai" and meta.get("features_snapshot"):
+        await asyncio.to_thread(
+            ml_engine.record_teacher_from_job,
+            job_id,
+            meta["features_snapshot"],
+            meta.get("fatiha_ranges", []),
+            meta.get("surah_ranges", []),
+        )
+
+    last_jobs = ctx.user_data.setdefault("last_jobs", {})
+    last_jobs[job_id] = {
+        "filepath": filepath,
+        "mode": mode,
+        "title": title,
+        "source_type": source_type,
+    }
+    if len(last_jobs) > 5:
+        oldest_key = next(iter(last_jobs))
+        del last_jobs[oldest_key]
 
     try:
         await query.edit_message_text(
@@ -494,40 +723,56 @@ async def _process(query, ctx, filepath, mode, uid, title):
         fname = os.path.basename(fpath)
         stem = os.path.splitext(fname)[0]
         caption = f"🕌 {stem}"
-        for attempt in range(2):
+        dur_sec = int(round(processor._get_duration_ms(fpath) / 1000.0))
+        for attempt in range(3):
             try:
                 with open(fpath, "rb") as f:
-                    if attempt == 0:
+                    if attempt < 2:
                         await ctx.bot.send_audio(
                             chat_id=chat_id,
                             audio=InputFile(f, filename=fname),
                             title=stem,
+                            performer="نقاء التلاوة",
+                            duration=dur_sec if dur_sec > 0 else None,
                             caption=caption,
+                            write_timeout=600,
+                            read_timeout=600,
                         )
                     else:
                         await ctx.bot.send_document(
                             chat_id=chat_id,
                             document=InputFile(f, filename=fname),
                             caption=caption,
+                            write_timeout=600,
+                            read_timeout=600,
                         )
                 sent_count += 1
                 break
             except Exception as e:
                 logger.error(f"Send attempt {attempt + 1} failed for {fname}: {e}")
+                if attempt < 2:
+                    await asyncio.sleep(2)
 
     shutil.rmtree(job_dir, ignore_errors=True)
     _cleanup()
 
     if sent_count > 0:
+        surahs_txt = ""
+        if meta.get("surahs"):
+            surahs_txt = f"\n📖 السور: {html.escape('، '.join(meta['surahs']))}"
+        rakahs_txt = f"\n🔢 الركعات: {meta['rakahs_detected']}" if meta.get("rakahs_detected") else ""
+
         await ctx.bot.send_message(
             chat_id=chat_id,
             text=(
                 f"🎉 <b>اكتملت المعالجة!</b>\n━━━━━━━━━━━━\n"
                 f"📌 {labels.get(mode, html.escape(mode))}\n"
-                f"📁 تم إرسال {sent_count} من {len(files)} ملف\n"
-                f"📝 {safe_title_html}"
+                f"📁 تم إرسال {sent_count} من {len(files)} ملف{rakahs_txt}{surahs_txt}\n"
+                f"📝 {safe_title_html}\n\n"
+                f"💡 <i>قيّم جودة القص بالأسفل لتدريب النموذج وتحسينه تلقائياً:</i>"
             ),
             parse_mode="HTML",
+            reply_markup=kb_feedback(job_id) if mode != "clean" else None,
         )
     else:
         await ctx.bot.send_message(
@@ -572,16 +817,26 @@ def main():
         logger.error("❌ Set TELEGRAM_BOT_TOKEN in .env")
         return
 
+    # Restore saved GROQ_API_KEY from SQLite if not set in environment
+    saved_groq = db.get_config("groq_api_key", "")
+    if saved_groq and not os.environ.get("GROQ_API_KEY", "").strip():
+        os.environ["GROQ_API_KEY"] = str(saved_groq)
+
     groq_ready = bool(os.environ.get("GROQ_API_KEY", "").strip())
-    logger.info(f"Processing mode: {'Hybrid AI + Acoustic' if groq_ready else 'Pure Acoustic (no GROQ_API_KEY)'}")
+    ml_ver = ml_engine.version
+    logger.info(
+        f"Processing mode: {'Hybrid AI + ML + Acoustic' if groq_ready else f'ML v{ml_ver} + Acoustic'}"
+    )
+    logger.info(f"Admin IDs: {sorted(ADMIN_IDS)}")
 
     threading.Thread(target=run_dummy_server, daemon=True).start()
 
     app = (
         Application.builder()
         .token(TELEGRAM_BOT_TOKEN)
-        .read_timeout(300)
-        .write_timeout(300)
+        .read_timeout(600)
+        .write_timeout(600)
+        .media_write_timeout(600)
         .connect_timeout(60)
         .pool_timeout(60)
         .concurrent_updates(True)
@@ -591,6 +846,7 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("settings", cmd_settings))
+    app.add_handler(CommandHandler("admin", cmd_admin_route))
     app.add_handler(CallbackQueryHandler(on_cb))
     app.add_handler(
         MessageHandler(filters.AUDIO | filters.VOICE | filters.VIDEO | filters.Document.ALL, on_audio)
@@ -611,6 +867,10 @@ def main():
     time.sleep(3)
 
     logger.info("🕌 Bot started! Starting long polling...")
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True, close_loop=False)
 
 
