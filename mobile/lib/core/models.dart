@@ -17,6 +17,8 @@ class RemoteAppConfig {
   final int rateLimitSec;
   final int defaultDailyQuota;
   final bool updateRequired;
+  final bool emailVerificationRequired;
+  final bool emailDeliveryConfigured;
 
   const RemoteAppConfig({
     this.maintenanceMode = false,
@@ -35,6 +37,8 @@ class RemoteAppConfig {
     this.rateLimitSec = 10,
     this.defaultDailyQuota = 50,
     this.updateRequired = false,
+    this.emailVerificationRequired = true,
+    this.emailDeliveryConfigured = false,
   });
 
   String resolveDownloadUrl(TargetPlatform platform, {required bool isWeb}) {
@@ -60,6 +64,7 @@ class RemoteAppConfig {
   factory RemoteAppConfig.fromPayload(Map<String, dynamic> payload) {
     final cfg = (payload['config'] as Map<String, dynamic>?) ?? payload;
     final rawUrls = (cfg['platform_download_urls'] as Map<String, dynamic>?) ?? const {};
+    final emailVerif = (payload['email_verification'] as Map<String, dynamic>?) ?? const {};
     return RemoteAppConfig(
       maintenanceMode: cfg['maintenance_mode'] == true,
       maintenanceMsg: (cfg['maintenance_msg'] ?? '').toString(),
@@ -77,6 +82,9 @@ class RemoteAppConfig {
       rateLimitSec: (cfg['rate_limit_sec'] as num?)?.toInt() ?? 10,
       defaultDailyQuota: (cfg['default_daily_quota'] as num?)?.toInt() ?? 50,
       updateRequired: payload['update_required'] == true,
+      emailVerificationRequired:
+          emailVerif['required'] != null ? emailVerif['required'] == true : cfg['email_verification_required'] != false,
+      emailDeliveryConfigured: emailVerif['delivery_configured'] == true,
     );
   }
 }
@@ -131,6 +139,7 @@ class UserSettings {
 class UserProfile {
   final String userId;
   final String? email;
+  final bool emailVerified;
   final String displayName;
   final String role;
   final bool isBanned;
@@ -142,6 +151,7 @@ class UserProfile {
   const UserProfile({
     required this.userId,
     this.email,
+    this.emailVerified = false,
     required this.displayName,
     this.role = 'user',
     this.isBanned = false,
@@ -155,6 +165,7 @@ class UserProfile {
     return UserProfile(
       userId: (json['user_id'] ?? '').toString(),
       email: json['email']?.toString(),
+      emailVerified: json['email_verified'] == true,
       displayName: (json['display_name'] ?? 'مستخدم').toString(),
       role: (json['role'] ?? 'user').toString(),
       isBanned: json['is_banned'] == true,

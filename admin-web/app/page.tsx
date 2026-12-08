@@ -7,6 +7,7 @@ import {
   AdminUser,
   AnnouncementItem,
   AppJob,
+  EmailDeliveryStatus,
   getStoredToken,
   OverviewStats,
   RemoteConfig,
@@ -24,11 +25,13 @@ type TabId = "overview" | "remote" | "users" | "jobs" | "ml";
 export default function AdminDashboardPage() {
   const [booting, setBooting] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [setupOtpRequired, setSetupOtpRequired] = useState(false);
   const [adminUser, setAdminUser] = useState<AdminUser | null>(null);
 
   const [tab, setTab] = useState<TabId>("overview");
   const [overview, setOverview] = useState<OverviewStats | null>(null);
   const [config, setConfig] = useState<RemoteConfig | null>(null);
+  const [emailDelivery, setEmailDelivery] = useState<EmailDeliveryStatus | null>(null);
   const [ml, setMl] = useState<Record<string, unknown>>({});
   const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([]);
   const [users, setUsers] = useState<AdminUser[]>([]);
@@ -46,6 +49,7 @@ export default function AdminDashboardPage() {
     ]);
     setOverview(ov.overview);
     setConfig(ov.config);
+    setEmailDelivery(ov.email_delivery || null);
     setMl(ov.ml);
     setAnnouncements(anns.announcements);
     setUsers(us.users);
@@ -59,6 +63,7 @@ export default function AdminDashboardPage() {
         const init = await adminApi.getAppInitStatus();
         if (!active) return;
         setNeedsSetup(!init.admin_initialized);
+        setSetupOtpRequired(Boolean(init.email_verification?.required && init.email_verification?.delivery_configured));
         const tok = getStoredToken();
         if (tok && init.admin_initialized) {
           const me = await adminApi.getMe();
@@ -92,6 +97,7 @@ export default function AdminDashboardPage() {
     return (
       <AuthGate
         needsSetup={needsSetup}
+        requireSetupOtp={setupOtpRequired}
         onAuthenticated={async (u) => {
           setNeedsSetup(false);
           setAdminUser(u);
@@ -193,6 +199,7 @@ export default function AdminDashboardPage() {
           <RemoteControlTab
             config={config}
             announcements={announcements}
+            emailDelivery={emailDelivery}
             onConfigSaved={(c) => setConfig(c)}
             onAnnouncementsChanged={loadAll}
           />

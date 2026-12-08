@@ -13,7 +13,7 @@ import time
 
 from config import DOWNLOADS_DIR, QUALITY_PRESETS
 from database import db as core_db
-from downloader import download_audio_from_url
+from downloader import download_audio_from_url, get_last_download_error
 from ml_engine import ml_engine
 from processor import PrayerProcessor, _estimate_thresholds
 from storage import upload_job_file
@@ -115,11 +115,17 @@ def run_audio_job(job_id: str, input_path: str, title: str, mode: str,
 
         if source_type == "url" and source_url:
             app_store.update_job_progress(job_id, 15, "preparing", "جاري تحميل الصوت من الرابط...")
+            os.makedirs(DOWNLOADS_DIR, exist_ok=True)
             dl = download_audio_from_url(source_url, DOWNLOADS_DIR)
             if not dl or not dl.get("path"):
-                raise RuntimeError("تعذر تنزيل الصوت من الرابط. تأكد من صحة الرابط أو صلاحيته.")
+                dl_err = get_last_download_error().lower()
+                if "sign in" in dl_err or "bot" in dl_err or "cookies" in dl_err:
+                    raise RuntimeError(
+                        "حظر يوتيوب التحميل التلقائي من الخادم السحابي. يمكنك تنزيل الصوت على جهازك ورفعه كملف مباشر، أو ضبط YOUTUBE_COOKIES في الخادم."
+                    )
+                raise RuntimeError("تعذر تنزيل الصوت من الرابط. تأكد من صحة الرابط أو ارفع الملف مباشرة من جهازك.")
             local_audio = dl["path"]
-            if not title or title == "تلاوة صلاة":
+            if not title or title in ("تلاوة صلاة", "تلاوة من رابط"):
                 title = dl.get("title") or title
 
         job_now = app_store.get_job(job_id)
@@ -265,7 +271,7 @@ def record_app_feedback(job_id: str, feedback: str) -> int:
 
 
 def sync_ml_to_store():
-    """Persist retrained ML weights in Postgres (`system_kv`) when configured."""
+    """Persist retrained ML weights and collected experiences in Postgres (`system_kv`) when configured."""
     if not app_store.is_postgres:
         return
     try:
@@ -274,15 +280,48 @@ def sync_ml_to_store():
             import json
             with open(weights_path, "r", encoding="utf-8") as fh:
                 app_store.set_system_kv("ml_weights_snapshot", json.load(fh))
+        exps = core_db.get_ml_experiences(limit=1000)
+        if exps:
+            app_store.set_system_kv(
+                "ml_experiences_snapshot",
+                [
+                    {
+                        "task": e["task"],
+                        "label": int(e["label"]),
+                        "features": e["features"],
+                        "source": e.get("source", "user_feedback"),
+                        "weight": float(e.get("weight", 1.0)),
+                        "job_id": e.get("job_id", ""),
+                    }
+                    for e in reversed(exps)
+                ],
+            )
     except Exception as e:
         logger.debug(f"Could not snapshot ML weights to store: {e}")
 
 
 def restore_ml_from_store():
-    """Restore persisted Postgres ML weights on container startup if present."""
+    """Restore persisted Postgres ML weights and experiences on container startup if present."""
     if not app_store.is_postgres:
         return
     try:
+        if not core_db.get_ml_experiences(limit=1):
+            exp_snap = app_store.get_system_kv("ml_experiences_snapshot")
+            if isinstance(exp_snap, list) and exp_snap:
+                items = [
+                    (
+                        item["task"],
+                        int(item["label"]),
+                        item["features"],
+                        item.get("source", "user_feedback"),
+                        float(item.get("weight", 1.0)),
+                        item.get("job_id", ""),
+                    )
+                    for item in exp_snap
+                    if isinstance(item, dict) and item.get("task") and item.get("features")
+                ]
+                if items:
+                    core_db.add_ml_experiences(items)
         snap = app_store.get_system_kv("ml_weights_snapshot")
         if isinstance(snap, dict) and snap.get("models"):
             import json

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
 import '../core/theme.dart';
@@ -14,13 +15,18 @@ class AuthScreen extends StatefulWidget {
 
 class _AuthScreenState extends State<AuthScreen> {
   bool _isRegister = false;
+  bool _awaitingOtp = false;
   bool _showServerBox = false;
   bool _busy = false;
   String _error = '';
+  String _info = '';
+  int _resendSec = 0;
+  Timer? _resendTimer;
 
   final _nameCtrl = TextEditingController();
   final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
+  final _otpCtrl = TextEditingController();
   late final TextEditingController _serverCtrl;
 
   @override
@@ -29,9 +35,83 @@ class _AuthScreenState extends State<AuthScreen> {
     _serverCtrl = TextEditingController(text: widget.state.api.baseUrl);
   }
 
+  @override
+  void dispose() {
+    _resendTimer?.cancel();
+    _nameCtrl.dispose();
+    _emailCtrl.dispose();
+    _passCtrl.dispose();
+    _otpCtrl.dispose();
+    _serverCtrl.dispose();
+    super.dispose();
+  }
+
+  void _startResendCooldown([int sec = 45]) {
+    _resendTimer?.cancel();
+    setState(() => _resendSec = sec);
+    _resendTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      if (!mounted) {
+        t.cancel();
+        return;
+      }
+      if (_resendSec <= 1) {
+        t.cancel();
+        setState(() => _resendSec = 0);
+      } else {
+        setState(() => _resendSec -= 1);
+      }
+    });
+  }
+
+  Future<void> _sendOtp() async {
+    final name = _nameCtrl.text.trim();
+    final email = _emailCtrl.text.trim();
+    final pass = _passCtrl.text;
+    if (name.length < 2) {
+      setState(() => _error = 'يرجى إدخال اسم لا يقل عن حرفين.');
+      return;
+    }
+    if (!email.contains('@') || !email.contains('.')) {
+      setState(() => _error = 'يرجى إدخال بريد إلكتروني صحيح.');
+      return;
+    }
+    if (pass.length < 6) {
+      setState(() => _error = 'كلمة المرور يجب أن لا تقل عن 6 أحرف.');
+      return;
+    }
+
+    setState(() {
+      _error = '';
+      _info = '';
+      _busy = true;
+    });
+    try {
+      if (_showServerBox && _serverCtrl.text.trim().isNotEmpty) {
+        await widget.state.setServerUrl(_serverCtrl.text.trim());
+      }
+      final msg = await widget.state.sendEmailVerificationCode(
+        email: email,
+        purpose: 'register',
+        displayName: name,
+      );
+      if (mounted) {
+        setState(() {
+          _awaitingOtp = true;
+          _info = msg;
+        });
+        _startResendCooldown(45);
+      }
+    } catch (e) {
+      setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _submit() async {
     setState(() {
       _error = '';
+      _info = '';
       _busy = true;
     });
     try {
@@ -39,10 +119,17 @@ class _AuthScreenState extends State<AuthScreen> {
         await widget.state.setServerUrl(_serverCtrl.text.trim());
       }
       if (_isRegister) {
+        final needOtp = widget.state.remoteConfig.emailVerificationRequired;
+        if (needOtp && !_awaitingOtp) {
+          if (mounted) setState(() => _busy = false);
+          await _sendOtp();
+          return;
+        }
         await widget.state.register(
           _nameCtrl.text.trim(),
           _emailCtrl.text.trim(),
           _passCtrl.text,
+          verificationCode: _otpCtrl.text.trim(),
         );
       } else {
         await widget.state.login(_emailCtrl.text.trim(), _passCtrl.text);
@@ -145,6 +232,7 @@ class _AuthScreenState extends State<AuthScreen> {
                                       padding: const EdgeInsets.only(bottom: 12),
                                       child: TextField(
                                         controller: _nameCtrl,
+                                        enabled: !_awaitingOtp,
                                         style: const TextStyle(color: Colors.white),
                                         decoration: const InputDecoration(
                                           labelText: 'الاسم',
@@ -156,6 +244,7 @@ class _AuthScreenState extends State<AuthScreen> {
                             ),
                             TextField(
                               controller: _emailCtrl,
+                              enabled: !(_isRegister && _awaitingOtp),
                               keyboardType: TextInputType.emailAddress,
                               style: const TextStyle(color: Colors.white),
                               decoration: const InputDecoration(
@@ -164,15 +253,79 @@ class _AuthScreenState extends State<AuthScreen> {
                               ),
                             ),
                             const SizedBox(height: 12),
-                            TextField(
-                              controller: _passCtrl,
-                              obscureText: true,
-                              style: const TextStyle(color: Colors.white),
-                              decoration: const InputDecoration(
-                                labelText: 'كلمة المرور',
-                                prefixIcon: Icon(Icons.lock_outline),
+                            if (!(_isRegister && _awaitingOtp))
+                              TextField(
+                                controller: _passCtrl,
+                                obscureText: true,
+                                style: const TextStyle(color: Colors.white),
+                                decoration: const InputDecoration(
+                                  labelText: 'كلمة المرور',
+                                  prefixIcon: Icon(Icons.lock_outline),
+                                ),
                               ),
-                            ),
+                            if (_isRegister && _awaitingOtp) ...[
+                              TextField(
+                                controller: _otpCtrl,
+                                keyboardType: TextInputType.number,
+                                maxLength: 6,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: NaqaaColors.goldSoft,
+                                  fontSize: 22,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 8,
+                                ),
+                                decoration: const InputDecoration(
+                                  labelText: 'رمز التحقق المرسل لبريدك (6 أرقام)',
+                                  prefixIcon: Icon(Icons.mark_email_read_outlined),
+                                  counterText: '',
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  TextButton(
+                                    onPressed: _busy || _resendSec > 0 ? null : _sendOtp,
+                                    child: Text(
+                                      _resendSec > 0
+                                          ? 'إعادة الإرسال بعد $_resendSec ث'
+                                          : 'إعادة إرسال الرمز',
+                                      style: const TextStyle(fontSize: 12, color: NaqaaColors.goldSoft),
+                                    ),
+                                  ),
+                                  TextButton(
+                                    onPressed: _busy
+                                        ? null
+                                        : () => setState(() {
+                                              _awaitingOtp = false;
+                                              _otpCtrl.clear();
+                                              _error = '';
+                                              _info = '';
+                                            }),
+                                    child: const Text(
+                                      'تغيير البريد',
+                                      style: TextStyle(fontSize: 12, color: NaqaaColors.textMutedDark),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                            if (_info.isNotEmpty) ...[
+                              const SizedBox(height: 10),
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: NaqaaColors.emerald.withValues(alpha: 0.22),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Text(
+                                  _info,
+                                  style: const TextStyle(color: Color(0xFFBDF5DB), fontSize: 12),
+                                ),
+                              ),
+                            ],
                             if (_error.isNotEmpty) ...[
                               const SizedBox(height: 12),
                               Container(
@@ -204,7 +357,13 @@ class _AuthScreenState extends State<AuthScreen> {
                                   child: Text(
                                     _busy
                                         ? 'جاري الاتصال...'
-                                        : (_isRegister ? 'إنشاء الحساب' : 'تسجيل الدخول'),
+                                        : _isRegister
+                                            ? (_awaitingOtp
+                                                ? 'تأكيد الرمز وإنشاء الحساب'
+                                                : (widget.state.remoteConfig.emailVerificationRequired
+                                                    ? 'إرسال رمز التحقق للبريد'
+                                                    : 'إنشاء الحساب'))
+                                            : 'تسجيل الدخول',
                                     style: const TextStyle(
                                       fontWeight: FontWeight.w800,
                                       fontSize: 15,
@@ -218,7 +377,10 @@ class _AuthScreenState extends State<AuthScreen> {
                             TextButton(
                               onPressed: () => setState(() {
                                 _isRegister = !_isRegister;
+                                _awaitingOtp = false;
+                                _otpCtrl.clear();
                                 _error = '';
+                                _info = '';
                               }),
                               child: Text(
                                 _isRegister

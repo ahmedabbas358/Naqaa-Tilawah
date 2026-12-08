@@ -172,10 +172,14 @@ class _ProcessingScreenState extends State<ProcessingScreen> {
                       ),
                     ),
                     onPressed: () async {
-                      await widget.state.cancelActiveJob();
+                      if (job?.status == 'failed' || job?.status == 'completed') {
+                        widget.state.clearActiveJob();
+                      } else {
+                        await widget.state.cancelActiveJob();
+                      }
                       widget.onCancel();
                     },
-                    child: Text(job?.status == 'failed' ? 'إغلاق' : 'إلغاء المعالجة'),
+                    child: Text(job?.status == 'failed' ? 'إغلاق والعودة' : 'إلغاء المعالجة'),
                   ),
                 ),
               ],

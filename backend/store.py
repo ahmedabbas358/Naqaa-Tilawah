@@ -6,14 +6,18 @@ Supports:
   - Local SQLite (`BACKEND_DB_PATH` — zero-setup local execution)
 """
 
+import hashlib
+import hmac
 import json
 import os
+import secrets
 import sqlite3
 import threading
 import time
 import uuid
 from typing import Any, Optional
 
+from auth import _JWT_SECRET
 from config import DEFAULT_SETTINGS, SETTINGS_DIR
 
 DEFAULT_APP_DB_PATH = os.getenv(
@@ -37,6 +41,7 @@ DEFAULT_REMOTE_CONFIG = {
     "rate_limit_sec": 10,
     "default_daily_quota": 50,
     "guest_enabled": True,
+    "email_verification_required": True,
 }
 
 
@@ -128,6 +133,8 @@ class AppControlStore:
             CREATE TABLE IF NOT EXISTS app_users (
                 user_id TEXT PRIMARY KEY,
                 email TEXT UNIQUE DEFAULT NULL,
+                email_verified INTEGER DEFAULT 0,
+                email_verified_at DOUBLE PRECISION DEFAULT NULL,
                 password_hash TEXT DEFAULT '',
                 display_name TEXT DEFAULT '',
                 role TEXT DEFAULT 'user',
@@ -140,6 +147,19 @@ class AppControlStore:
                 total_audio_sec DOUBLE PRECISION DEFAULT 0.0,
                 created_at DOUBLE PRECISION NOT NULL,
                 last_seen DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS app_email_verifications (
+                verification_id TEXT PRIMARY KEY,
+                email TEXT NOT NULL,
+                purpose TEXT NOT NULL,
+                code_hash TEXT NOT NULL,
+                attempts INTEGER DEFAULT 0,
+                max_attempts INTEGER DEFAULT 5,
+                expires_at DOUBLE PRECISION NOT NULL,
+                consumed_at DOUBLE PRECISION DEFAULT NULL,
+                created_at DOUBLE PRECISION NOT NULL
             )
             """,
             """
@@ -195,9 +215,22 @@ class AppControlStore:
             """,
             "CREATE INDEX IF NOT EXISTS idx_app_jobs_user ON app_jobs(user_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_app_jobs_created ON app_jobs(created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_email_verif_lookup ON app_email_verifications(email, purpose, created_at DESC)",
         ]
         for stmt in ddl_statements:
             self._exec(stmt)
+        self._ensure_user_email_columns()
+
+    def _ensure_user_email_columns(self):
+        if self.is_postgres:
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS email_verified INTEGER DEFAULT 0")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS email_verified_at DOUBLE PRECISION DEFAULT NULL")
+        else:
+            cols = {r["name"] for r in self._fetchall("PRAGMA table_info(app_users)")}
+            if "email_verified" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN email_verified INTEGER DEFAULT 0")
+            if "email_verified_at" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN email_verified_at DOUBLE PRECISION DEFAULT NULL")
 
     def _seed_defaults(self):
         now = time.time()
@@ -270,6 +303,7 @@ class AppControlStore:
         d.pop("password_hash", None)
         d["settings"] = {**DEFAULT_SETTINGS, **_safe_json_loads(d.pop("settings_json", "{}"), {})}
         d["is_banned"] = bool(d.get("is_banned", 0))
+        d["email_verified"] = bool(d.get("email_verified", 0))
         return d
 
     def count_admins(self) -> int:
@@ -277,19 +311,24 @@ class AppControlStore:
         return int(row["c"]) if row else 0
 
     def create_user(self, display_name: str, email: Optional[str] = None,
-                    password_hash: str = "", role: str = "user") -> dict:
+                    password_hash: str = "", role: str = "user",
+                    email_verified: bool = False) -> dict:
         now = time.time()
         uid = uuid.uuid4().hex[:16]
         norm_email = email.strip().lower() if email else None
+        ev_int = 1 if email_verified else 0
+        ev_at = now if email_verified else None
         self._exec(
             """
             INSERT INTO app_users
-            (user_id, email, password_hash, display_name, role, settings_json, created_at, last_seen)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (user_id, email, email_verified, email_verified_at, password_hash, display_name, role, settings_json, created_at, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 uid,
                 norm_email,
+                ev_int,
+                ev_at,
                 password_hash,
                 display_name.strip() or "مستخدم نقاء",
                 role,
@@ -299,6 +338,111 @@ class AppControlStore:
             ),
         )
         return self.get_user(uid)
+
+    def mark_email_verified(self, user_id: str) -> Optional[dict]:
+        now = time.time()
+        self._exec(
+            "UPDATE app_users SET email_verified=1, email_verified_at=? WHERE user_id=?",
+            (now, user_id),
+        )
+        return self.get_user(user_id)
+
+    @staticmethod
+    def _hash_email_otp(email: str, purpose: str, code: str) -> str:
+        msg = f"{email.strip().lower()}:{purpose.strip()}:{code.strip()}".encode("utf-8")
+        return hmac.new(_JWT_SECRET, msg, hashlib.sha256).hexdigest()
+
+    def create_email_otp(self, email: str, purpose: str = "register",
+                         ttl_sec: int = 600, cooldown_sec: int = 45) -> tuple[Optional[str], str]:
+        """Issue a cryptographic 6-digit email OTP with resend throttling. Returns (code, error_msg)."""
+        norm = email.strip().lower()
+        now = time.time()
+        recent = self._fetchone(
+            """
+            SELECT created_at FROM app_email_verifications
+            WHERE email=? AND purpose=? AND consumed_at IS NULL
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (norm, purpose),
+        )
+        if recent and (now - float(recent["created_at"])) < cooldown_sec:
+            wait = max(1, int(cooldown_sec - (now - float(recent["created_at"]))))
+            return None, f"يرجى الانتظار {wait} ثانية قبل إعادة إرسال الرمز."
+
+        window_row = self._fetchone(
+            """
+            SELECT COUNT(*) AS c FROM app_email_verifications
+            WHERE email=? AND purpose=? AND created_at>=?
+            """,
+            (norm, purpose, now - 900),
+        )
+        if window_row and int(window_row["c"]) >= 5:
+            return None, "تم تجاوز الحد الأقصى لمحاولات إرسال الرمز؛ حاول بعد 15 دقيقة."
+
+        # Invalidate any older unconsumed codes for this email/purpose cleanly
+        self._exec(
+            "UPDATE app_email_verifications SET consumed_at=? WHERE email=? AND purpose=? AND consumed_at IS NULL",
+            (now, norm, purpose),
+        )
+        code = f"{secrets.randbelow(1000000):06d}"
+        vid = uuid.uuid4().hex[:16]
+        self._exec(
+            """
+            INSERT INTO app_email_verifications
+            (verification_id, email, purpose, code_hash, attempts, max_attempts, expires_at, created_at)
+            VALUES (?, ?, ?, ?, 0, 5, ?, ?)
+            """,
+            (vid, norm, purpose, self._hash_email_otp(norm, purpose, code), now + ttl_sec, now),
+        )
+        return code, ""
+
+    def verify_email_otp(self, email: str, purpose: str, code: str) -> tuple[bool, str]:
+        """Verify and consume a 6-digit OTP code securely."""
+        norm = email.strip().lower()
+        clean_code = (code or "").strip()
+        if not clean_code or len(clean_code) != 6 or not clean_code.isdigit():
+            return False, "يرجى إدخال رمز التحقق المكون من 6 أرقام."
+
+        row = self._fetchone(
+            """
+            SELECT * FROM app_email_verifications
+            WHERE email=? AND purpose=? AND consumed_at IS NULL
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (norm, purpose),
+        )
+        now = time.time()
+        if not row:
+            return False, "لا يوجد رمز تحقق نشط؛ اطلب إرسال رمز جديد."
+        if now > float(row["expires_at"]):
+            self._exec("UPDATE app_email_verifications SET consumed_at=? WHERE verification_id=?", (now, row["verification_id"]))
+            return False, "انتهت صلاحية رمز التحقق؛ اطلب رمزاً جديداً."
+
+        expected = self._hash_email_otp(norm, purpose, clean_code)
+        if not hmac.compare_digest(expected, row["code_hash"]):
+            attempts = int(row.get("attempts", 0)) + 1
+            max_att = int(row.get("max_attempts", 5))
+            if attempts >= max_att:
+                self._exec(
+                    "UPDATE app_email_verifications SET attempts=?, consumed_at=? WHERE verification_id=?",
+                    (attempts, now, row["verification_id"]),
+                )
+                return False, "تم استنفاد محاولات الرمز؛ اطلب رمزاً جديداً."
+            self._exec(
+                "UPDATE app_email_verifications SET attempts=? WHERE verification_id=?",
+                (attempts, row["verification_id"]),
+            )
+            return False, f"رمز التحقق غير صحيح (المتبقي {max_att - attempts} محاولات)."
+
+        self._exec("UPDATE app_email_verifications SET consumed_at=? WHERE verification_id=?", (now, row["verification_id"]))
+        return True, ""
+
+    def invalidate_email_otp(self, email: str, purpose: str):
+        now = time.time()
+        self._exec(
+            "DELETE FROM app_email_verifications WHERE email=? AND purpose=? AND consumed_at IS NULL AND created_at>=?",
+            (email.strip().lower(), purpose, now - 60),
+        )
 
     def get_user_with_secret_by_email(self, email: str) -> Optional[dict]:
         return self._fetchone("SELECT * FROM app_users WHERE email=?", (email.strip().lower(),))
@@ -449,7 +593,11 @@ class AppControlStore:
 
     def cancel_job(self, job_id: str):
         self._exec(
-            "UPDATE app_jobs SET status='canceled', stage='canceled', stage_msg='تم إلغاء المعالجة', completed_at=? WHERE job_id=?",
+            """
+            UPDATE app_jobs
+            SET status='canceled', stage='canceled', stage_msg='تم إلغاء المعالجة', completed_at=?
+            WHERE job_id=? AND status IN ('queued', 'processing')
+            """,
             (time.time(), job_id),
         )
 

@@ -1,23 +1,26 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { DownloadCloud, ExternalLink, Megaphone, Power, RefreshCw, Save, Smartphone, Trash2 } from "lucide-react";
-import { adminApi, AnnouncementItem, RemoteConfig } from "@/lib/api";
+import { DownloadCloud, ExternalLink, MailCheck, Megaphone, Power, RefreshCw, Save, Smartphone, Trash2 } from "lucide-react";
+import { adminApi, AnnouncementItem, EmailDeliveryStatus, RemoteConfig } from "@/lib/api";
 
 export default function RemoteControlTab({
   config,
   announcements,
+  emailDelivery,
   onConfigSaved,
   onAnnouncementsChanged,
 }: {
   config: RemoteConfig;
   announcements: AnnouncementItem[];
+  emailDelivery?: EmailDeliveryStatus | null;
   onConfigSaved: (cfg: RemoteConfig) => void;
   onAnnouncementsChanged: () => void;
 }) {
   const [draft, setDraft] = useState<RemoteConfig>(config);
   const [saving, setSaving] = useState(false);
   const [syncingGh, setSyncingGh] = useState(false);
+  const [testingEmail, setTestingEmail] = useState(false);
   const [forceSyncMin, setForceSyncMin] = useState(false);
   const [savedBanner, setSavedBanner] = useState("");
   const [errorBanner, setErrorBanner] = useState("");
@@ -64,6 +67,20 @@ export default function RemoteControlTab({
       setErrorBanner(err instanceof Error ? err.message : "تعذر جلب الإصدار من GitHub.");
     } finally {
       setSyncingGh(false);
+    }
+  }
+
+  async function sendTestEmail() {
+    setTestingEmail(true);
+    setSavedBanner("");
+    setErrorBanner("");
+    try {
+      const res = await adminApi.testAdminEmail("");
+      setSavedBanner(`تم إرسال رسالة التحقق التجريبية بنجاح إلى ${res.to_email} عبر ${res.provider}.`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "تعذر إرسال البريد التجريبي.");
+    } finally {
+      setTestingEmail(false);
     }
   }
 
@@ -240,12 +257,13 @@ export default function RemoteControlTab({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
           {[
             { key: "allow_youtube", label: "استيراد يوتيوب والروابط" },
             { key: "ml_enabled", label: "محرك التعلم الآلي ML" },
             { key: "allow_ai", label: "التسمية الذكية AI" },
             { key: "guest_enabled", label: "السماح بدخول الزوار" },
+            { key: "email_verification_required", label: "التحقق الحقيقي للبريد (OTP)" },
           ].map((item) => (
             <label
               key={item.key}
@@ -260,6 +278,28 @@ export default function RemoteControlTab({
               />
             </label>
           ))}
+        </div>
+
+        <div className="rounded-xl bg-[#072017] p-4 border border-[#1ca675]/25 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="text-sm font-bold text-[#f6f3ea] flex items-center gap-2">
+              <MailCheck className="w-4 h-4 text-[#d4af37]" />
+              خدمة إرسال رموز التحقق عبر البريد الإلكتروني
+            </div>
+            <div className="text-xs text-[#9ec4b2]">
+              {emailDelivery?.configured
+                ? `مفعلة (${emailDelivery.provider.toUpperCase()} · ${emailDelivery.sender})`
+                : "غير مفعلة بعد — أضف RESEND_API_KEY أو إعدادات SMTP (SMTP_USER + SMTP_PASS) في Vercel Env Vars."}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={sendTestEmail}
+            disabled={testingEmail}
+            className="rounded-xl bg-[#0b3828] border border-[#1ca675]/45 px-3.5 py-2 text-xs font-bold text-[#e6f0eb] hover:bg-[#104934] disabled:opacity-50"
+          >
+            {testingEmail ? "جاري الإرسال..." : "اختبار إرسال بريد لحسابي"}
+          </button>
         </div>
 
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">

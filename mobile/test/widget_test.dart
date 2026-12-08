@@ -201,4 +201,34 @@ void main() {
     expect(find.byType(NavigationRail), findsOneWidget);
     expect(find.byType(NavigationBar), findsNothing);
   });
+
+  testWidgets('Registration enables Email OTP flow and Settings shows unverified badge',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
+    final state = NaqaaAppState();
+    await state.init(skipRemoteFetch: true);
+    state.updateRemoteConfig(
+      const RemoteAppConfig(emailVerificationRequired: true),
+    );
+
+    await tester.pumpWidget(NaqaaTilawahApp(state: state));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('جديد هنا؟ إنشاء حساب مجاني'));
+    await tester.pumpAndSettle();
+    expect(find.text('إرسال رمز التحقق للبريد'), findsOneWidget);
+
+    state.user = const UserProfile(
+      userId: 'u_unverified',
+      email: 'qari@gmail.com',
+      emailVerified: false,
+      displayName: 'قارئ غير موثق',
+    );
+    state.updateRemoteConfig(const RemoteAppConfig());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('الإعدادات'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('البريد غير موثّق'), findsOneWidget);
+  });
 }

@@ -49,12 +49,18 @@ class _ResultsScreenState extends State<ResultsScreen> {
     }
   }
 
-  Future<void> _copyDownloadLink(OutputAudioFile file) async {
-    final url = widget.state.api.resolveAudioUrl(file);
-    await Clipboard.setData(ClipboardData(text: '$url?download=true'));
+  Future<void> _downloadResultFile(OutputAudioFile file) async {
+    final url = widget.state.api.resolveDownloadUrl(file);
+    final launched = await widget.state.openExternalUrl(url);
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('تم نسخ رابط التحميل المباشر لـ ${file.filename}')),
+        SnackBar(
+          content: Text(
+            launched
+                ? 'بدأ فتح وتحميل ${file.filename}'
+                : 'تم نسخ رابط التحميل المباشر لـ ${file.filename}',
+          ),
+        ),
       );
     }
   }
@@ -252,7 +258,7 @@ class _ResultsScreenState extends State<ResultsScreen> {
                           if (primaryFile != null)
                             Expanded(
                               child: OutlinedButton.icon(
-                                onPressed: () => _copyDownloadLink(primaryFile),
+                                onPressed: () => _downloadResultFile(primaryFile),
                                 icon: const Icon(Icons.download_rounded, size: 18),
                                 label: const Text('تحميل النتائج'),
                               ),
@@ -301,7 +307,7 @@ class _ResultsScreenState extends State<ResultsScreen> {
                           '${f.durationSec.toStringAsFixed(1)} ث · ${(f.sizeBytes / 1048576).toStringAsFixed(2)} MB'),
                       trailing: IconButton(
                         icon: const Icon(Icons.download_rounded, color: NaqaaColors.gold),
-                        onPressed: () => _copyDownloadLink(f),
+                        onPressed: () => _downloadResultFile(f),
                       ),
                       onTap: () => widget.onPlayFile(f),
                     ),

@@ -95,8 +95,19 @@ export default function UsersTab({
               <tr key={u.user_id} className="hover:bg-[#103629]/35">
                 <td className="p-3.5">
                   <div className="font-bold text-[#f6f3ea]">{u.display_name}</div>
-                  <div className="text-[11px] text-[#7da793]" dir="ltr">
-                    {u.email || u.user_id}
+                  <div className="text-[11px] text-[#7da793] flex items-center gap-1.5" dir="ltr">
+                    <span>{u.email || u.user_id}</span>
+                    {u.email && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                          u.email_verified
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "bg-amber-500/20 text-amber-300"
+                        }`}
+                      >
+                        {u.email_verified ? "موثّق ✓" : "غير موثّق"}
+                      </span>
+                    )}
                   </div>
                 </td>
                 <td className="p-3.5">

@@ -1,6 +1,7 @@
 export interface AdminUser {
   user_id: string;
   email: string | null;
+  email_verified?: boolean;
   display_name: string;
   role: "guest" | "user" | "vip" | "admin";
   is_banned: boolean;
@@ -11,6 +12,12 @@ export interface AdminUser {
   total_audio_sec: number;
   created_at: number;
   last_seen: number;
+}
+
+export interface EmailDeliveryStatus {
+  configured: boolean;
+  provider: "resend" | "smtp" | "none";
+  sender: string;
 }
 
 export interface RemoteConfig {
@@ -30,6 +37,7 @@ export interface RemoteConfig {
   rate_limit_sec: number;
   default_daily_quota: number;
   guest_enabled: boolean;
+  email_verification_required?: boolean;
 }
 
 export interface AnnouncementItem {
@@ -117,9 +125,31 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const adminApi = {
   getAppInitStatus: () =>
-    req<{ admin_initialized: boolean; config: RemoteConfig }>("/api/v1/app-config"),
+    req<{
+      admin_initialized: boolean;
+      config: RemoteConfig;
+      email_verification?: { required: boolean; delivery_configured: boolean; provider: string };
+    }>("/api/v1/app-config"),
 
-  adminSetup: (body: { display_name: string; email: string; password: string; setup_token?: string }) =>
+  sendEmailCode: (body: { email: string; purpose: string; display_name?: string }) =>
+    req<{ ok: boolean; email: string; message: string }>("/api/v1/auth/email/send-code", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  verifyCurrentEmail: (verification_code: string) =>
+    req<{ ok: boolean; user: AdminUser }>("/api/v1/auth/email/verify", {
+      method: "POST",
+      body: JSON.stringify({ verification_code }),
+    }),
+
+  adminSetup: (body: {
+    display_name: string;
+    email: string;
+    password: string;
+    setup_token?: string;
+    verification_code?: string;
+  }) =>
     req<{ access_token: string; user: AdminUser }>("/api/v1/auth/admin-setup", {
       method: "POST",
       body: JSON.stringify(body),
@@ -134,9 +164,18 @@ export const adminApi = {
   getMe: () => req<{ user: AdminUser }>("/api/v1/auth/me"),
 
   getOverview: () =>
-    req<{ overview: OverviewStats; ml: Record<string, unknown>; config: RemoteConfig }>(
-      "/api/v1/admin/overview"
-    ),
+    req<{
+      overview: OverviewStats;
+      ml: Record<string, unknown>;
+      config: RemoteConfig;
+      email_delivery?: EmailDeliveryStatus;
+    }>("/api/v1/admin/overview"),
+
+  testAdminEmail: (to_email = "") =>
+    req<{ ok: boolean; to_email: string; provider: string }>("/api/v1/admin/email/test", {
+      method: "POST",
+      body: JSON.stringify({ to_email }),
+    }),
 
   updateConfig: (updates: Partial<RemoteConfig>) =>
     req<{ config: RemoteConfig }>("/api/v1/admin/config", {

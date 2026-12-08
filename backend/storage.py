@@ -6,6 +6,8 @@ import logging
 import os
 import shutil
 from typing import Optional
+from urllib.parse import quote
+import uuid
 
 import requests
 
@@ -21,6 +23,52 @@ def has_vercel_blob() -> bool:
     return bool(os.getenv("BLOB_READ_WRITE_TOKEN", "").strip())
 
 
+def upload_bytes_blob(pathname: str, data: bytes, content_type: str = "application/octet-stream") -> str:
+    """Upload raw bytes to Vercel Blob when configured; returns CDN URL or empty string."""
+    blob_token = os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()
+    if not blob_token or not data:
+        return ""
+    safe_path = "/".join(quote(part, safe="-._~()") for part in pathname.strip("/").split("/"))
+    try:
+        resp = requests.put(
+            f"https://blob.vercel-storage.com/{safe_path}",
+            headers={
+                "Authorization": f"Bearer {blob_token}",
+                "x-api-version": "7",
+                "content-type": content_type,
+            },
+            data=data,
+            timeout=180,
+        )
+        if resp.ok:
+            return str(resp.json().get("url", "") or "")
+        logger.warning(f"Vercel Blob upload failed ({resp.status_code}): {resp.text[:200]}")
+    except Exception as e:
+        logger.warning(f"Vercel Blob upload error: {e}")
+    return ""
+
+
+def delete_blob_urls(urls: list):
+    """Best-effort cleanup of Vercel Blob objects by URL."""
+    blob_token = os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()
+    clean_urls = [str(u) for u in (urls or []) if u]
+    if not blob_token or not clean_urls:
+        return
+    try:
+        requests.post(
+            "https://blob.vercel-storage.com/delete",
+            headers={
+                "Authorization": f"Bearer {blob_token}",
+                "x-api-version": "7",
+                "content-type": "application/json",
+            },
+            json={"urls": clean_urls},
+            timeout=30,
+        )
+    except Exception:
+        pass
+
+
 def upload_job_file(job_id: str, local_path: str, filename: str) -> dict:
     """
     Persist a processed audio file either to Vercel Blob (when configured)
@@ -32,7 +80,9 @@ def upload_job_file(job_id: str, local_path: str, filename: str) -> dict:
 
     if blob_token and os.path.exists(local_path):
         try:
-            pathname = f"naqaa-jobs/{job_id}/{filename}"
+            ext = os.path.splitext(filename)[1].lower() or ".mp3"
+            # Always use ASCII Blob key so CDN URLs work universally while preserving Arabic display filename
+            pathname = f"naqaa-jobs/{job_id}/audio_{uuid.uuid4().hex[:8]}{ext}"
             with open(local_path, "rb") as fh:
                 resp = requests.put(
                     f"https://blob.vercel-storage.com/{pathname}",
@@ -52,7 +102,7 @@ def upload_job_file(job_id: str, local_path: str, filename: str) -> dict:
                         "filename": filename,
                         "size_bytes": size_bytes,
                         "blob_url": blob_url,
-                        "stream_path": f"/api/v1/files/{job_id}/{filename}",
+                        "stream_path": f"/api/v1/files/{job_id}/{quote(filename, safe='')}",
                     }
             else:
                 logger.warning(f"Vercel Blob upload failed ({resp.status_code}): {resp.text[:200]}")
@@ -68,7 +118,7 @@ def upload_job_file(job_id: str, local_path: str, filename: str) -> dict:
         "filename": filename,
         "size_bytes": size_bytes,
         "blob_url": "",
-        "stream_path": f"/api/v1/files/{job_id}/{filename}",
+        "stream_path": f"/api/v1/files/{job_id}/{quote(filename, safe='')}",
     }
 
 
@@ -85,19 +135,5 @@ def delete_job_files(job_id: str, output_files: list):
     if os.path.isdir(job_dir):
         shutil.rmtree(job_dir, ignore_errors=True)
 
-    blob_token = os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()
     urls = [f.get("blob_url") for f in (output_files or []) if f.get("blob_url")]
-    if blob_token and urls:
-        try:
-            requests.post(
-                "https://blob.vercel-storage.com/delete",
-                headers={
-                    "Authorization": f"Bearer {blob_token}",
-                    "x-api-version": "7",
-                    "content-type": "application/json",
-                },
-                json={"urls": urls},
-                timeout=30,
-            )
-        except Exception:
-            pass
+    delete_blob_urls(urls)

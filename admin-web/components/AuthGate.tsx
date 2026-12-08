@@ -6,24 +6,45 @@ import { adminApi, setStoredToken, AdminUser } from "@/lib/api";
 
 interface AuthGateProps {
   needsSetup: boolean;
+  requireSetupOtp?: boolean;
   onAuthenticated: (user: AdminUser) => void;
 }
 
-export default function AuthGate({ needsSetup, onAuthenticated }: AuthGateProps) {
+export default function AuthGate({ needsSetup, requireSetupOtp = false, onAuthenticated }: AuthGateProps) {
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [setupToken, setSetupToken] = useState("");
+  const [verificationCode, setVerificationCode] = useState("");
+  const [otpSent, setOtpSent] = useState(false);
+  const [infoMsg, setInfoMsg] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError("");
+    setInfoMsg("");
     setLoading(true);
     try {
+      if (needsSetup && requireSetupOtp && !otpSent) {
+        const res = await adminApi.sendEmailCode({
+          email,
+          purpose: "admin_setup",
+          display_name: displayName,
+        });
+        setOtpSent(true);
+        setInfoMsg(res.message);
+        return;
+      }
       const res = needsSetup
-        ? await adminApi.adminSetup({ display_name: displayName, email, password, setup_token: setupToken })
+        ? await adminApi.adminSetup({
+            display_name: displayName,
+            email,
+            password,
+            setup_token: setupToken,
+            verification_code: verificationCode,
+          })
         : await adminApi.login(email, password);
       if (res.user.role !== "admin") {
         throw new Error("هذا الحساب لا يملك صلاحيات الإدارة.");
@@ -114,6 +135,28 @@ export default function AuthGate({ needsSetup, onAuthenticated }: AuthGateProps)
             </div>
           )}
 
+          {needsSetup && otpSent && (
+            <div>
+              <label className="block text-xs text-[#a6c9b8] mb-1.5">رمز التحقق المرسل للبريد (6 أرقام)</label>
+              <input
+                type="text"
+                required
+                maxLength={6}
+                value={verificationCode}
+                onChange={(e) => setVerificationCode(e.target.value)}
+                placeholder="123456"
+                className="w-full rounded-xl bg-[#072017] border border-[#1ca675]/35 px-4 py-2.5 text-center tracking-widest text-sm text-[#e7ca6b] font-bold focus:outline-none focus:border-[#d4af37]"
+                dir="ltr"
+              />
+            </div>
+          )}
+
+          {infoMsg && (
+            <div className="rounded-xl bg-emerald-500/15 border border-emerald-400/40 px-4 py-2.5 text-xs text-emerald-200">
+              {infoMsg}
+            </div>
+          )}
+
           {error && (
             <div className="rounded-xl bg-red-500/15 border border-red-400/40 px-4 py-2.5 text-xs text-red-200">
               {error}
@@ -126,7 +169,13 @@ export default function AuthGate({ needsSetup, onAuthenticated }: AuthGateProps)
             className="w-full rounded-xl bg-gradient-to-l from-[#1ca675] to-[#12704e] hover:brightness-110 transition text-white font-semibold py-3 text-sm flex items-center justify-center gap-2 disabled:opacity-50"
           >
             <Lock className="w-4 h-4" />
-            {loading ? "جاري التحقق..." : needsSetup ? "إنشاء حساب الإدارة والبدء" : "دخول إلى لوحة التحكم"}
+            {loading
+              ? "جاري التحقق..."
+              : needsSetup
+              ? requireSetupOtp && !otpSent
+                ? "إرسال رمز التحقق لبريد الإدارة"
+                : "إنشاء حساب الإدارة والبدء"
+              : "دخول إلى لوحة التحكم"}
           </button>
         </form>
       </div>

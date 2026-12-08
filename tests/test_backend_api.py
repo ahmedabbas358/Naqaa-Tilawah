@@ -16,6 +16,7 @@ os.environ["DOWNLOADS_DIR"] = os.path.join(_TMP, "downloads")
 os.environ["OUTPUT_DIR"] = os.path.join(_TMP, "output")
 os.environ["SETTINGS_DIR"] = os.path.join(_TMP, "settings")
 os.environ["JWT_SECRET"] = "test-only-ephemeral-signing-key"
+os.environ["NAQAA_SKIP_DNS_MX"] = "1"
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BACKEND_DIR = os.path.join(ROOT_DIR, "backend")
@@ -84,10 +85,17 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.json()["ok"])
 
-        # First-time admin bootstrap works once, then locks
+        # First-time admin bootstrap works once with valid real email domain, then locks
+        r_bad_mail = self.client.post("/api/v1/auth/admin-setup", json={
+            "display_name": "Admin Bad",
+            "email": "admin@mailinator.com",
+            "password": "StrongTestPassword!1",
+        })
+        self.assertEqual(r_bad_mail.status_code, 400)
+
         r2 = self.client.post("/api/v1/auth/admin-setup", json={
             "display_name": "Admin Owner",
-            "email": "admin@naqaa.test",
+            "email": "admin@naqaa-verify.org",
             "password": "StrongTestPassword!1",
         })
         self.assertEqual(r2.status_code, 200)
@@ -96,19 +104,57 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
 
         r3 = self.client.post("/api/v1/auth/admin-setup", json={
             "display_name": "Rogue",
-            "email": "rogue@naqaa.test",
+            "email": "rogue@naqaa-verify.org",
             "password": "AnotherPassword!2",
         })
         self.assertEqual(r3.status_code, 403)
 
     def test_02_user_register_admin_gates_ban_and_announcements(self):
-        # Register regular user
-        r = self.client.post("/api/v1/auth/register", json={
-            "display_name": "قارئ اختباري",
-            "email": "reader@naqaa.test",
+        from unittest.mock import patch
+
+        # Reject fake/disposable email and unconfigured delivery before OTP setup
+        r_fake = self.client.post("/api/v1/auth/register", json={
+            "display_name": "قارئ وهمي",
+            "email": "fake@mailinator.com",
             "password": "UserPass1234",
         })
-        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r_fake.status_code, 400)
+
+        sent_codes = {}
+
+        def _capture_send(to_email, code, display_name="", purpose="register"):
+            sent_codes[(to_email, purpose)] = code
+            return True, ""
+
+        with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_key_ephemeral"}), \
+             patch("main.send_verification_email", side_effect=_capture_send):
+            r_otp = self.client.post("/api/v1/auth/email/send-code", json={
+                "email": "reader@naqaa-verify.org",
+                "purpose": "register",
+                "display_name": "قارئ اختباري",
+            })
+            self.assertEqual(r_otp.status_code, 200)
+            otp_code = sent_codes[("reader@naqaa-verify.org", "register")]
+
+            # Reject missing or bad OTP code
+            r_wrong = self.client.post("/api/v1/auth/register", json={
+                "display_name": "قارئ اختباري",
+                "email": "reader@naqaa-verify.org",
+                "password": "UserPass1234",
+                "verification_code": "000000" if otp_code != "000000" else "111111",
+            })
+            self.assertEqual(r_wrong.status_code, 400)
+
+            # Register regular user with verified OTP
+            r = self.client.post("/api/v1/auth/register", json={
+                "display_name": "قارئ اختباري",
+                "email": "reader@naqaa-verify.org",
+                "password": "UserPass1234",
+                "verification_code": otp_code,
+            })
+
+        self.assertEqual(r.status_code, 200, msg=r.text)
+        self.assertTrue(r.json()["user"]["email_verified"])
         user_token = r.json()["access_token"]
         user_id = r.json()["user"]["user_id"]
         self.__class__.user_token = user_token
@@ -283,6 +329,121 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         app_cfg_after = self.client.get("/api/v1/app-config?app_version=1.2.0").json()
         self.assertTrue(app_cfg_after["update_required"])
         self.assertEqual(app_cfg_after["config"]["platform_download_urls"]["windows"], "https://example.com/win.zip")
+
+    def test_05_email_mx_validation_otp_security_and_verify_account(self):
+        from unittest.mock import MagicMock, patch
+        import emailer
+        from store import app_store
+
+        # Verify real DNS MX check rejects NXDOMAIN when NAQAA_SKIP_DNS_MX is disabled
+        nx_resp = MagicMock()
+        nx_resp.status_code = 200
+        nx_resp.json.return_value = {"Status": 3, "Answer": []}
+
+        mx_resp = MagicMock()
+        mx_resp.status_code = 200
+        mx_resp.json.return_value = {"Status": 0, "Answer": [{"type": 15, "data": "10 mx1.gmail.com."}]}
+
+        with patch.dict(os.environ, {"NAQAA_SKIP_DNS_MX": "0"}):
+            with patch("emailer.requests.get", return_value=nx_resp):
+                ok_bad, _, err_bad = emailer.validate_real_email("user@nonexistent-domain-xyz123.com", check_mx=True)
+                self.assertFalse(ok_bad)
+                self.assertIn("غير موجود", err_bad)
+
+            with patch("emailer.requests.get", return_value=mx_resp):
+                ok_good, clean_good, _ = emailer.validate_real_email("User@Gmail.com", check_mx=True)
+                self.assertTrue(ok_good)
+                self.assertEqual(clean_good, "user@gmail.com")
+
+        # Verify legacy admin account created during bootstrap can verify email cleanly via OTP
+        sent = {}
+        with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_key_ephemeral"}), \
+             patch("main.send_verification_email", side_effect=lambda to, c, **kw: (sent.update({to: c}) or True, "")):
+            r_send = self.client.post("/api/v1/auth/email/send-code", json={
+                "email": "admin@naqaa-verify.org",
+                "purpose": "verify_account",
+            })
+            self.assertEqual(r_send.status_code, 200)
+            adm_h = {"Authorization": f"Bearer {self.admin_token}"}
+            r_ver = self.client.post("/api/v1/auth/email/verify", headers=adm_h, json={
+                "verification_code": sent["admin@naqaa-verify.org"],
+            })
+            self.assertEqual(r_ver.status_code, 200)
+            self.assertTrue(r_ver.json()["user"]["email_verified"])
+
+        # Rate cooldown check (429 within 45s)
+        code1, err1 = app_store.create_email_otp("cooldown@naqaa-verify.org", purpose="register")
+        self.assertIsNotNone(code1)
+        code2, err2 = app_store.create_email_otp("cooldown@naqaa-verify.org", purpose="register")
+        self.assertIsNone(code2)
+        self.assertIn("الانتظار", err2)
+
+    def test_06_chunked_upload_utf8_download_url_arg_and_failed_guard(self):
+        from unittest.mock import patch
+        import downloader
+        from store import app_store
+
+        # 1. download_audio_from_url works with BOTH 1 arg and 2 args & survives missing yt_dlp fallback
+        with patch("downloader._download_ytdlp", side_effect=ImportError("no yt_dlp")), \
+             patch("downloader._download_direct_media", return_value={"path": os.path.join(_TMP, "sample.mp3"), "title": "تجربة"}):
+            res_2arg = downloader.download_audio_from_url("https://example.com/recitation.mp3", _TMP)
+            self.assertIsNotNone(res_2arg)
+            self.assertEqual(res_2arg["title"], "تجربة")
+
+        # 2. Failed job must NOT be overwritten as canceled when client closes dialog
+        f_job = app_store.create_job("failkeep1", self.user_id, "مهمة فاشلة", "merged")
+        self.assertEqual(f_job["status"], "queued")
+        app_store.fail_job("failkeep1", "simulated failure")
+        app_store.cancel_job("failkeep1")
+        f_after = app_store.get_job("failkeep1")
+        self.assertEqual(f_after["status"], "failed")
+
+        # 3. Chunked upload + Arabic filename RFC 5987 Content-Disposition streaming check
+        wav_bytes = _make_wav_bytes()
+        mid = len(wav_bytes) // 2
+        usr_h = {"Authorization": f"Bearer {self.user_token}"}
+        adm_h = {"Authorization": f"Bearer {self.admin_token}"}
+        self.client.patch("/api/v1/admin/users/" + self.user_id, headers=adm_h, json={"custom_rate_sec": 0})
+
+        r_init = self.client.post("/api/v1/jobs/upload/init", headers=usr_h, json={
+            "filename": "تلاوة_صلاة_تجربة.wav",
+            "total_bytes": len(wav_bytes),
+            "total_chunks": 2,
+            "mode": "clean",
+            "title": "تلاوة الفجر المجزأة",
+        })
+        self.assertEqual(r_init.status_code, 200, msg=r_init.text)
+        uid = r_init.json()["upload_id"]
+
+        r_c0 = self.client.post(f"/api/v1/jobs/upload/{uid}/chunk?index=0", headers=usr_h, files={"file": ("p0.bin", wav_bytes[:mid])})
+        r_c1 = self.client.post(f"/api/v1/jobs/upload/{uid}/chunk?index=1", headers=usr_h, files={"file": ("p1.bin", wav_bytes[mid:])})
+        self.assertEqual(r_c0.status_code, 200)
+        self.assertEqual(r_c1.status_code, 200)
+
+        def _complete_call():
+            return self.client.post(f"/api/v1/jobs/upload/{uid}/complete", headers=usr_h)
+
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            r_comp = _complete_call()
+        else:
+            with patch("worker.PrayerProcessor.process_clean", return_value=[]):
+                # Mock export creating an Arabic named MP3 so we verify RFC 5987 header encoding
+                ar_out = os.path.join(_TMP, "output", "تلاوة_منقاة.mp3")
+                os.makedirs(os.path.dirname(ar_out), exist_ok=True)
+                with open(ar_out, "wb") as fh:
+                    fh.write(b"ID3" + b"\x00" * 1024)
+                with patch("worker.PrayerProcessor.process_clean", return_value=[ar_out]), \
+                     patch("worker.PrayerProcessor._get_duration_ms", return_value=24000.0):
+                    r_comp = _complete_call()
+
+        self.assertEqual(r_comp.status_code, 200, msg=r_comp.text)
+        c_job_id = r_comp.json()["job"]["job_id"]
+        c_job = self.client.get(f"/api/v1/jobs/{c_job_id}", headers=usr_h).json()["job"]
+        self.assertEqual(c_job["status"], "completed", msg=c_job.get("error_msg"))
+        dl_path = c_job["output_files"][0]["stream_path"] + "?download=true"
+        r_dl = self.client.get(dl_path)
+        self.assertEqual(r_dl.status_code, 200)
+        self.assertIn("filename*=UTF-8''", r_dl.headers.get("content-disposition", ""))
 
 
 if __name__ == "__main__":

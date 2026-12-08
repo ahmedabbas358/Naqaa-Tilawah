@@ -181,6 +181,22 @@ class PlayerScreen extends StatelessWidget {
 
             const SizedBox(height: 22),
 
+            if (state.playerError.isNotEmpty) ...[
+              Container(
+                margin: const EdgeInsets.only(bottom: 14),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: NaqaaColors.danger.withValues(alpha: 0.18),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Text(
+                  state.playerError,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Color(0xFFFFB4B0), fontSize: 12),
+                ),
+              ),
+            ],
+
             InteractiveWaveform(
               progress: frac,
               height: 66,

@@ -1,4 +1,3 @@
-import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
@@ -30,12 +29,26 @@ class _ProcessScreenState extends State<ProcessScreen> {
   String _sensitivity = 'normal';
   bool _showAdvanced = false;
   bool _submitting = false;
+  double _uploadFraction = 0.0;
   String _error = '';
 
-  Uint8List? _fileBytes;
+  PlatformFile? _pickedFile;
+  int _fileSizeBytes = 0;
   String _fileName = '';
   final _urlCtrl = TextEditingController();
   final _titleCtrl = TextEditingController();
+
+  static const _allowedAudioExts = [
+    'mp3',
+    'wav',
+    'flac',
+    'm4a',
+    'ogg',
+    'aac',
+    'opus',
+    'webm',
+    'mp4',
+  ];
 
   @override
   void initState() {
@@ -46,35 +59,52 @@ class _ProcessScreenState extends State<ProcessScreen> {
     _quality = s?.quality ?? 'medium';
   }
 
+  @override
+  void dispose() {
+    _urlCtrl.dispose();
+    _titleCtrl.dispose();
+    super.dispose();
+  }
+
   Future<void> _pickFile() async {
     setState(() => _error = '');
-    final f = await FilePicker.pickFile(
-      type: FileType.custom,
-      allowedExtensions: ['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac'],
-    );
-    if (f != null) {
-      final bytes = await f.readAsBytes();
-      if (bytes.isEmpty) {
-        setState(() => _error = 'تعذر قراءة الملف المختار.');
-        return;
-      }
-      setState(() {
-        _fileBytes = bytes;
-        _fileName = f.name;
-      });
+    PlatformFile? f;
+    try {
+      f = await FilePicker.pickFile(
+        type: FileType.custom,
+        allowedExtensions: _allowedAudioExts,
+      );
+    } catch (_) {
+      // Fallback for OEM Android file pickers rejecting certain custom audio MIME filters
+      f = await FilePicker.pickFile(type: FileType.any);
     }
+    if (f == null) return;
+    final picked = f;
+    final sz = picked.lengthSync() ?? (await picked.length()) ?? 0;
+    if (sz <= 0) {
+      setState(() => _error = 'تعذر قراءة الملف المختار أو حجمه فارغ.');
+      return;
+    }
+    setState(() {
+      _pickedFile = picked;
+      _fileSizeBytes = sz;
+      _fileName = picked.name;
+    });
   }
 
   Future<void> _start() async {
     setState(() {
       _error = '';
       _submitting = true;
+      _uploadFraction = 0.0;
     });
     try {
       JobRecord job;
       if (_sourceTab > 0) {
         final u = _urlCtrl.text.trim();
-        if (u.isEmpty) throw Exception('أدخل رابطاً صوتياً أو رابط يوتيوب.');
+        if (u.isEmpty || !u.startsWith(RegExp(r'https?://'))) {
+          throw Exception('أدخل رابطاً صحيحاً يبدأ بـ http:// أو https://.');
+        }
         job = await widget.state.startUrlJob(
           url: u,
           mode: _selectedMode,
@@ -84,16 +114,37 @@ class _ProcessScreenState extends State<ProcessScreen> {
           sensitivity: _sensitivity,
         );
       } else {
-        if (_fileBytes == null) throw Exception('اختر ملفاً صوتياً أولاً.');
-        job = await widget.state.startUploadJob(
-          bytes: _fileBytes!,
-          filename: _fileName,
-          mode: _selectedMode,
-          title: _titleCtrl.text.trim(),
-          removeFatiha: _removeFatiha,
-          quality: _quality,
-          sensitivity: _sensitivity,
-        );
+        final pf = _pickedFile;
+        if (pf == null) throw Exception('اختر ملفاً صوتياً أولاً.');
+        if (_fileSizeBytes <= 2 * 1024 * 1024) {
+          final bytes = await pf.readAsBytes();
+          job = await widget.state.startUploadJob(
+            bytes: bytes,
+            filename: _fileName,
+            mode: _selectedMode,
+            title: _titleCtrl.text.trim(),
+            removeFatiha: _removeFatiha,
+            quality: _quality,
+            sensitivity: _sensitivity,
+            onProgress: (p) {
+              if (mounted) setState(() => _uploadFraction = p);
+            },
+          );
+        } else {
+          job = await widget.state.startUploadJob(
+            byteStream: pf.readAsByteStream(),
+            totalBytes: _fileSizeBytes,
+            filename: _fileName,
+            mode: _selectedMode,
+            title: _titleCtrl.text.trim(),
+            removeFatiha: _removeFatiha,
+            quality: _quality,
+            sensitivity: _sensitivity,
+            onProgress: (p) {
+              if (mounted) setState(() => _uploadFraction = p);
+            },
+          );
+        }
       }
       widget.onJobStarted(job);
     } catch (e) {
@@ -174,7 +225,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
                             ],
                           ),
                           border: Border.all(
-                            color: _fileBytes != null
+                            color: _pickedFile != null
                                 ? NaqaaColors.emeraldBright
                                 : NaqaaColors.gold.withValues(alpha: 0.45),
                             width: 1.5,
@@ -189,7 +240,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
                                 color: NaqaaColors.emeraldBright.withValues(alpha: 0.14),
                               ),
                               child: Icon(
-                                _fileBytes != null
+                                _pickedFile != null
                                     ? Icons.audio_file_rounded
                                     : Icons.cloud_upload_outlined,
                                 size: 38,
@@ -198,15 +249,15 @@ class _ProcessScreenState extends State<ProcessScreen> {
                             ),
                             const SizedBox(height: 12),
                             Text(
-                              _fileBytes != null ? _fileName : 'اسحب الملف أو اختر من الجهاز',
+                              _pickedFile != null ? _fileName : 'اسحب الملف أو اختر من الجهاز',
                               textAlign: TextAlign.center,
                               style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              _fileBytes != null
-                                  ? '${(_fileBytes!.length / (1024 * 1024)).toStringAsFixed(1)} MB · اضغط للتغيير'
-                                  : 'MP3 · WAV · FLAC · M4A · OGG (حتى $maxMb MB)',
+                              _pickedFile != null
+                                  ? '${(_fileSizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB · اضغط للتغيير'
+                                  : 'MP3 · WAV · FLAC · M4A · OGG · OPUS (حتى $maxMb MB)',
                               style: TextStyle(
                                 fontSize: 12,
                                 color: Theme.of(context)
@@ -407,7 +458,11 @@ class _ProcessScreenState extends State<ProcessScreen> {
                     const Icon(Icons.rocket_launch_outlined, color: Colors.white),
                     const SizedBox(width: 8),
                     Text(
-                      _submitting ? 'جاري الرفع والتجهيز...' : 'بدء المعالجة الآن',
+                      _submitting
+                          ? (_sourceTab == 0 && _uploadFraction > 0 && _uploadFraction < 1.0
+                              ? 'جاري رفع الصوت (${(_uploadFraction * 100).round()}%)...'
+                              : 'جاري الرفع والتجهيز...')
+                          : 'بدء المعالجة الآن',
                       style: const TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w800,

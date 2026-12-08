@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -56,6 +57,8 @@ class NaqaaAppState extends ChangeNotifier {
 
   Timer? _pollTimer;
   String lastError = '';
+  String playerError = '';
+  double uploadProgress = 0.0;
 
   NaqaaAppState({NaqaaApiClient? apiClient}) : api = apiClient ?? NaqaaApiClient() {
     _player.onPlayerStateChanged.listen((s) {
@@ -194,8 +197,35 @@ class NaqaaAppState extends ChangeNotifier {
     await _saveAuth(res.token, res.user);
   }
 
-  Future<void> register(String name, String email, String password) async {
-    final res = await api.register(name, email, password);
+  Future<String> sendEmailVerificationCode({
+    required String email,
+    String purpose = 'register',
+    String displayName = '',
+  }) {
+    return api.sendEmailCode(
+      email: email,
+      purpose: purpose,
+      displayName: displayName,
+    );
+  }
+
+  Future<void> verifyCurrentEmail(String code) async {
+    user = await api.verifyCurrentEmail(code);
+    notifyListeners();
+  }
+
+  Future<void> register(
+    String name,
+    String email,
+    String password, {
+    String verificationCode = '',
+  }) async {
+    final res = await api.register(
+      name,
+      email,
+      password,
+      verificationCode: verificationCode,
+    );
     await _saveAuth(res.token, res.user);
   }
 
@@ -278,23 +308,63 @@ class NaqaaAppState extends ChangeNotifier {
   }
 
   Future<JobRecord> startUploadJob({
-    required Uint8List bytes,
+    Uint8List? bytes,
+    Stream<Uint8List>? byteStream,
+    int? totalBytes,
     required String filename,
     required String mode,
     String title = '',
     bool removeFatiha = true,
     String quality = 'medium',
     String sensitivity = 'normal',
+    void Function(double fraction)? onProgress,
   }) async {
-    final job = await api.uploadAudio(
-      bytes: bytes,
-      filename: filename,
-      mode: mode,
-      title: title,
-      removeFatiha: removeFatiha,
-      quality: quality,
-      sensitivity: sensitivity,
-    );
+    uploadProgress = 0.0;
+    notifyListeners();
+
+    final JobRecord job;
+    if (byteStream != null && (totalBytes ?? 0) > 2 * 1024 * 1024) {
+      job = await api.uploadAudioChunked(
+        byteStream: byteStream,
+        totalBytes: totalBytes!,
+        filename: filename,
+        mode: mode,
+        title: title,
+        removeFatiha: removeFatiha,
+        quality: quality,
+        sensitivity: sensitivity,
+        onProgress: (p) {
+          uploadProgress = p;
+          onProgress?.call(p);
+          notifyListeners();
+        },
+      );
+    } else {
+      final dataBytes = bytes ??
+          (await (() async {
+            final builder = BytesBuilder(copy: false);
+            await for (final chunk in byteStream!) {
+              builder.add(chunk);
+            }
+            return builder.takeBytes();
+          })());
+      job = await api.uploadAudio(
+        bytes: dataBytes,
+        filename: filename,
+        mode: mode,
+        title: title,
+        removeFatiha: removeFatiha,
+        quality: quality,
+        sensitivity: sensitivity,
+        onProgress: (p) {
+          uploadProgress = p;
+          onProgress?.call(p);
+          notifyListeners();
+        },
+      );
+    }
+
+    uploadProgress = 1.0;
     activeJob = job;
     _startPolling(job.jobId);
     notifyListeners();
@@ -344,9 +414,19 @@ class NaqaaAppState extends ChangeNotifier {
     final j = activeJob;
     if (j == null) return;
     _pollTimer?.cancel();
-    await api.cancelJob(j.jobId);
-    activeJob = await api.getJob(j.jobId);
-    await refreshJobsAndAnalytics();
+    if (j.status == 'queued' || j.status == 'processing') {
+      await api.cancelJob(j.jobId);
+      activeJob = await api.getJob(j.jobId);
+      await refreshJobsAndAnalytics();
+    } else {
+      activeJob = null;
+    }
+    notifyListeners();
+  }
+
+  void clearActiveJob() {
+    _pollTimer?.cancel();
+    activeJob = null;
     notifyListeners();
   }
 
@@ -374,13 +454,22 @@ class NaqaaAppState extends ChangeNotifier {
   // ── Audio Player Controls ──
 
   Future<void> playJobFile(JobRecord job, OutputAudioFile file) async {
+    playerError = '';
     currentPlayingJob = job;
     currentPlayingFile = file;
     final url = api.resolveAudioUrl(file);
     try {
       await _player.play(UrlSource(url));
       await _player.setPlaybackRate(playbackSpeed);
-    } catch (_) {}
+    } catch (e) {
+      playerError = 'تعذر تشغيل المقطع الصوتي: $e';
+    }
+    notifyListeners();
+  }
+
+  void clearPlayerError() {
+    if (playerError.isEmpty) return;
+    playerError = '';
     notifyListeners();
   }
 

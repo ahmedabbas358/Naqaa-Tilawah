@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import uuid
 import requests
 
@@ -22,11 +23,20 @@ logger = logging.getLogger(__name__)
 
 _yt_dlp = None
 _pytubefix = None
+_last_error_local = threading.local()
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def _set_last_error(msg: str):
+    _last_error_local.msg = msg
+
+
+def get_last_download_error() -> str:
+    return getattr(_last_error_local, "msg", "") or ""
 
 
 def _get_yt_dlp():
@@ -65,9 +75,9 @@ def _is_youtube(url: str) -> bool:
     return bool(re.search(r'(?:youtube\.com|youtu\.be)', url, re.IGNORECASE))
 
 
-def _find_downloaded_file(safe_name: str) -> str:
+def _find_downloaded_file(safe_name: str, dest_dir: str = DOWNLOADS_DIR) -> str:
     for ext in ("mp3", "m4a", "wav", "webm", "opus", "ogg", "aac"):
-        p = os.path.join(DOWNLOADS_DIR, f"{safe_name}.{ext}")
+        p = os.path.join(dest_dir, f"{safe_name}.{ext}")
         if os.path.exists(p) and os.path.getsize(p) > 10240:
             return p
     return ""
@@ -88,10 +98,12 @@ def _get_cookie_file():
         return None
 
 
-def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False) -> dict:
+def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False,
+                    dest_dir: str = DOWNLOADS_DIR) -> dict:
     """Download audio via yt-dlp with clean temp cookie cleanup."""
+    os.makedirs(dest_dir, exist_ok=True)
     yt_dlp = _get_yt_dlp()
-    out_tmpl = os.path.join(DOWNLOADS_DIR, f"{safe_name}.%(ext)s")
+    out_tmpl = os.path.join(dest_dir, f"{safe_name}.%(ext)s")
     cookie_file = _get_cookie_file() if use_cookies else None
     po_token = os.environ.get("YT_PO_TOKEN", "").strip()
 
@@ -125,10 +137,11 @@ def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False) -> dict
                     logger.info("  yt-dlp (authenticated web/tv)...")
                     with yt_dlp.YoutubeDL(opts) as ydl:
                         info = ydl.extract_info(url, download=True)
-                        p = _find_downloaded_file(safe_name)
+                        p = _find_downloaded_file(safe_name, dest_dir)
                         if p:
                             return {"path": p, "title": (info or {}).get("title", "تسجيل صلاة")}
                 except Exception as e:
+                    _set_last_error(str(e))
                     logger.warning(f"  yt-dlp auth failed: {e}")
 
             # Pass 1: Default yt-dlp with Node EJS solver (most reliable in yt-dlp 2025/2026+)
@@ -136,10 +149,11 @@ def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False) -> dict
                 logger.info("  yt-dlp Pass 1 (default EJS)...")
                 with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
                     info = ydl.extract_info(url, download=True)
-                    p = _find_downloaded_file(safe_name)
+                    p = _find_downloaded_file(safe_name, dest_dir)
                     if p:
                         return {"path": p, "title": (info or {}).get("title", "تسجيل صلاة")}
             except Exception as e:
+                _set_last_error(str(e))
                 logger.warning(f"  yt-dlp Pass 1 failed: {e}")
 
             # Pass 2: Mobile/TV clients fallback (without breaking player_skip configs)
@@ -153,20 +167,22 @@ def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False) -> dict
                 logger.info("  yt-dlp Pass 2 (android_vr/ios/tv)...")
                 with yt_dlp.YoutubeDL(pass2) as ydl:
                     info = ydl.extract_info(url, download=True)
-                    p = _find_downloaded_file(safe_name)
+                    p = _find_downloaded_file(safe_name, dest_dir)
                     if p:
                         return {"path": p, "title": (info or {}).get("title", "تسجيل صلاة")}
             except Exception as e:
+                _set_last_error(str(e))
                 logger.warning(f"  yt-dlp Pass 2 failed: {e}")
         else:
             try:
                 logger.info("  yt-dlp generic...")
                 with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
                     info = ydl.extract_info(url, download=True)
-                    p = _find_downloaded_file(safe_name)
+                    p = _find_downloaded_file(safe_name, dest_dir)
                     if p:
                         return {"path": p, "title": (info or {}).get("title", "تسجيل صلاة")}
             except Exception as e:
+                _set_last_error(str(e))
                 logger.warning(f"  yt-dlp generic failed: {e}")
     finally:
         if cookie_file and os.path.exists(cookie_file):
@@ -178,25 +194,28 @@ def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False) -> dict
     return None
 
 
-def _download_pytubefix(url: str, safe_name: str) -> dict:
+def _download_pytubefix(url: str, safe_name: str, dest_dir: str = DOWNLOADS_DIR) -> dict:
     try:
+        os.makedirs(dest_dir, exist_ok=True)
         YouTube = _get_pytubefix()
-        for client in ("ANDROID_VR", "WEB", "ANDROID"):
+        for client in ("ANDROID_VR", "WEB", "ANDROID", "TV"):
             try:
                 logger.info(f"  pytubefix ({client})...")
                 yt = YouTube(url, client=client, use_oauth=False, allow_oauth_cache=False)
                 stream = yt.streams.filter(only_audio=True).order_by("abr").desc().first()
                 if not stream:
                     continue
-                out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
-                stream.download(output_path=DOWNLOADS_DIR, filename=f"{safe_name}.mp3")
+                out_path = os.path.join(dest_dir, f"{safe_name}.mp3")
+                stream.download(output_path=dest_dir, filename=f"{safe_name}.mp3")
                 if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
                     return {"path": out_path, "title": yt.title or "تسجيل صلاة"}
                 if os.path.exists(out_path):
                     os.remove(out_path)
             except Exception as e:
+                _set_last_error(str(e))
                 logger.debug(f"  pytubefix {client} failed: {e}")
     except Exception as e:
+        _set_last_error(str(e))
         logger.warning(f"  pytubefix failed: {e}")
     return None
 
@@ -209,7 +228,8 @@ COBALT_INSTANCES = [
 ]
 
 
-def _download_cobalt(url: str, safe_name: str) -> dict:
+def _download_cobalt(url: str, safe_name: str, dest_dir: str = DOWNLOADS_DIR) -> dict:
+    os.makedirs(dest_dir, exist_ok=True)
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
@@ -219,9 +239,9 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
 
     for instance in COBALT_INSTANCES:
         try:
-            resp = requests.post(f"{instance}/", json=payload, headers=headers, timeout=5)
+            resp = requests.post(f"{instance}/", json=payload, headers=headers, timeout=6)
             if resp.status_code != 200:
-                resp = requests.post(f"{instance}/api/json", json=payload, headers=headers, timeout=5)
+                resp = requests.post(f"{instance}/api/json", json=payload, headers=headers, timeout=6)
             if resp.status_code != 200:
                 continue
             data = resp.json()
@@ -229,7 +249,7 @@ def _download_cobalt(url: str, safe_name: str) -> dict:
             if not audio_url or data.get("status") == "error":
                 continue
 
-            out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
+            out_path = os.path.join(dest_dir, f"{safe_name}.mp3")
             dl_resp = requests.get(audio_url, headers={"User-Agent": USER_AGENT}, stream=True, timeout=60)
             if dl_resp.status_code == 200:
                 with open(out_path, "wb") as f:
@@ -254,14 +274,15 @@ PIPED_INSTANCES = [
 ]
 
 
-def _download_piped(url: str, safe_name: str) -> dict:
+def _download_piped(url: str, safe_name: str, dest_dir: str = DOWNLOADS_DIR) -> dict:
+    os.makedirs(dest_dir, exist_ok=True)
     video_id = _extract_video_id(url)
     if not video_id:
         return None
     headers = {"User-Agent": USER_AGENT}
     for instance in PIPED_INSTANCES:
         try:
-            resp = requests.get(f"{instance}/streams/{video_id}", headers=headers, timeout=5)
+            resp = requests.get(f"{instance}/streams/{video_id}", headers=headers, timeout=6)
             if resp.status_code != 200:
                 continue
             data = resp.json()
@@ -272,7 +293,7 @@ def _download_piped(url: str, safe_name: str) -> dict:
             audio_url = best.get("url")
             if not audio_url:
                 continue
-            out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
+            out_path = os.path.join(dest_dir, f"{safe_name}.mp3")
             dl = requests.get(audio_url, headers=headers, stream=True, timeout=60)
             if dl.status_code == 200:
                 with open(out_path, "wb") as f:
@@ -296,14 +317,15 @@ INVIDIOUS_INSTANCES = [
 ]
 
 
-def _download_invidious(url: str, safe_name: str) -> dict:
+def _download_invidious(url: str, safe_name: str, dest_dir: str = DOWNLOADS_DIR) -> dict:
+    os.makedirs(dest_dir, exist_ok=True)
     video_id = _extract_video_id(url)
     if not video_id:
         return None
     headers = {"User-Agent": USER_AGENT}
     for instance in INVIDIOUS_INSTANCES:
         try:
-            resp = requests.get(f"{instance}/api/v1/videos/{video_id}", headers=headers, timeout=5)
+            resp = requests.get(f"{instance}/api/v1/videos/{video_id}", headers=headers, timeout=6)
             if resp.status_code != 200:
                 continue
             data = resp.json()
@@ -313,7 +335,7 @@ def _download_invidious(url: str, safe_name: str) -> dict:
             audio_url = audio_fmts[-1].get("url")
             if not audio_url:
                 continue
-            out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}.mp3")
+            out_path = os.path.join(dest_dir, f"{safe_name}.mp3")
             dl = requests.get(audio_url, headers=headers, stream=True, timeout=60)
             if dl.status_code == 200:
                 with open(out_path, "wb") as f:
@@ -329,19 +351,21 @@ def _download_invidious(url: str, safe_name: str) -> dict:
     return None
 
 
-def _download_direct_media(url: str, safe_name: str) -> dict:
+def _download_direct_media(url: str, safe_name: str, dest_dir: str = DOWNLOADS_DIR) -> dict:
     """Fallback for direct audio URLs (.mp3/.m4a/.wav/.ogg)."""
     try:
+        os.makedirs(dest_dir, exist_ok=True)
         resp = requests.get(url, headers={"User-Agent": USER_AGENT}, stream=True, timeout=30)
         if resp.status_code != 200:
             return None
         ctype = resp.headers.get("Content-Type", "").lower()
         ext = os.path.splitext(url.split("?")[0])[1].lower()
-        if not (ctype.startswith("audio/") or ext in (".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac")):
+        if not (ctype.startswith("audio/") or ctype.startswith("application/octet-stream")
+                or ext in (".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac")):
             return None
         if not ext or len(ext) > 5:
             ext = ".mp3"
-        out_path = os.path.join(DOWNLOADS_DIR, f"{safe_name}{ext}")
+        out_path = os.path.join(dest_dir, f"{safe_name}{ext}")
         with open(out_path, "wb") as f:
             for chunk in resp.iter_content(chunk_size=65536):
                 if chunk:
@@ -351,33 +375,51 @@ def _download_direct_media(url: str, safe_name: str) -> dict:
             return {"path": out_path, "title": raw_title}
         if os.path.exists(out_path):
             os.remove(out_path)
-    except Exception:
-        pass
+    except Exception as exc:
+        _set_last_error(str(exc))
     return None
 
 
-def download_audio_from_url(url: str) -> dict:
+def download_audio_from_url(url: str, output_dir: str = None) -> dict:
     """Download audio from YouTube, SoundCloud, or direct media URL."""
+    _set_last_error("")
     if not url or not url.startswith("http"):
         return None
 
+    dest_dir = output_dir or DOWNLOADS_DIR
+    os.makedirs(dest_dir, exist_ok=True)
     safe_name = uuid.uuid4().hex
     if _is_youtube(url):
         logger.info(f"=== YouTube Download: {url[:60]} ===")
         has_cookies = bool(os.environ.get("YOUTUBE_COOKIES", "").strip())
 
         for fn in (
-            (lambda: _download_ytdlp(url, safe_name, use_cookies=has_cookies)),
-            (lambda: _download_pytubefix(url, safe_name)),
-            (lambda: _download_cobalt(url, safe_name)),
-            (lambda: _download_piped(url, safe_name)),
-            (lambda: _download_invidious(url, safe_name)),
+            (lambda: _download_ytdlp(url, safe_name, use_cookies=has_cookies, dest_dir=dest_dir)),
+            (lambda: _download_pytubefix(url, safe_name, dest_dir=dest_dir)),
+            (lambda: _download_cobalt(url, safe_name, dest_dir=dest_dir)),
+            (lambda: _download_piped(url, safe_name, dest_dir=dest_dir)),
+            (lambda: _download_invidious(url, safe_name, dest_dir=dest_dir)),
         ):
-            res = fn()
-            if res:
-                return res
+            try:
+                res = fn()
+                if res:
+                    return res
+            except Exception as exc:
+                _set_last_error(str(exc))
+                logger.warning(f"YouTube strategy raised unexpected error: {exc}")
         logger.error("All YouTube download strategies failed!")
         return None
 
     logger.info(f"=== Non-YouTube Download: {url[:60]} ===")
-    return _download_ytdlp(url, safe_name) or _download_direct_media(url, safe_name)
+    for fn in (
+        (lambda: _download_direct_media(url, safe_name, dest_dir=dest_dir)),
+        (lambda: _download_ytdlp(url, safe_name, dest_dir=dest_dir)),
+    ):
+        try:
+            res = fn()
+            if res:
+                return res
+        except Exception as exc:
+            _set_last_error(str(exc))
+            logger.warning(f"URL strategy raised unexpected error: {exc}")
+    return None

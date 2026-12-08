@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 from typing import Optional
+from urllib.parse import quote
 
 import requests
 
@@ -44,9 +45,10 @@ for _p in (ROOT_DIR, BACKEND_DIR, SRC_DIR):
 
 from auth import create_access_token, decode_access_token, hash_password, verify_password
 from config import DOWNLOADS_DIR
+from emailer import get_email_delivery_status, send_verification_email, validate_real_email
 from ml_benchmark import run_ml_benchmark
 from ml_engine import ml_engine
-from storage import delete_job_files, resolve_local_job_file
+from storage import delete_blob_urls, delete_job_files, resolve_local_job_file, upload_bytes_blob
 from store import DEFAULT_REMOTE_CONFIG, app_store
 from worker import record_app_feedback, restore_ml_from_store, run_audio_job, sync_ml_to_store
 
@@ -129,7 +131,7 @@ def require_admin(user: dict = Depends(get_active_user)) -> dict:
     return user
 
 
-def _enforce_job_gates(user: dict, is_youtube: bool = False):
+def _enforce_job_gates(user: dict, is_youtube: bool = False, commit_rate: bool = True):
     cfg = app_store.get_all_config()
     if cfg.get("maintenance_mode") and user.get("role") != "admin":
         raise HTTPException(
@@ -151,7 +153,8 @@ def _enforce_job_gates(user: dict, is_youtube: bool = False):
             if now - last < rate_sec:
                 wait_s = max(1, int(rate_sec - (now - last)))
                 raise HTTPException(status_code=429, detail=f"يرجى الانتظار {wait_s} ثانية قبل إرسال معالجة جديدة.")
-            _rate_map[user["user_id"]] = now
+            if commit_rate:
+                _rate_map[user["user_id"]] = now
 
         # Daily quota check
         quota = user.get("daily_quota")
@@ -163,6 +166,25 @@ def _enforce_job_gates(user: dict, is_youtube: bool = False):
                 raise HTTPException(status_code=429, detail=f"استنفدت الحد اليومي للمعالجات ({quota} عملية).")
 
 
+def _commit_rate_hit(user: dict):
+    if user.get("role") != "admin":
+        with _rate_lock:
+            _rate_map[user["user_id"]] = time.time()
+
+
+def _content_disposition(filename: str, download: bool) -> str:
+    if not download:
+        return "inline"
+    base = os.path.basename(filename or "naqaa_audio.mp3")
+    ext = os.path.splitext(base)[1] or ".mp3"
+    ascii_fallback = "".join(ch if (ch.isascii() and (ch.isalnum() or ch in "._- ")) else "_" for ch in base).strip(" _")
+    if not ascii_fallback or ascii_fallback.startswith("."):
+        ascii_fallback = f"naqaa_tilawah{ext}"
+    elif not ascii_fallback.lower().endswith(ext.lower()):
+        ascii_fallback = f"{ascii_fallback}{ext}"
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(base, safe='')}"
+
+
 # ═══════════════════════════════════════
 #   REQUEST SCHEMAS
 # ═══════════════════════════════════════
@@ -171,6 +193,21 @@ class RegisterIn(BaseModel):
     display_name: str = Field(min_length=2, max_length=60)
     email: str = Field(min_length=4, max_length=120)
     password: str = Field(min_length=6, max_length=128)
+    verification_code: str = ""
+
+
+class SendEmailCodeIn(BaseModel):
+    email: str = Field(min_length=4, max_length=120)
+    purpose: str = "register"
+    display_name: str = ""
+
+
+class VerifyEmailCodeIn(BaseModel):
+    verification_code: str = Field(min_length=4, max_length=12)
+
+
+class AdminEmailTestIn(BaseModel):
+    to_email: str = ""
 
 
 class LoginIn(BaseModel):
@@ -187,6 +224,7 @@ class AdminSetupIn(BaseModel):
     email: str = Field(min_length=4, max_length=120)
     password: str = Field(min_length=8, max_length=128)
     setup_token: str = ""
+    verification_code: str = ""
 
 
 class SettingsUpdateIn(BaseModel):
@@ -200,6 +238,18 @@ class UrlJobIn(BaseModel):
     url: str
     title: str = ""
     mode: str = "merged"
+    remove_fatiha: Optional[bool] = None
+    quality: Optional[str] = None
+    sensitivity: Optional[str] = None
+    silence_gap: Optional[float] = None
+
+
+class UploadInitIn(BaseModel):
+    filename: str = "audio.mp3"
+    total_bytes: int = Field(gt=0)
+    total_chunks: int = Field(ge=1, le=500)
+    mode: str = "merged"
+    title: str = ""
     remove_fatiha: Optional[bool] = None
     quality: Optional[str] = None
     sensitivity: Optional[str] = None
@@ -275,17 +325,78 @@ def get_app_config(app_version: str = "1.0.0"):
         return tuple(parts)
 
     update_required = _ver_tuple(app_version) < _ver_tuple(cfg.get("min_app_version", "1.0.0"))
+    delivery = get_email_delivery_status()
     return {
         "config": cfg,
         "update_required": update_required,
         "announcements": announcements,
         "admin_initialized": app_store.count_admins() > 0,
+        "email_verification": {
+            "required": bool(cfg.get("email_verification_required", True)),
+            "delivery_configured": bool(delivery.get("configured")),
+            "provider": delivery.get("provider", "none"),
+        },
     }
 
 
 # ═══════════════════════════════════════
 #   AUTHENTICATION
 # ═══════════════════════════════════════
+
+@app.post("/api/v1/auth/email/send-code")
+def send_email_verification_code(body: SendEmailCodeIn):
+    purpose = body.purpose if body.purpose in ("register", "admin_setup", "verify_account") else "register"
+    valid, clean_email, err = validate_real_email(body.email, check_mx=True)
+    if not valid:
+        raise HTTPException(status_code=400, detail=err)
+
+    if purpose == "register" and app_store.get_user_with_secret_by_email(clean_email):
+        raise HTTPException(status_code=409, detail="البريد الإلكتروني مستخدم بالفعل.")
+    if purpose == "admin_setup" and app_store.count_admins() > 0:
+        raise HTTPException(status_code=403, detail="تم إعداد حساب الإدارة مسبقاً.")
+
+    delivery = get_email_delivery_status()
+    if not delivery.get("configured"):
+        raise HTTPException(
+            status_code=503,
+            detail="خدمة إرسال رسائل التحقق غير مفعلة على الخادم بعد. أضف RESEND_API_KEY أو إعدادات SMTP في متغيرات بيئة Vercel.",
+        )
+
+    code, otp_err = app_store.create_email_otp(clean_email, purpose=purpose)
+    if otp_err or not code:
+        raise HTTPException(status_code=429, detail=otp_err or "تعذر إصدار رمز التحقق.")
+
+    sent, send_err = send_verification_email(
+        clean_email,
+        code,
+        display_name=body.display_name,
+        purpose=purpose,
+    )
+    if not sent:
+        app_store.invalidate_email_otp(clean_email, purpose)
+        raise HTTPException(status_code=502, detail=send_err or "تعذر إرسال رمز التحقق عبر البريد.")
+
+    return {
+        "ok": True,
+        "email": clean_email,
+        "expires_in_sec": 600,
+        "message": "تم إرسال رمز التحقق المكون من 6 أرقام إلى بريدك الإلكتروني.",
+    }
+
+
+@app.post("/api/v1/auth/email/verify")
+def verify_current_user_email(body: VerifyEmailCodeIn, user: dict = Depends(get_active_user)):
+    email = (user.get("email") or "").strip().lower()
+    if not email:
+        raise HTTPException(status_code=400, detail="لا يوجد بريد إلكتروني مرتبط بهذا الحساب.")
+    if user.get("email_verified"):
+        return {"ok": True, "user": user}
+    ok, err = app_store.verify_email_otp(email, "verify_account", body.verification_code)
+    if not ok:
+        raise HTTPException(status_code=400, detail=err)
+    updated = app_store.mark_email_verified(user["user_id"])
+    return {"ok": True, "user": updated}
+
 
 @app.post("/api/v1/auth/admin-setup")
 def admin_first_setup(body: AdminSetupIn):
@@ -295,14 +406,27 @@ def admin_first_setup(body: AdminSetupIn):
     env_token = os.getenv("ADMIN_SETUP_TOKEN", "").strip()
     if env_token and body.setup_token != env_token:
         raise HTTPException(status_code=403, detail="رمز التهيئة الأولية غير صحيح.")
-    if app_store.get_user_with_secret_by_email(body.email):
+    valid, clean_email, err = validate_real_email(body.email, check_mx=True)
+    if not valid:
+        raise HTTPException(status_code=400, detail=err)
+    if app_store.get_user_with_secret_by_email(clean_email):
         raise HTTPException(status_code=409, detail="البريد الإلكتروني مسجل بالفعل.")
+
+    cfg = app_store.get_all_config()
+    delivery = get_email_delivery_status()
+    email_verified = False
+    if cfg.get("email_verification_required", True) and delivery.get("configured"):
+        ok, otp_err = app_store.verify_email_otp(clean_email, "admin_setup", body.verification_code)
+        if not ok:
+            raise HTTPException(status_code=400, detail=otp_err)
+        email_verified = True
 
     user = app_store.create_user(
         display_name=body.display_name,
-        email=body.email,
+        email=clean_email,
         password_hash=hash_password(body.password),
         role="admin",
+        email_verified=email_verified,
     )
     token = create_access_token(user["user_id"], user["role"])
     return {"access_token": token, "user": user}
@@ -310,13 +434,33 @@ def admin_first_setup(body: AdminSetupIn):
 
 @app.post("/api/v1/auth/register")
 def register(body: RegisterIn):
-    if app_store.get_user_with_secret_by_email(body.email):
+    valid, clean_email, err = validate_real_email(body.email, check_mx=True)
+    if not valid:
+        raise HTTPException(status_code=400, detail=err)
+    if app_store.get_user_with_secret_by_email(clean_email):
         raise HTTPException(status_code=409, detail="البريد الإلكتروني مستخدم بالفعل.")
+
+    cfg = app_store.get_all_config()
+    need_verify = bool(cfg.get("email_verification_required", True))
+    email_verified = False
+    if need_verify:
+        delivery = get_email_delivery_status()
+        if not delivery.get("configured"):
+            raise HTTPException(
+                status_code=503,
+                detail="التسجيل يتطلب تفعيل خدمة التحقق بالبريد على الخادم أولاً (RESEND_API_KEY أو SMTP). يمكنك المتابعة كزائر أو تواصل مع الإدارة.",
+            )
+        ok, otp_err = app_store.verify_email_otp(clean_email, "register", body.verification_code)
+        if not ok:
+            raise HTTPException(status_code=400, detail=otp_err)
+        email_verified = True
+
     user = app_store.create_user(
         display_name=body.display_name,
-        email=body.email,
+        email=clean_email,
         password_hash=hash_password(body.password),
         role="user",
+        email_verified=email_verified,
     )
     token = create_access_token(user["user_id"], user["role"])
     return {"access_token": token, "user": user}
@@ -381,7 +525,7 @@ async def create_upload_job(
     silence_gap: Optional[float] = Form(default=None),
     user: dict = Depends(get_active_user),
 ):
-    _enforce_job_gates(user, is_youtube=False)
+    _enforce_job_gates(user, is_youtube=False, commit_rate=False)
     cfg = app_store.get_all_config()
     max_mb = int(cfg.get("max_upload_mb", 120))
 
@@ -411,6 +555,7 @@ async def create_upload_job(
                 )
             out_fh.write(chunk)
 
+    _commit_rate_hit(user)
     clean_title = (title or os.path.splitext(raw_name)[0]).strip()[:80] or "تلاوة صلاة"
     eff_settings = dict(user["settings"])
     if remove_fatiha is not None:
@@ -428,17 +573,157 @@ async def create_upload_job(
     return {"job": job}
 
 
+@app.post("/api/v1/jobs/upload/init")
+def init_chunked_upload(body: UploadInitIn, user: dict = Depends(get_active_user)):
+    """Initialize a chunked upload so large audio files bypass Vercel's 4.5MB per-request limit."""
+    _enforce_job_gates(user, is_youtube=False, commit_rate=False)
+    cfg = app_store.get_all_config()
+    max_mb = int(cfg.get("max_upload_mb", 120))
+    if body.total_bytes > max_mb * 1024 * 1024:
+        raise HTTPException(
+            status_code=413,
+            detail=f"حجم الملف يتجاوز الحد الأقصى المسموح ({max_mb} MB).",
+        )
+    upload_id = uuid.uuid4().hex[:14]
+    raw_name = os.path.basename(body.filename or "audio.mp3")
+    eff_settings = dict(user["settings"])
+    if body.remove_fatiha is not None:
+        eff_settings["remove_fatiha"] = body.remove_fatiha
+    if body.quality in ("high", "medium", "low"):
+        eff_settings["quality"] = body.quality
+    if body.silence_gap is not None:
+        eff_settings["silence_gap"] = max(0.2, min(3.0, float(body.silence_gap)))
+    eff_sens = body.sensitivity if body.sensitivity in ("normal", "missed_fatiha", "clipped_surah", "kept_takbeer") else "normal"
+
+    meta = {
+        "upload_id": upload_id,
+        "user_id": user["user_id"],
+        "filename": raw_name,
+        "total_bytes": int(body.total_bytes),
+        "total_chunks": int(body.total_chunks),
+        "mode": body.mode,
+        "title": (body.title or os.path.splitext(raw_name)[0]).strip()[:80] or "تلاوة صلاة",
+        "settings": eff_settings,
+        "sensitivity": eff_sens,
+        "blob_urls": {},
+        "created_at": time.time(),
+    }
+    app_store.set_system_kv(f"upload:{upload_id}", meta)
+    os.makedirs(os.path.join(DOWNLOADS_DIR, "chunks", upload_id), exist_ok=True)
+    return {"upload_id": upload_id, "chunk_size": 2 * 1024 * 1024}
+
+
+@app.post("/api/v1/jobs/upload/{upload_id}/chunk")
+async def upload_chunk_part(
+    upload_id: str,
+    index: int,
+    file: UploadFile = File(...),
+    user: dict = Depends(get_active_user),
+):
+    safe_uid = os.path.basename(upload_id)
+    meta = app_store.get_system_kv(f"upload:{safe_uid}")
+    if not meta or meta.get("user_id") != user["user_id"]:
+        raise HTTPException(status_code=404, detail="جلسة الرفع غير موجودة.")
+    total_chunks = int(meta.get("total_chunks", 1))
+    if index < 0 or index >= total_chunks:
+        raise HTTPException(status_code=400, detail="رقم الجزء غير صالح.")
+
+    data = await file.read()
+    if len(data) > 4 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="حجم الجزء يتجاوز الحد المسموح (4 MB).")
+
+    chunk_dir = os.path.join(DOWNLOADS_DIR, "chunks", safe_uid)
+    os.makedirs(chunk_dir, exist_ok=True)
+    part_path = os.path.join(chunk_dir, f"{index:05d}.part")
+    with open(part_path, "wb") as fh:
+        fh.write(data)
+
+    # Mirror to Vercel Blob temp object if configured so multi-container routing stays resilient
+    blob_url = upload_bytes_blob(f"naqaa-tmp/{safe_uid}/{index:05d}.part", data)
+    if blob_url:
+        meta.setdefault("blob_urls", {})[str(index)] = blob_url
+        app_store.set_system_kv(f"upload:{safe_uid}", meta)
+
+    return {"ok": True, "index": index, "received_bytes": len(data)}
+
+
+@app.post("/api/v1/jobs/upload/{upload_id}/complete")
+def complete_chunked_upload(
+    upload_id: str,
+    background_tasks: BackgroundTasks,
+    user: dict = Depends(get_active_user),
+):
+    safe_uid = os.path.basename(upload_id)
+    meta = app_store.get_system_kv(f"upload:{safe_uid}")
+    if not meta or meta.get("user_id") != user["user_id"]:
+        raise HTTPException(status_code=404, detail="جلسة الرفع غير موجودة.")
+
+    _enforce_job_gates(user, is_youtube=False, commit_rate=True)
+    raw_name = meta.get("filename", "audio.mp3")
+    ext = os.path.splitext(raw_name)[1].lower() or ".mp3"
+    job_id = uuid.uuid4().hex[:10]
+    os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+    input_path = os.path.join(DOWNLOADS_DIR, f"app_{job_id}{ext}")
+
+    chunk_dir = os.path.join(DOWNLOADS_DIR, "chunks", safe_uid)
+    total_chunks = int(meta.get("total_chunks", 1))
+    blob_urls = meta.get("blob_urls") or {}
+
+    try:
+        with open(input_path, "wb") as out_fh:
+            for idx in range(total_chunks):
+                part_path = os.path.join(chunk_dir, f"{idx:05d}.part")
+                if os.path.isfile(part_path):
+                    with open(part_path, "rb") as pf:
+                        shutil.copyfileobj(pf, out_fh)
+                elif str(idx) in blob_urls:
+                    resp = requests.get(blob_urls[str(idx)], timeout=60)
+                    if not resp.ok:
+                        raise HTTPException(status_code=400, detail=f"تعذر استعادة الجزء {idx + 1} من السحابة.")
+                    out_fh.write(resp.content)
+                else:
+                    raise HTTPException(status_code=400, detail=f"الجزء {idx + 1} مفقود؛ أعد رفع الملف.")
+    except Exception:
+        if os.path.exists(input_path):
+            try:
+                os.remove(input_path)
+            except OSError:
+                pass
+        raise
+    finally:
+        shutil.rmtree(chunk_dir, ignore_errors=True)
+        if blob_urls:
+            delete_blob_urls(list(blob_urls.values()))
+        app_store.set_system_kv(f"upload:{safe_uid}", {})
+
+    clean_title = meta.get("title") or "تلاوة صلاة"
+    job = app_store.create_job(job_id, user["user_id"], clean_title, meta.get("mode", "merged"), source_type="file")
+    background_tasks.add_task(
+        run_audio_job,
+        job_id,
+        input_path,
+        clean_title,
+        meta.get("mode", "merged"),
+        "file",
+        "",
+        meta.get("settings") or dict(user["settings"]),
+        meta.get("sensitivity", "normal"),
+    )
+    return {"job": job}
+
+
 @app.post("/api/v1/jobs/url")
 def create_url_job(
     body: UrlJobIn,
     background_tasks: BackgroundTasks,
     user: dict = Depends(get_active_user),
 ):
-    _enforce_job_gates(user, is_youtube=True)
+    _enforce_job_gates(user, is_youtube=True, commit_rate=False)
     url = body.url.strip()
     if not url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="يرجى إدخال رابط صحيح يبدأ بـ http أو https.")
 
+    _commit_rate_hit(user)
     job_id = uuid.uuid4().hex[:10]
     clean_title = body.title.strip()[:80] or "تلاوة من رابط"
     eff_settings = dict(user["settings"])
@@ -514,7 +799,11 @@ def stream_output_file(job_id: str, filename: str, request: Request, download: b
     if job:
         for item in job.get("output_files", []):
             if item.get("filename") == filename and item.get("blob_url"):
-                return RedirectResponse(url=item["blob_url"], status_code=307)
+                target = item["blob_url"]
+                if download:
+                    sep = "&" if "?" in target else "?"
+                    target = f"{target}{sep}download=1"
+                return RedirectResponse(url=target, status_code=307)
 
     path = resolve_local_job_file(job_id, filename)
     if not path:
@@ -522,7 +811,7 @@ def stream_output_file(job_id: str, filename: str, request: Request, download: b
 
     file_size = os.path.getsize(path)
     range_header = request.headers.get("range")
-    disposition = f'attachment; filename="{os.path.basename(filename)}"' if download else "inline"
+    disposition = _content_disposition(filename, download)
 
     if range_header and range_header.startswith("bytes="):
         try:
@@ -575,7 +864,31 @@ def admin_overview(_admin: dict = Depends(require_admin)):
         "overview": app_store.get_admin_overview(),
         "ml": ml_engine.get_summary(),
         "config": app_store.get_all_config(),
+        "email_delivery": get_email_delivery_status(),
     }
+
+
+@app.post("/api/v1/admin/email/test")
+def admin_test_email(body: AdminEmailTestIn, admin_user: dict = Depends(require_admin)):
+    target = (body.to_email or admin_user.get("email") or "").strip().lower()
+    valid, clean_email, err = validate_real_email(target, check_mx=True)
+    if not valid:
+        raise HTTPException(status_code=400, detail=err)
+    delivery = get_email_delivery_status()
+    if not delivery.get("configured"):
+        raise HTTPException(
+            status_code=503,
+            detail="خدمة البريد غير مفعلة بعد. أضف RESEND_API_KEY أو إعدادات SMTP في Vercel.",
+        )
+    ok, send_err = send_verification_email(
+        clean_email,
+        "123456",
+        display_name=admin_user.get("display_name", "مدير المنصة"),
+        purpose="verify_account",
+    )
+    if not ok:
+        raise HTTPException(status_code=502, detail=send_err)
+    return {"ok": True, "to_email": clean_email, "provider": delivery.get("provider")}
 
 
 @app.get("/api/v1/admin/config")
