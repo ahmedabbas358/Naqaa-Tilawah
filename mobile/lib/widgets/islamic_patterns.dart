@@ -13,24 +13,24 @@ class NaqaaLogoBadge extends StatelessWidget {
       height: size,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(size * 0.25),
-        gradient: const LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [Color(0xFF19865D), Color(0xFF0A3928), Color(0xFF051C13)],
+        gradient: const RadialGradient(
+          center: Alignment(0, -0.15),
+          radius: 0.85,
+          colors: [Color(0xFF17855B), Color(0xFF083222), Color(0xFF03120D)],
         ),
         border: Border.all(
-          color: NaqaaColors.gold.withValues(alpha: 0.65),
-          width: 1.8,
+          color: NaqaaColors.gold.withValues(alpha: 0.72),
+          width: math.max(1.4, size * 0.022),
         ),
         boxShadow: [
           BoxShadow(
-            color: NaqaaColors.emeraldBright.withValues(alpha: 0.34),
-            blurRadius: 28,
+            color: NaqaaColors.emeraldBright.withValues(alpha: 0.38),
+            blurRadius: 30,
             spreadRadius: 3,
           ),
           BoxShadow(
-            color: NaqaaColors.gold.withValues(alpha: 0.16),
-            blurRadius: 14,
+            color: NaqaaColors.gold.withValues(alpha: 0.22),
+            blurRadius: 16,
             offset: const Offset(0, 4),
           ),
         ],
@@ -48,59 +48,152 @@ class _NaqaaEmblemPainter extends CustomPainter {
     final w = size.width;
     final h = size.height;
 
-    // Soft inner mihrab radial glow
+    // 1. Soft radial gold glow behind the mihrab
     final haloPaint = Paint()
       ..shader = RadialGradient(
         colors: [
-          NaqaaColors.goldSoft.withValues(alpha: 0.20),
+          NaqaaColors.goldSoft.withValues(alpha: 0.26),
+          NaqaaColors.gold.withValues(alpha: 0.06),
           Colors.transparent,
         ],
-      ).createShader(Rect.fromCircle(center: Offset(w * 0.5, h * 0.44), radius: w * 0.36));
-    canvas.drawCircle(Offset(w * 0.5, h * 0.44), w * 0.36, haloPaint);
+      ).createShader(Rect.fromCircle(center: Offset(w * 0.5, h * 0.45), radius: w * 0.38));
+    canvas.drawCircle(Offset(w * 0.5, h * 0.45), w * 0.38, haloPaint);
 
-    // Outer & inner Mihrab arch frames
-    final archPaint = Paint()
-      ..color = NaqaaColors.gold.withValues(alpha: 0.92)
+    // 2. Subtle 8-point Rub-el-Hizb sacred octagram behind the arch
+    final starPaint = Paint()
+      ..color = NaqaaColors.gold.withValues(alpha: 0.24)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = w * 0.028;
+      ..strokeWidth = w * 0.012;
+    final side = w * 0.48;
+    final sqRect = Rect.fromCenter(center: Offset(w * 0.5, h * 0.47), width: side, height: side);
+    canvas.drawRRect(RRect.fromRectAndRadius(sqRect, Radius.circular(w * 0.03)), starPaint);
+    canvas.save();
+    canvas.translate(w * 0.5, h * 0.47);
+    canvas.rotate(math.pi / 4);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(center: Offset.zero, width: side, height: side),
+        Radius.circular(w * 0.03),
+      ),
+      starPaint,
+    );
+    canvas.restore();
 
-    final arch = Path()
-      ..moveTo(w * 0.21, h * 0.72)
-      ..lineTo(w * 0.21, h * 0.42)
-      ..quadraticBezierTo(w * 0.21, h * 0.21, w * 0.50, h * 0.13)
-      ..quadraticBezierTo(w * 0.79, h * 0.21, w * 0.79, h * 0.42)
-      ..lineTo(w * 0.79, h * 0.72);
-    canvas.drawPath(arch, archPaint);
+    final goldShader = const LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: [Color(0xFFFFF5D4), NaqaaColors.goldSoft, NaqaaColors.gold, NaqaaColors.goldBronze],
+    ).createShader(Rect.fromLTWH(0, 0, w, h));
 
-    // Acoustic equalizer bars inside the mihrab
-    final barPaint = Paint()
-      ..color = NaqaaColors.goldSoft
+    // 3. Outer & Inner Mihrab arch frames
+    final archFill = Paint()
+      ..color = const Color(0xFF041911).withValues(alpha: 0.68)
+      ..style = PaintingStyle.fill;
+    final outerArch = Path()
+      ..moveTo(w * 0.24, h * 0.68)
+      ..lineTo(w * 0.24, h * 0.41)
+      ..cubicTo(w * 0.24, h * 0.26, w * 0.35, h * 0.17, w * 0.50, h * 0.125)
+      ..cubicTo(w * 0.65, h * 0.17, w * 0.76, h * 0.26, w * 0.76, h * 0.41)
+      ..lineTo(w * 0.76, h * 0.68);
+    canvas.drawPath(outerArch, archFill);
+
+    final archPaint = Paint()
+      ..shader = goldShader
+      ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
-      ..strokeWidth = w * 0.031;
-    const heights = [0.11, 0.22, 0.34, 0.19, 0.33, 0.22, 0.11];
-    final startX = w * 0.33;
-    final step = (w * 0.34) / (heights.length - 1);
+      ..strokeJoin = StrokeJoin.round
+      ..strokeWidth = w * 0.025;
+    canvas.drawPath(outerArch, archPaint);
+
+    final innerArch = Path()
+      ..moveTo(w * 0.278, h * 0.67)
+      ..lineTo(w * 0.278, h * 0.415)
+      ..cubicTo(w * 0.278, h * 0.288, w * 0.37, h * 0.205, w * 0.50, h * 0.165)
+      ..cubicTo(w * 0.63, h * 0.205, w * 0.722, h * 0.288, w * 0.722, h * 0.415)
+      ..lineTo(w * 0.722, h * 0.67);
+    canvas.drawPath(
+      innerArch,
+      Paint()
+        ..color = NaqaaColors.goldSoft.withValues(alpha: 0.48)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = w * 0.008,
+    );
+
+    // 4. Minimal Crescent Finial
+    final crescentCenter = Offset(w * 0.505, h * 0.24);
+    final moonOuter = Path()..addOval(Rect.fromCircle(center: crescentCenter, radius: w * 0.033));
+    final moonCut = Path()
+      ..addOval(Rect.fromCircle(
+        center: Offset(w * 0.517, h * 0.233),
+        radius: w * 0.027,
+      ));
+    final crescent = Path.combine(PathOperation.difference, moonOuter, moonCut);
+    canvas.drawPath(crescent, Paint()..shader = goldShader);
+
+    // 5. 7 Symmetrical Harmonic Equalizer Bars inside the Mihrab
+    const heights = [0.11, 0.175, 0.238, 0.292, 0.238, 0.175, 0.11];
+    final startX = w * 0.34;
+    final step = (w * 0.32) / (heights.length - 1);
+    final goldBarPaint = Paint()
+      ..shader = const LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [Color(0xFFFFF6D6), NaqaaColors.gold, NaqaaColors.goldBronze],
+      ).createShader(Rect.fromLTWH(0, h * 0.31, w, h * 0.32))
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = w * 0.027;
+    final jadeBarPaint = Paint()
+      ..shader = const LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [NaqaaColors.emeraldMint, NaqaaColors.emerald],
+      ).createShader(Rect.fromLTWH(0, h * 0.38, w, h * 0.18))
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = w * 0.024;
+
     for (int i = 0; i < heights.length; i++) {
       final x = startX + i * step;
       final bh = h * heights[i];
+      final paint = (i == 0 || i == heights.length - 1) ? jadeBarPaint : goldBarPaint;
       canvas.drawLine(
-        Offset(x, h * 0.44 - bh / 2),
-        Offset(x, h * 0.44 + bh / 2),
-        barPaint,
+        Offset(x, h * 0.468 - bh / 2),
+        Offset(x, h * 0.468 + bh / 2),
+        paint,
       );
     }
 
-    // Open Mushaf cradle with golden rim
-    final bookPaint = Paint()
-      ..color = NaqaaColors.creamBg
+    // 6. Dual Open Mushaf Cradle + Spine Diamond
+    final mushafGoldPaint = Paint()
+      ..shader = goldShader
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
-      ..strokeWidth = w * 0.044;
-    final book = Path()
-      ..moveTo(w * 0.18, h * 0.74)
-      ..quadraticBezierTo(w * 0.36, h * 0.69, w * 0.50, h * 0.80)
-      ..quadraticBezierTo(w * 0.64, h * 0.69, w * 0.82, h * 0.74);
-    canvas.drawPath(book, bookPaint);
+      ..strokeWidth = w * 0.032;
+    final bookGold = Path()
+      ..moveTo(w * 0.20, h * 0.708)
+      ..quadraticBezierTo(w * 0.345, h * 0.654, w * 0.50, h * 0.764)
+      ..quadraticBezierTo(w * 0.655, h * 0.654, w * 0.80, h * 0.708);
+    canvas.drawPath(bookGold, mushafGoldPaint);
+
+    final bookCream = Path()
+      ..moveTo(w * 0.228, h * 0.748)
+      ..quadraticBezierTo(w * 0.36, h * 0.698, w * 0.50, h * 0.802)
+      ..quadraticBezierTo(w * 0.64, h * 0.698, w * 0.772, h * 0.748);
+    canvas.drawPath(
+      bookCream,
+      Paint()
+        ..color = NaqaaColors.creamBg.withValues(alpha: 0.90)
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeWidth = w * 0.015,
+    );
+
+    final jewel = Path()
+      ..moveTo(w * 0.50, h * 0.816)
+      ..lineTo(w * 0.517, h * 0.836)
+      ..lineTo(w * 0.50, h * 0.856)
+      ..lineTo(w * 0.483, h * 0.836)
+      ..close();
+    canvas.drawPath(jewel, Paint()..shader = goldShader);
   }
 
   @override
@@ -215,23 +308,24 @@ class EmeraldHeroCard extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(26),
-        gradient: const LinearGradient(
-          begin: Alignment.topRight,
-          end: Alignment.bottomLeft,
-          colors: [Color(0xFF17845B), Color(0xFF0B3D2B), Color(0xFF062016)],
-        ),
-        border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.42), width: 1.2),
+        borderRadius: BorderRadius.circular(28),
+        gradient: NaqaaColors.heroGradient,
+        border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.46), width: 1.2),
         boxShadow: [
           BoxShadow(
-            color: const Color(0xFF0A432E).withValues(alpha: 0.42),
-            blurRadius: 24,
-            offset: const Offset(0, 12),
+            color: const Color(0xFF042217).withValues(alpha: 0.48),
+            blurRadius: 28,
+            offset: const Offset(0, 14),
+          ),
+          BoxShadow(
+            color: NaqaaColors.emeraldBright.withValues(alpha: 0.14),
+            blurRadius: 16,
+            offset: const Offset(0, 4),
           ),
         ],
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(26),
+        borderRadius: BorderRadius.circular(28),
         child: Stack(
           children: [
             Positioned.fill(

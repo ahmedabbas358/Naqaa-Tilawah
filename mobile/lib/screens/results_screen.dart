@@ -193,6 +193,14 @@ class _ResultsScreenState extends State<ResultsScreen> {
                         ],
                       ),
 
+                      if (job.analysis.keptSec + job.analysis.removedSec > 0) ...[
+                        const SizedBox(height: 14),
+                        _TimeCompositionBar(
+                          keptSec: job.analysis.keptSec,
+                          removedSec: job.analysis.removedSec,
+                        ),
+                      ],
+
                       if (surahs.isNotEmpty) ...[
                         const SizedBox(height: 14),
                         Wrap(
@@ -201,10 +209,17 @@ class _ResultsScreenState extends State<ResultsScreen> {
                           alignment: WrapAlignment.center,
                           children: surahs
                               .map((s) => Chip(
-                                    label: Text(s, style: const TextStyle(fontSize: 12)),
+                                    label: Text(
+                                      s,
+                                      style: const TextStyle(
+                                        fontFamily: 'Amiri',
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
                                     backgroundColor: NaqaaColors.emerald.withValues(alpha: 0.14),
                                     side: BorderSide(
-                                        color: NaqaaColors.gold.withValues(alpha: 0.4)),
+                                        color: NaqaaColors.gold.withValues(alpha: 0.45)),
                                   ))
                               .toList(),
                         ),
@@ -391,8 +406,8 @@ class _SummaryBox extends StatelessWidget {
         padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(14),
-          color: NaqaaColors.emerald.withValues(alpha: 0.09),
-          border: Border.all(color: NaqaaColors.emerald.withValues(alpha: 0.16)),
+          color: NaqaaColors.emerald.withValues(alpha: 0.10),
+          border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.24)),
         ),
         child: Column(
           children: [
@@ -410,6 +425,109 @@ class _SummaryBox extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _TimeCompositionBar extends StatelessWidget {
+  final double keptSec;
+  final double removedSec;
+
+  const _TimeCompositionBar({
+    required this.keptSec,
+    required this.removedSec,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final total = keptSec + removedSec;
+    if (total <= 0) return const SizedBox.shrink();
+    final keptPct = ((keptSec / total) * 100).round().clamp(1, 99);
+    final keptFlex = keptPct;
+    final remFlex = 100 - keptFlex;
+    final muted = Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.68);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(14),
+        color: NaqaaColors.emerald.withValues(alpha: 0.07),
+        border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.2)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: const BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: NaqaaColors.emeraldBright,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    'صافي التلاوة (${keptSec.toStringAsFixed(0)}ث · $keptPct%)',
+                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                  ),
+                ],
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: const BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: NaqaaColors.gold,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    'مُزال (${removedSec.toStringAsFixed(0)}ث)',
+                    style: TextStyle(fontSize: 11, color: muted, fontWeight: FontWeight.w600),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: SizedBox(
+              height: 8,
+              child: Row(
+                children: [
+                  Expanded(
+                    flex: keptFlex,
+                    child: Container(
+                      decoration: const BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [NaqaaColors.emeraldMint, NaqaaColors.emeraldBright],
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (remFlex > 0)
+                    Expanded(
+                      flex: remFlex,
+                      child: Container(
+                        color: NaqaaColors.gold.withValues(alpha: 0.55),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

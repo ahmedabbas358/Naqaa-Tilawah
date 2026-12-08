@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="goldMetalM" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#FFF5D4"/>
+      <stop offset="28%" stop-color="#EACA70"/>
+      <stop offset="68%" stop-color="#C89B2D"/>
+      <stop offset="100%" stop-color="#966E14"/>
+    </linearGradient>
+    <linearGradient id="goldBarM" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFF6D6"/>
+      <stop offset="52%" stop-color="#E4BF5A"/>
+      <stop offset="100%" stop-color="#B5871E"/>
+    </linearGradient>
+    <linearGradient id="jadeBarM" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#5AF0B8"/>
+      <stop offset="100%" stop-color="#138259"/>
+    </linearGradient>
+  </defs>
+  <!-- Centered inside Android Adaptive Icon 66% safe zone -->
+  <g transform="translate(512 512) scale(0.70) translate(-512 -504)">
+    <g transform="translate(512 486)" opacity="0.36">
+      <rect x="-252" y="-252" width="504" height="504" rx="28" fill="none" stroke="url(#goldMetalM)" stroke-width="6"/>
+      <rect x="-252" y="-252" width="504" height="504" rx="28" transform="rotate(45)" fill="none" stroke="url(#goldMetalM)" stroke-width="6"/>
+    </g>
+    <path d="M 248 692 L 248 424 C 248 268 356 172 512 126 C 668 172 776 268 776 424 L 776 692"
+          fill="none" stroke="url(#goldMetalM)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 284 684 L 284 428 C 284 294 378 208 512 166 C 646 208 740 294 740 428 L 740 684"
+          fill="none" stroke="url(#goldMetalM)" stroke-opacity="0.58" stroke-width="6" stroke-linecap="round"/>
+    <path d="M 520 218 A 34 34 0 1 0 546 268 A 27 27 0 1 1 520 218 Z" fill="url(#goldBarM)"/>
+    <polygon points="532,232 536,240 544,244 536,248 532,256 528,248 520,244 528,240" fill="#FFF6D6"/>
+    <rect x="342" y="418" width="22" height="112" rx="11" fill="url(#jadeBarM)"/>
+    <rect x="394" y="384" width="24" height="180" rx="12" fill="url(#goldBarM)"/>
+    <rect x="446" y="352" width="26" height="244" rx="13" fill="url(#goldBarM)"/>
+    <rect x="498" y="324" width="28" height="300" rx="14" fill="url(#goldBarM)"/>
+    <rect x="552" y="352" width="26" height="244" rx="13" fill="url(#goldBarM)"/>
+    <rect x="606" y="384" width="24" height="180" rx="12" fill="url(#goldBarM)"/>
+    <rect x="660" y="418" width="22" height="112" rx="11" fill="url(#jadeBarM)"/>
+    <path d="M 206 720 Q 354 664 512 778 Q 670 664 818 720"
+          fill="none" stroke="url(#goldMetalM)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 232 762 Q 368 712 512 818 Q 656 712 792 762"
+          fill="none" stroke="#F7F4EC" stroke-opacity="0.94" stroke-width="11" stroke-linecap="round"/>
+    <polygon points="512,832 528,852 512,872 496,852" fill="url(#goldBarM)"/>
+  </g>
+</svg>

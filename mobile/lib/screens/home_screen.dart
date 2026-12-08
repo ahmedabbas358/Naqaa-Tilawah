@@ -267,21 +267,19 @@ class HomeScreen extends StatelessWidget {
                             const SizedBox(height: 14),
                             Container(
                               width: double.infinity,
-                              height: 48,
+                              height: 50,
                               decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(14),
-                                gradient: const LinearGradient(
-                                  colors: [
-                                    NaqaaColors.emeraldBright,
-                                    NaqaaColors.emerald
-                                  ],
+                                borderRadius: BorderRadius.circular(15),
+                                gradient: NaqaaColors.actionGradient,
+                                border: Border.all(
+                                  color: NaqaaColors.goldSoft.withValues(alpha: 0.45),
                                 ),
                                 boxShadow: [
                                   BoxShadow(
                                     color: NaqaaColors.emeraldBright
-                                        .withValues(alpha: 0.35),
-                                    blurRadius: 12,
-                                    offset: const Offset(0, 4),
+                                        .withValues(alpha: 0.38),
+                                    blurRadius: 16,
+                                    offset: const Offset(0, 5),
                                   ),
                                 ],
                               ),
@@ -514,31 +512,64 @@ class HomeScreen extends StatelessWidget {
                           ),
                           title: Text(j.title,
                               style: const TextStyle(fontWeight: FontWeight.w700)),
-                          subtitle: Text(
-                            j.status == 'completed'
-                                ? '${j.rakahsDetected} ركعات · نقاء ${j.purityScore}%'
-                                : j.stageMsg,
-                            style: const TextStyle(fontSize: 12),
+                          subtitle: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                j.status == 'completed'
+                                    ? '${j.rakahsDetected} ركعات · نقاء ${j.purityScore}%'
+                                    : j.stageMsg,
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              if (j.status == 'completed' && j.surahs.isNotEmpty)
+                                Text(
+                                  j.surahs.take(2).join(' · '),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontFamily: 'Amiri',
+                                    fontSize: 12.5,
+                                    color: NaqaaColors.goldSoft,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                            ],
                           ),
-                          trailing: j.purityScore > 0
-                              ? Container(
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (j.purityScore > 0)
+                                Container(
                                   padding: const EdgeInsets.symmetric(
-                                      horizontal: 8, vertical: 4),
+                                      horizontal: 9, vertical: 4),
                                   decoration: BoxDecoration(
                                     borderRadius: BorderRadius.circular(10),
                                     color:
-                                        NaqaaColors.emeraldBright.withValues(alpha: 0.15),
+                                        NaqaaColors.emeraldBright.withValues(alpha: 0.16),
+                                    border: Border.all(
+                                      color: NaqaaColors.gold.withValues(alpha: 0.25),
+                                    ),
                                   ),
                                   child: Text(
                                     '${j.purityScore}%',
                                     style: const TextStyle(
-                                      color: NaqaaColors.emeraldBright,
-                                      fontWeight: FontWeight.w700,
+                                      color: NaqaaColors.emeraldMint,
+                                      fontWeight: FontWeight.w800,
                                       fontSize: 12,
                                     ),
                                   ),
-                                )
-                              : null,
+                                ),
+                              if (j.status == 'completed') ...[
+                                const SizedBox(width: 6),
+                                const Icon(
+                                  Icons.chevron_left_rounded,
+                                  color: NaqaaColors.goldSoft,
+                                  size: 20,
+                                ),
+                              ],
+                            ],
+                          ),
                           onTap: () => onOpenJob(j),
                         ),
                       ),

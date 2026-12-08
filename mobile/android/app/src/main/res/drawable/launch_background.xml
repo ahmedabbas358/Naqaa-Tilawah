@@ -4,9 +4,15 @@
         <shape android:shape="rectangle">
             <gradient
                 android:angle="135"
-                android:startColor="#0C3B2A"
-                android:endColor="#061B14"
+                android:startColor="#0C3F2D"
+                android:centerColor="#062117"
+                android:endColor="#03120D"
                 android:type="linear" />
         </shape>
+    </item>
+    <item>
+        <bitmap
+            android:gravity="center"
+            android:src="@drawable/launch_emblem" />
     </item>
 </layer-list>

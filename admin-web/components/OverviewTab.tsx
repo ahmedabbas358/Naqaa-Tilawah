@@ -1,13 +1,13 @@
 "use client";
 
-import { Activity, Award, Clock, Crown, ShieldAlert, Users } from "lucide-react";
+import { Users, CheckCircle2, Sparkles, Clock, Gauge, Activity } from "lucide-react";
 import { OverviewStats, RemoteConfig } from "@/lib/api";
 
-const MODE_LABELS: Record<string, string> = {
+const MODE_AR: Record<string, string> = {
   merged: "تلاوة مدمجة",
   separate: "تلاوات منفصلة",
   rakahs: "كل ركعة كاملة",
-  clean: "تنظيف الصوت",
+  clean: "تنظيف الصوت فقط",
 };
 
 export default function OverviewTab({
@@ -19,34 +19,39 @@ export default function OverviewTab({
   config: RemoteConfig;
   ml: Record<string, unknown>;
 }) {
+  const purity = Math.max(0, Math.min(100, Math.round(overview.avg_purity || 0)));
+  const radius = 44;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset = circumference * (1 - purity / 100);
+
   const cards = [
     {
       label: "إجمالي المستخدمين",
       value: overview.users_total,
       sub: `نشط اليوم: ${overview.users_24h} · VIP: ${overview.users_vip}`,
       icon: Users,
-      accent: "text-[#1ca675]",
+      accent: "from-[#1db983] to-[#0f7751]",
     },
     {
-      label: "العمليات المكتملة",
+      label: "المعالجات المكتملة",
       value: overview.jobs_completed,
       sub: `قيد التنفيذ: ${overview.jobs_active} · أخطاء: ${overview.jobs_failed}`,
-      icon: Activity,
-      accent: "text-[#d4af37]",
+      icon: CheckCircle2,
+      accent: "from-[#4ce0a8] to-[#12704e]",
     },
     {
-      label: "متوسط درجة النقاء",
-      value: `${overview.avg_purity || 0}%`,
-      sub: "محسوب فعلياً من عزل الضجيج والفواصل",
-      icon: Award,
-      accent: "text-emerald-300",
+      label: "متوسط النقاء الصوتي",
+      value: `${purity}%`,
+      sub: `إجمالي العمليات: ${overview.jobs_total}`,
+      icon: Sparkles,
+      accent: "from-[#dfb953] to-[#9a7218]",
     },
     {
-      label: "إجمالي الصوت المعالج",
+      label: "دقائق التلاوة المعالجة",
       value: `${overview.total_audio_min} د`,
       sub: `إصدار التعلم الآلي: v${String(ml.version ?? 1)}`,
       icon: Clock,
-      accent: "text-amber-300",
+      accent: "from-[#38bdf8] to-[#0284c7]",
     },
   ];
 
@@ -54,40 +59,101 @@ export default function OverviewTab({
   const maxMode = Math.max(1, ...modeEntries.map(([, v]) => v));
 
   return (
-    <div className="space-y-6">
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+    <div className="space-y-6 animate-reveal">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         {cards.map((c) => (
-          <div key={c.label} className="card-glass rounded-2xl p-5 space-y-2">
+          <div
+            key={c.label}
+            className="card-glass rounded-2xl p-5 flex flex-col justify-between gap-3 hover:border-[#dfb953]/45 transition"
+          >
             <div className="flex items-center justify-between">
-              <span className="text-xs text-[#9ec4b2]">{c.label}</span>
-              <c.icon className={`w-5 h-5 ${c.accent}`} />
+              <span className="text-xs font-semibold text-[#9ac3b0]">{c.label}</span>
+              <div className={`w-9 h-9 rounded-xl bg-gradient-to-br ${c.accent} flex items-center justify-center shadow-md`}>
+                <c.icon className="w-4 h-4 text-white" />
+              </div>
             </div>
-            <div className="text-3xl font-extrabold text-[#f6f3ea]">{c.value}</div>
-            <div className="text-xs text-[#7da793]">{c.sub}</div>
+            <div className="text-3xl font-extrabold text-[#f7f4ec] tabular-nums">{c.value}</div>
+            <div className="text-xs text-[#8cb6a3]">{c.sub}</div>
           </div>
         ))}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="card-glass rounded-2xl p-6 space-y-4">
-          <h3 className="text-base font-bold text-[#f6f3ea] flex items-center gap-2">
-            <Crown className="w-4 h-4 text-[#d4af37]" />
-            توزيع أوضاع المعالجة
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Interactive Purity Radial Sanctuary Gauge */}
+        <div className="lg:col-span-4 card-sanctuary-glow rounded-2xl p-6 flex flex-col items-center justify-between gap-4 text-center">
+          <div className="flex items-center gap-2 text-xs font-bold text-[#f4df9b]">
+            <Gauge className="w-4 h-4" />
+            <span>مؤشر جودة التنقية الإجمالي</span>
+          </div>
+
+          <div className="relative w-32 h-32 flex items-center justify-center">
+            <svg viewBox="0 0 110 110" className="w-full h-full -rotate-90">
+              <defs>
+                <linearGradient id="naqaaPurityGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stopColor="#66edb9" />
+                  <stop offset="55%" stopColor="#1db983" />
+                  <stop offset="100%" stopColor="#dfb953" />
+                </linearGradient>
+              </defs>
+              <circle
+                cx="55"
+                cy="55"
+                r={radius}
+                fill="none"
+                stroke="rgba(223,185,83,0.14)"
+                strokeWidth="10"
+              />
+              <circle
+                cx="55"
+                cy="55"
+                r={radius}
+                fill="none"
+                stroke="url(#naqaaPurityGrad)"
+                strokeWidth="10"
+                strokeLinecap="round"
+                strokeDasharray={circumference}
+                strokeDashoffset={dashOffset}
+                className="transition-all duration-700"
+              />
+            </svg>
+            <div className="absolute inset-0 flex flex-col items-center justify-center">
+              <span className="text-2xl font-extrabold text-[#f7f4ec] tabular-nums">{purity}%</span>
+              <span className="text-[10px] text-[#9ac3b0]">نقاء صوتي</span>
+            </div>
+          </div>
+
+          <div className="w-full grid grid-cols-2 gap-2 text-xs">
+            <div className="rounded-xl bg-[#041811]/70 border border-[#dfb953]/20 py-2 px-3">
+              <div className="text-[#8cb6a3]">مكتملة</div>
+              <div className="font-bold text-[#4ce0a8] tabular-nums">{overview.jobs_completed}</div>
+            </div>
+            <div className="rounded-xl bg-[#041811]/70 border border-[#dfb953]/20 py-2 px-3">
+              <div className="text-[#8cb6a3]">مُتعثّرة</div>
+              <div className="font-bold text-rose-300 tabular-nums">{overview.jobs_failed}</div>
+            </div>
+          </div>
+        </div>
+
+        {/* Mode Distribution */}
+        <div className="lg:col-span-4 card-glass rounded-2xl p-6 space-y-4">
+          <h3 className="text-sm font-bold text-[#f4df9b] flex items-center gap-2">
+            <Activity className="w-4 h-4" />
+            <span>توزيع أنماط المعالجة المستخدمة</span>
           </h3>
           {modeEntries.length === 0 ? (
-            <p className="text-sm text-[#89b19e]">لا توجد عمليات مسجلة حتى الآن.</p>
+            <p className="text-xs text-[#8cb6a3]">لا توجد معالجات مسجلة حتى الآن.</p>
           ) : (
-            <div className="space-y-3">
+            <div className="space-y-3.5">
               {modeEntries.map(([mode, count]) => (
-                <div key={mode} className="space-y-1">
-                  <div className="flex justify-between text-xs text-[#cce3d8]">
-                    <span>{MODE_LABELS[mode] || mode}</span>
-                    <span>{count} عملية</span>
+                <div key={mode} className="space-y-1.5">
+                  <div className="flex justify-between text-xs">
+                    <span className="text-[#f7f4ec] font-semibold">{MODE_AR[mode] || mode}</span>
+                    <span className="text-[#f4df9b] font-bold tabular-nums">{count}</span>
                   </div>
-                  <div className="h-2.5 rounded-full bg-[#061b14] overflow-hidden">
+                  <div className="h-2.5 rounded-full bg-[#041811] overflow-hidden border border-[#dfb953]/15">
                     <div
-                      className="h-full rounded-full bg-gradient-to-l from-[#1ca675] to-[#d4af37]"
-                      style={{ width: `${Math.round((count / maxMode) * 100)}%` }}
+                      className="h-full rounded-full bg-gradient-to-l from-[#dfb953] via-[#1db983] to-[#0f7751]"
+                      style={{ width: `${Math.max(8, Math.round((count / maxMode) * 100))}%` }}
                     />
                   </div>
                 </div>
@@ -96,31 +162,29 @@ export default function OverviewTab({
           )}
         </div>
 
-        <div className="card-glass rounded-2xl p-6 space-y-4">
-          <h3 className="text-base font-bold text-[#f6f3ea] flex items-center gap-2">
-            <ShieldAlert className="w-4 h-4 text-[#1ca675]" />
-            حالة التحكم اللحظية بالتطبيق
-          </h3>
+        {/* System Health */}
+        <div className="lg:col-span-4 card-glass rounded-2xl p-6 space-y-4">
+          <h3 className="text-sm font-bold text-[#f4df9b]">الحالة الحية للتطبيق</h3>
           <div className="grid grid-cols-2 gap-3 text-sm">
-            <div className="rounded-xl bg-[#072017] p-3.5 border border-[#1ca675]/20">
-              <div className="text-xs text-[#89b19e]">وضع الصيانة</div>
-              <div className={`font-bold mt-1 ${config.maintenance_mode ? "text-amber-400" : "text-emerald-400"}`}>
+            <div className="rounded-xl bg-[#051a13] p-3.5 border border-[#1db983]/20">
+              <div className="text-xs text-[#8cb6a3]">وضع الصيانة</div>
+              <div className={`font-bold mt-1 text-xs ${config.maintenance_mode ? "text-amber-400" : "text-emerald-400"}`}>
                 {config.maintenance_mode ? "مفعّل الآن" : "التطبيق يعمل طبيعياً"}
               </div>
             </div>
-            <div className="rounded-xl bg-[#072017] p-3.5 border border-[#1ca675]/20">
-              <div className="text-xs text-[#89b19e]">أقل إصدار مطلوب</div>
-              <div className="font-bold mt-1 text-[#f6f3ea]" dir="ltr">
+            <div className="rounded-xl bg-[#051a13] p-3.5 border border-[#1db983]/20">
+              <div className="text-xs text-[#8cb6a3]">أدنى إصدار / الأحدث</div>
+              <div className="font-bold mt-1 text-[#f7f4ec] text-xs tabular-nums" dir="ltr">
                 v{config.min_app_version} / v{config.latest_app_version}
               </div>
             </div>
-            <div className="rounded-xl bg-[#072017] p-3.5 border border-[#1ca675]/20">
-              <div className="text-xs text-[#89b19e]">استيراد يوتيوب والروابط</div>
-              <div className="font-bold mt-1 text-[#f6f3ea]">{config.allow_youtube ? "مسموح" : "متوقف"}</div>
+            <div className="rounded-xl bg-[#051a13] p-3.5 border border-[#1db983]/20">
+              <div className="text-xs text-[#8cb6a3]">جلب يوتيوب</div>
+              <div className="font-bold mt-1 text-[#f7f4ec] text-xs">{config.allow_youtube ? "مسموح" : "متوقف"}</div>
             </div>
-            <div className="rounded-xl bg-[#072017] p-3.5 border border-[#1ca675]/20">
-              <div className="text-xs text-[#89b19e]">المحظورون حالياً</div>
-              <div className="font-bold mt-1 text-red-300">{overview.users_banned} حساب</div>
+            <div className="rounded-xl bg-[#051a13] p-3.5 border border-[#1db983]/20">
+              <div className="text-xs text-[#8cb6a3]">المحظورون حالياً</div>
+              <div className="font-bold mt-1 text-rose-300 text-xs tabular-nums">{overview.users_banned} حساب</div>
             </div>
           </div>
         </div>

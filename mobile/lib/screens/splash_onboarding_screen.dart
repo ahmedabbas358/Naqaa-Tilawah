@@ -54,15 +54,35 @@ class _SplashOnboardingScreenState extends State<SplashOnboardingScreen> {
                 padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
                 child: Column(
                   children: [
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton(
-                        onPressed: widget.onComplete,
-                        child: const Text(
-                          'تخطي',
-                          style: TextStyle(color: NaqaaColors.textMutedDark),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            color: NaqaaColors.gold.withValues(alpha: 0.14),
+                            border: Border.all(
+                              color: NaqaaColors.gold.withValues(alpha: 0.32),
+                            ),
+                          ),
+                          child: Text(
+                            '${_page + 1} / ${_slides.length}',
+                            style: const TextStyle(
+                              color: NaqaaColors.goldSoft,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
                         ),
-                      ),
+                        TextButton(
+                          onPressed: widget.onComplete,
+                          child: const Text(
+                            'تخطي',
+                            style: TextStyle(color: NaqaaColors.textMutedDark),
+                          ),
+                        ),
+                      ],
                     ),
                     const Spacer(),
                     const StaggeredReveal(
@@ -127,10 +147,18 @@ class _SplashOnboardingScreenState extends State<SplashOnboardingScreen> {
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
                                   Container(
-                                    padding: const EdgeInsets.all(10),
+                                    padding: const EdgeInsets.all(11),
                                     decoration: BoxDecoration(
                                       shape: BoxShape.circle,
-                                      color: NaqaaColors.gold.withValues(alpha: 0.14),
+                                      gradient: LinearGradient(
+                                        colors: [
+                                          NaqaaColors.gold.withValues(alpha: 0.24),
+                                          NaqaaColors.emerald.withValues(alpha: 0.22),
+                                        ],
+                                      ),
+                                      border: Border.all(
+                                        color: NaqaaColors.gold.withValues(alpha: 0.42),
+                                      ),
                                     ),
                                     child: Icon(s.icon, color: NaqaaColors.goldSoft, size: 28),
                                   ),
@@ -197,15 +225,13 @@ class _SplashOnboardingScreenState extends State<SplashOnboardingScreen> {
                           height: 54,
                           decoration: BoxDecoration(
                             borderRadius: BorderRadius.circular(18),
-                            gradient: const LinearGradient(
-                              colors: [NaqaaColors.emeraldBright, NaqaaColors.emerald],
-                            ),
+                            gradient: NaqaaColors.actionGradient,
                             border: Border.all(
-                                color: NaqaaColors.gold.withValues(alpha: 0.45)),
+                                color: NaqaaColors.goldSoft.withValues(alpha: 0.48)),
                             boxShadow: [
                               BoxShadow(
-                                color: NaqaaColors.emeraldBright.withValues(alpha: 0.35),
-                                blurRadius: 18,
+                                color: NaqaaColors.emeraldBright.withValues(alpha: 0.38),
+                                blurRadius: 20,
                                 offset: const Offset(0, 6),
                               ),
                             ],

@@ -49,6 +49,14 @@ export interface AnnouncementItem {
   created_at: number;
 }
 
+export interface JobOutputFile {
+  filename: string;
+  size_bytes?: number;
+  duration_sec?: number;
+  blob_url?: string;
+  stream_path?: string;
+}
+
 export interface AppJob {
   job_id: string;
   user_id: string;
@@ -64,6 +72,7 @@ export interface AppJob {
   surahs: string[];
   purity_score: number;
   analysis: Record<string, unknown>;
+  output_files?: JobOutputFile[];
   feedback: string;
   error_msg: string;
   engine_used: string;
@@ -87,6 +96,12 @@ export interface OverviewStats {
 
 const TOKEN_KEY = "naqaa_admin_jwt";
 const BASE_URL = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "");
+
+export function resolveApiUrl(pathOrUrl: string): string {
+  if (!pathOrUrl) return "";
+  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
+  return `${BASE_URL}${pathOrUrl.startsWith("/") ? "" : "/"}${pathOrUrl}`;
+}
 
 export function getStoredToken(): string {
   if (typeof window === "undefined") return "";

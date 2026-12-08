@@ -111,8 +111,8 @@ class CinematicAuroraBackdrop extends StatelessWidget {
           begin: Alignment.topRight,
           end: Alignment.bottomLeft,
           colors: dark
-              ? const [Color(0xFF0B3526), Color(0xFF061C14), Color(0xFF04130E)]
-              : const [Color(0xFFF8F6EE), Color(0xFFF3EFE2), Color(0xFFEBE6D5)],
+              ? const [Color(0xFF0A3224), Color(0xFF041811), Color(0xFF020D09)]
+              : const [Color(0xFFF9F6EE), Color(0xFFF3EEE0), Color(0xFFEBE4D2)],
         ),
       ),
       child: Stack(

@@ -33,17 +33,19 @@ class MiniPlayerBar extends StatelessWidget {
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(20),
                 gradient: LinearGradient(
+                  begin: Alignment.topRight,
+                  end: Alignment.bottomLeft,
                   colors: [
-                    const Color(0xFF124D37).withValues(alpha: 0.92),
-                    const Color(0xFF072318).withValues(alpha: 0.96),
+                    const Color(0xFF114B36).withValues(alpha: 0.94),
+                    const Color(0xFF051C13).withValues(alpha: 0.97),
                   ],
                 ),
-                border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.42)),
+                border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.46), width: 1.1),
                 boxShadow: [
                   BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.32),
-                    blurRadius: 16,
-                    offset: const Offset(0, 6),
+                    color: Colors.black.withValues(alpha: 0.40),
+                    blurRadius: 20,
+                    offset: const Offset(0, 8),
                   ),
                 ],
               ),

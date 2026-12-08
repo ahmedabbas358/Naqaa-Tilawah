@@ -1,3 +1,4 @@
+import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'core/app_state.dart';
 import 'core/l10n.dart';
@@ -297,6 +298,7 @@ class _RootRouterState extends State<_RootRouter> {
 
         if (isWide) {
           final isExtended = constraints.maxWidth >= 1120;
+          final isDark = Theme.of(context).brightness == Brightness.dark;
           // Adaptive Tablet / Web / Windows Desktop NavigationRail shell
           return Scaffold(
             body: CinematicAuroraBackdrop(
@@ -304,12 +306,14 @@ class _RootRouterState extends State<_RootRouter> {
                 children: [
                   Container(
                     decoration: BoxDecoration(
-                      color: Theme.of(context).colorScheme.surface.withValues(alpha: 0.92),
+                      color: isDark
+                          ? NaqaaColors.deepForest.withValues(alpha: 0.96)
+                          : const Color(0xFFF3EFE3).withValues(alpha: 0.96),
                       border: Border(
                         left: BorderSide(
-                            color: NaqaaColors.gold.withValues(alpha: 0.22)),
+                            color: NaqaaColors.gold.withValues(alpha: 0.24)),
                         right: BorderSide(
-                            color: NaqaaColors.gold.withValues(alpha: 0.22)),
+                            color: NaqaaColors.gold.withValues(alpha: 0.24)),
                       ),
                     ),
                     child: NavigationRail(
@@ -320,9 +324,59 @@ class _RootRouterState extends State<_RootRouter> {
                       selectedIndex: s.navIndex,
                       onDestinationSelected: (i) => setState(() => s.navIndex = i),
                       backgroundColor: Colors.transparent,
-                      leading: const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 16),
-                        child: NaqaaLogoBadge(size: 52),
+                      indicatorColor:
+                          NaqaaColors.emerald.withValues(alpha: isDark ? 0.36 : 0.16),
+                      indicatorShape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(
+                          color: NaqaaColors.gold.withValues(alpha: 0.38),
+                        ),
+                      ),
+                      selectedIconTheme: IconThemeData(
+                        color: isDark ? NaqaaColors.goldSoft : NaqaaColors.emerald,
+                      ),
+                      selectedLabelTextStyle: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 12.5,
+                        color: isDark ? NaqaaColors.goldSoft : NaqaaColors.emerald,
+                      ),
+                      leading: Padding(
+                        padding: EdgeInsets.symmetric(
+                          vertical: 16,
+                          horizontal: isExtended ? 14 : 6,
+                        ),
+                        child: isExtended
+                            ? Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const NaqaaLogoBadge(size: 46),
+                                  const SizedBox(width: 10),
+                                  Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        str.appName,
+                                        style: const TextStyle(
+                                          fontSize: 15.5,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                      Text(
+                                        'Naqaa Studio',
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: isDark
+                                              ? NaqaaColors.goldSoft
+                                              : NaqaaColors.goldBronze,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              )
+                            : const NaqaaLogoBadge(size: 48),
                       ),
                       destinations: [
                         NavigationRailDestination(
@@ -375,7 +429,8 @@ class _RootRouterState extends State<_RootRouter> {
           );
         }
 
-        // Standard Mobile NavigationBar + Floating MiniPlayer
+        // Frosted Sanctuary Glass NavigationBar + Floating MiniPlayer
+        final isDark = Theme.of(context).brightness == Brightness.dark;
         return Scaffold(
           body: CinematicAuroraBackdrop(
             child: IndexedStack(index: s.navIndex, children: pages),
@@ -387,31 +442,57 @@ class _RootRouterState extends State<_RootRouter> {
                 state: s,
                 onTap: () => _openMiniPlayerTarget(s),
               ),
-              NavigationBar(
-                selectedIndex: s.navIndex,
-                onDestinationSelected: (i) => setState(() => s.navIndex = i),
-                destinations: [
-                  NavigationDestination(
-                    icon: const Icon(Icons.home_outlined),
-                    selectedIcon: const Icon(Icons.home_rounded),
-                    label: str.tabHome,
+              ClipRect(
+                child: BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: isDark
+                          ? NaqaaColors.deepForest.withValues(alpha: 0.90)
+                          : const Color(0xFFF7F4EC).withValues(alpha: 0.94),
+                      border: Border(
+                        top: BorderSide(
+                          color: NaqaaColors.gold.withValues(alpha: isDark ? 0.24 : 0.28),
+                          width: 0.9,
+                        ),
+                      ),
+                    ),
+                    child: NavigationBar(
+                      backgroundColor: Colors.transparent,
+                      elevation: 0,
+                      indicatorColor:
+                          NaqaaColors.emerald.withValues(alpha: isDark ? 0.34 : 0.16),
+                      selectedIndex: s.navIndex,
+                      onDestinationSelected: (i) => setState(() => s.navIndex = i),
+                      destinations: [
+                        NavigationDestination(
+                          icon: const Icon(Icons.home_outlined),
+                          selectedIcon: Icon(Icons.home_rounded,
+                              color: isDark ? NaqaaColors.goldSoft : NaqaaColors.emerald),
+                          label: str.tabHome,
+                        ),
+                        NavigationDestination(
+                          icon: const Icon(Icons.library_music_outlined),
+                          selectedIcon: Icon(Icons.library_music_rounded,
+                              color: isDark ? NaqaaColors.goldSoft : NaqaaColors.emerald),
+                          label: str.tabLibrary,
+                        ),
+                        NavigationDestination(
+                          icon: const Icon(Icons.history_rounded),
+                          selectedIcon: Icon(Icons.history_toggle_off_rounded,
+                              color: isDark ? NaqaaColors.goldSoft : NaqaaColors.emerald),
+                          label: str.tabHistory,
+                        ),
+                        NavigationDestination(
+                          icon: const Icon(Icons.settings_outlined),
+                          selectedIcon: Icon(Icons.settings_rounded,
+                              color: isDark ? NaqaaColors.goldSoft : NaqaaColors.emerald),
+                          label: str.tabSettings,
+                        ),
+                      ],
+                    ),
                   ),
-                  NavigationDestination(
-                    icon: const Icon(Icons.library_music_outlined),
-                    selectedIcon: const Icon(Icons.library_music_rounded),
-                    label: str.tabLibrary,
-                  ),
-                  NavigationDestination(
-                    icon: const Icon(Icons.history_rounded),
-                    selectedIcon: const Icon(Icons.history_toggle_off_rounded),
-                    label: str.tabHistory,
-                  ),
-                  NavigationDestination(
-                    icon: const Icon(Icons.settings_outlined),
-                    selectedIcon: const Icon(Icons.settings_rounded),
-                    label: str.tabSettings,
-                  ),
-                ],
+                ),
               ),
             ],
           ),

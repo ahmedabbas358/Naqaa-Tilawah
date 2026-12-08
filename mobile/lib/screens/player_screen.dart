@@ -98,7 +98,7 @@ class PlayerScreen extends StatelessWidget {
                   gradient: const LinearGradient(
                     begin: Alignment.topRight,
                     end: Alignment.bottomLeft,
-                    colors: [Color(0xFF17845B), Color(0xFF0A3928), Color(0xFF061E15)],
+                    colors: [Color(0xFF17855B), Color(0xFF093625), Color(0xFF03120D)],
                   ),
                   border: Border.all(
                       color: NaqaaColors.gold.withValues(alpha: 0.45), width: 1.4),
@@ -134,7 +134,20 @@ class PlayerScreen extends StatelessWidget {
                       Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const NaqaaLogoBadge(size: 78),
+                          Container(
+                            padding: const EdgeInsets.all(6),
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              boxShadow: [
+                                BoxShadow(
+                                  color: NaqaaColors.gold.withValues(alpha: 0.24),
+                                  blurRadius: 24,
+                                  spreadRadius: 2,
+                                ),
+                              ],
+                            ),
+                            child: const NaqaaLogoBadge(size: 84),
+                          ),
                           const SizedBox(height: 10),
                           Row(
                             mainAxisSize: MainAxisSize.min,
@@ -243,27 +256,29 @@ class PlayerScreen extends StatelessWidget {
                     }
                   },
                   child: Container(
-                    width: 72,
-                    height: 72,
+                    width: 76,
+                    height: 76,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
-                      gradient: const LinearGradient(
-                        colors: [NaqaaColors.emeraldBright, NaqaaColors.emerald],
-                      ),
+                      gradient: NaqaaColors.actionGradient,
                       border: Border.all(
-                          color: NaqaaColors.gold.withValues(alpha: 0.55), width: 1.5),
+                          color: NaqaaColors.goldSoft.withValues(alpha: 0.72), width: 1.6),
                       boxShadow: [
                         BoxShadow(
                           color: NaqaaColors.emeraldBright.withValues(alpha: 0.45),
-                          blurRadius: 22,
+                          blurRadius: 24,
                           spreadRadius: 2,
+                        ),
+                        BoxShadow(
+                          color: NaqaaColors.gold.withValues(alpha: 0.18),
+                          blurRadius: 16,
                         ),
                       ],
                     ),
                     child: Icon(
                       state.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
                       color: Colors.white,
-                      size: 40,
+                      size: 42,
                     ),
                   ),
                 ),
@@ -343,8 +358,12 @@ class PlayerScreen extends StatelessWidget {
                   final endS = seg.surahEndSec ?? startS;
                   final isCurrent = approxOriginalSec >= startS && approxOriginalSec <= endS;
                   return ActionChip(
+                    avatar: isCurrent
+                        ? const Icon(Icons.graphic_eq_rounded,
+                            size: 15, color: NaqaaColors.goldSoft)
+                        : null,
                     backgroundColor: isCurrent
-                        ? NaqaaColors.emerald.withValues(alpha: 0.45)
+                        ? NaqaaColors.emerald.withValues(alpha: 0.48)
                         : NaqaaColors.darkSurface,
                     side: BorderSide(
                       color: isCurrent
@@ -354,9 +373,10 @@ class PlayerScreen extends StatelessWidget {
                     label: Text(
                       'ركعة ${seg.rakah}: ${seg.surah} (${startS.toStringAsFixed(0)}ث)',
                       style: TextStyle(
+                        fontFamily: 'Amiri',
                         color: isCurrent ? NaqaaColors.goldSoft : Colors.white,
-                        fontWeight: isCurrent ? FontWeight.w800 : FontWeight.w500,
-                        fontSize: 12,
+                        fontWeight: isCurrent ? FontWeight.w800 : FontWeight.w600,
+                        fontSize: 13.5,
                       ),
                     ),
                     onPressed: () {

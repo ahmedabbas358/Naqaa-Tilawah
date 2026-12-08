@@ -17,6 +17,7 @@ import AuthGate from "@/components/AuthGate";
 import JobsTab from "@/components/JobsTab";
 import MLTab from "@/components/MLTab";
 import OverviewTab from "@/components/OverviewTab";
+import { NaqaaBrandMark } from "@/components/NaqaaBrandMark";
 import RemoteControlTab from "@/components/RemoteControlTab";
 import UsersTab from "@/components/UsersTab";
 
@@ -117,15 +118,13 @@ export default function AdminDashboardPage() {
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row">
-      <aside className="lg:w-64 bg-[#071f17]/95 border-b lg:border-b-0 lg:border-l border-[#1ca675]/20 p-5 flex flex-col justify-between gap-6">
+      <aside className="lg:w-64 bg-[#041811]/95 border-b lg:border-b-0 lg:border-l border-[#dfb953]/20 p-5 flex flex-col justify-between gap-6">
         <div className="space-y-6">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#1ca675] to-[#0b3e2d] border border-[#d4af37]/50 flex items-center justify-center font-extrabold text-[#d4af37]">
-                ن
-              </div>
+              <NaqaaBrandMark size={44} className="rounded-xl shadow-lg ring-1 ring-[#dfb953]/30 shrink-0" />
               <div>
-                <div className="font-bold text-sm text-[#f6f3ea]">نقاء التلاوة</div>
+                <div className="font-extrabold text-sm text-[#f7f4ec]">نقاء التلاوة</div>
                 <div className="text-[11px] text-[#8fb8a4]">لوحة الإدارة والتحكم</div>
               </div>
             </div>
@@ -148,8 +147,8 @@ export default function AdminDashboardPage() {
                 onClick={() => setTab(n.id)}
                 className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition whitespace-nowrap ${
                   tab === n.id
-                    ? "bg-gradient-to-l from-[#1ca675] to-[#12704e] text-white shadow"
-                    : "text-[#a6c9b8] hover:bg-[#103629]/60"
+                    ? "bg-gradient-to-l from-[#1db983] to-[#0f7751] text-white border border-[#f4df9b]/30 shadow-lg"
+                    : "text-[#9ac3b0] hover:bg-[#0d2f23]/75 hover:text-[#f7f4ec]"
                 }`}
               >
                 <n.icon className="w-4 h-4" />
@@ -178,10 +177,24 @@ export default function AdminDashboardPage() {
       </aside>
 
       <main className="flex-1 p-5 lg:p-8 space-y-6 max-w-7xl w-full mx-auto">
-        <header className="flex items-center justify-between gap-4">
-          <h1 className="text-xl font-extrabold text-[#f6f3ea]">
-            {navItems.find((i) => i.id === tab)?.label}
-          </h1>
+        <header className="flex flex-wrap items-center justify-between gap-4 card-glass rounded-2xl px-5 py-3.5">
+          <div className="flex items-center gap-3">
+            <h1 className="text-xl font-extrabold text-[#f7f4ec]">
+              {navItems.find((i) => i.id === tab)?.label}
+            </h1>
+            {config && (
+              <span
+                className={`hidden sm:inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-bold border ${
+                  config.maintenance_mode
+                    ? "bg-amber-500/15 text-amber-300 border-amber-400/30"
+                    : "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
+                }`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${config.maintenance_mode ? "bg-amber-400" : "bg-emerald-400 animate-pulse"}`} />
+                {config.maintenance_mode ? "وضع الصيانة" : "النظام يعمل"}
+              </span>
+            )}
+          </div>
           <button
             onClick={() => loadAll()}
             className="rounded-xl card-glass px-3.5 py-2 text-xs text-[#cce3d8] flex items-center gap-1.5 hover:border-[#d4af37]/50"

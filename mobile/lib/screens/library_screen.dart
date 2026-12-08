@@ -51,8 +51,31 @@ class _LibraryScreenState extends State<LibraryScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('مكتبتي',
-                      style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('مكتبتي',
+                          style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: NaqaaColors.emerald.withValues(alpha: 0.16),
+                          border: Border.all(
+                            color: NaqaaColors.gold.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: Text(
+                          '${completed.length} تلاوة منقاة',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: NaqaaColors.goldSoft,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                   const SizedBox(height: 10),
                   TextField(
                     onChanged: (v) => setState(() => _query = v),
@@ -102,13 +125,37 @@ class _LibraryScreenState extends State<LibraryScreen> {
                             ),
                             title: Text(j.title,
                                 style: const TextStyle(fontWeight: FontWeight.w700)),
-                            subtitle: Text(
-                              '${j.rakahsDetected} ركعة · نقاء ${j.purityScore}% · ${j.outputFiles.length} ملف',
-                              style: const TextStyle(fontSize: 12),
+                            subtitle: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  '${j.rakahsDetected} ركعة · نقاء ${j.purityScore}% · ${j.outputFiles.length} ملف',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                                if (j.surahs.isNotEmpty)
+                                  Text(
+                                    j.surahs.take(3).join(' · '),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontFamily: 'Amiri',
+                                      fontSize: 12.5,
+                                      color: NaqaaColors.goldSoft,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                              ],
                             ),
                             trailing: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
+                                IconButton(
+                                  tooltip: 'تشغيل',
+                                  icon: const Icon(Icons.play_circle_filled_rounded,
+                                      color: NaqaaColors.emeraldBright),
+                                  onPressed: () => widget.onPlayJob(j),
+                                ),
                                 IconButton(
                                   icon: Icon(
                                     isFav ? Icons.favorite : Icons.favorite_border,

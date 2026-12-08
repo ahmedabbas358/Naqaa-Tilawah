@@ -17,6 +17,7 @@ class _AuthScreenState extends State<AuthScreen> {
   bool _isRegister = false;
   bool _awaitingOtp = false;
   bool _showServerBox = false;
+  bool _obscurePassword = true;
   bool _busy = false;
   String _error = '';
   String _info = '';
@@ -224,6 +225,87 @@ class _AuthScreenState extends State<AuthScreen> {
                         ),
                         child: Column(
                           children: [
+                            Container(
+                              padding: const EdgeInsets.all(4),
+                              margin: const EdgeInsets.only(bottom: 16),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(14),
+                                color: Colors.black.withValues(alpha: 0.25),
+                                border: Border.all(
+                                  color: NaqaaColors.gold.withValues(alpha: 0.22),
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: GestureDetector(
+                                      onTap: () => setState(() {
+                                        _isRegister = false;
+                                        _awaitingOtp = false;
+                                        _otpCtrl.clear();
+                                        _error = '';
+                                        _info = '';
+                                      }),
+                                      child: AnimatedContainer(
+                                        duration: const Duration(milliseconds: 220),
+                                        padding: const EdgeInsets.symmetric(vertical: 9),
+                                        decoration: BoxDecoration(
+                                          borderRadius: BorderRadius.circular(10),
+                                          gradient: !_isRegister
+                                              ? NaqaaColors.actionGradient
+                                              : null,
+                                        ),
+                                        child: Center(
+                                          child: Text(
+                                            'الدخول',
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w800,
+                                              color: !_isRegister
+                                                  ? Colors.white
+                                                  : NaqaaColors.textMutedDark,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  Expanded(
+                                    child: GestureDetector(
+                                      onTap: () => setState(() {
+                                        _isRegister = true;
+                                        _awaitingOtp = false;
+                                        _otpCtrl.clear();
+                                        _error = '';
+                                        _info = '';
+                                      }),
+                                      child: AnimatedContainer(
+                                        duration: const Duration(milliseconds: 220),
+                                        padding: const EdgeInsets.symmetric(vertical: 9),
+                                        decoration: BoxDecoration(
+                                          borderRadius: BorderRadius.circular(10),
+                                          gradient: _isRegister
+                                              ? NaqaaColors.actionGradient
+                                              : null,
+                                        ),
+                                        child: Center(
+                                          child: Text(
+                                            'حساب جديد',
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w800,
+                                              color: _isRegister
+                                                  ? Colors.white
+                                                  : NaqaaColors.textMutedDark,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                             AnimatedSize(
                               duration: const Duration(milliseconds: 240),
                               curve: Curves.easeOutCubic,
@@ -256,11 +338,26 @@ class _AuthScreenState extends State<AuthScreen> {
                             if (!(_isRegister && _awaitingOtp))
                               TextField(
                                 controller: _passCtrl,
-                                obscureText: true,
+                                obscureText: _obscurePassword,
                                 style: const TextStyle(color: Colors.white),
-                                decoration: const InputDecoration(
+                                decoration: InputDecoration(
                                   labelText: 'كلمة المرور',
-                                  prefixIcon: Icon(Icons.lock_outline),
+                                  prefixIcon: const Icon(Icons.lock_outline),
+                                  suffixIcon: IconButton(
+                                    tooltip: _obscurePassword
+                                        ? 'إظهار كلمة المرور'
+                                        : 'إخفاء كلمة المرور',
+                                    icon: Icon(
+                                      _obscurePassword
+                                          ? Icons.visibility_outlined
+                                          : Icons.visibility_off_outlined,
+                                      color: NaqaaColors.goldSoft.withValues(alpha: 0.78),
+                                      size: 20,
+                                    ),
+                                    onPressed: () => setState(
+                                      () => _obscurePassword = !_obscurePassword,
+                                    ),
+                                  ),
                                 ),
                               ),
                             if (_isRegister && _awaitingOtp) ...[
@@ -349,9 +446,17 @@ class _AuthScreenState extends State<AuthScreen> {
                                 height: 50,
                                 decoration: BoxDecoration(
                                   borderRadius: BorderRadius.circular(14),
-                                  gradient: const LinearGradient(
-                                    colors: [NaqaaColors.emeraldBright, NaqaaColors.emerald],
+                                  gradient: NaqaaColors.actionGradient,
+                                  border: Border.all(
+                                    color: NaqaaColors.goldSoft.withValues(alpha: 0.45),
                                   ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: NaqaaColors.emeraldBright.withValues(alpha: 0.35),
+                                      blurRadius: 16,
+                                      offset: const Offset(0, 5),
+                                    ),
+                                  ],
                                 ),
                                 child: Center(
                                   child: Text(

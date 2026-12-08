@@ -231,4 +231,30 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('البريد غير موثّق'), findsOneWidget);
   });
+
+  testWidgets('Upgraded AuthScreen tabs, password toggle, and Sanctuary branding render',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
+    final state = NaqaaAppState();
+    await state.init(skipRemoteFetch: true);
+
+    await tester.pumpWidget(NaqaaTilawahApp(state: state));
+    await tester.pumpAndSettle();
+
+    expect(find.text('الدخول'), findsOneWidget);
+    expect(find.text('حساب جديد'), findsOneWidget);
+    final eyeBtn = find.byIcon(Icons.visibility_outlined);
+    expect(eyeBtn, findsOneWidget);
+
+    await tester.ensureVisible(eyeBtn);
+    await tester.tap(eyeBtn);
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.visibility_off_outlined), findsOneWidget);
+
+    final regTab = find.text('حساب جديد');
+    await tester.ensureVisible(regTab);
+    await tester.tap(regTab);
+    await tester.pumpAndSettle();
+    expect(find.text('الاسم'), findsOneWidget);
+  });
 }

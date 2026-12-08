@@ -1,23 +1,45 @@
 import 'package:flutter/material.dart';
 
 class NaqaaColors {
-  // Brand Emerald & Gold palette aligned with the Naqaa Tilawah visual identity
-  static const Color deepForest = Color(0xFF061B14);
-  static const Color darkCard = Color(0xFF0B291E);
-  static const Color darkSurface = Color(0xFF103729);
-  static const Color emerald = Color(0xFF127A54);
-  static const Color emeraldBright = Color(0xFF1CA675);
-  static const Color gold = Color(0xFFD4AF37);
-  static const Color goldSoft = Color(0xFFE7CA6B);
-  static const Color creamBg = Color(0xFFF6F4EC);
+  // Royal Haramain Sanctuary & Sovereign Champagne Gold palette
+  static const Color deepForest = Color(0xFF03120D);
+  static const Color darkCard = Color(0xFF082219);
+  static const Color darkSurface = Color(0xFF0D2F23);
+  static const Color darkElevated = Color(0xFF123C2D);
+  static const Color emerald = Color(0xFF0F7751);
+  static const Color emeraldBright = Color(0xFF1DB983);
+  static const Color emeraldMint = Color(0xFF4CE0A8);
+  static const Color gold = Color(0xFFDFB953);
+  static const Color goldSoft = Color(0xFFF4DF9B);
+  static const Color goldBronze = Color(0xFF9A7218);
+  static const Color creamBg = Color(0xFFF7F4EC);
   static const Color creamCard = Color(0xFFFFFFFF);
-  static const Color creamSoft = Color(0xFFEDE9DC);
-  static const Color textDark = Color(0xFF102A20);
-  static const Color textMutedLight = Color(0xFF5C776C);
-  static const Color textLight = Color(0xFFF5F3EA);
-  static const Color textMutedDark = Color(0xFF9AC2B0);
-  static const Color danger = Color(0xFFD9534F);
-  static const Color warning = Color(0xFFE6A23C);
+  static const Color creamSoft = Color(0xFFECE6D6);
+  static const Color textDark = Color(0xFF0D241B);
+  static const Color textMutedLight = Color(0xFF536E62);
+  static const Color textLight = Color(0xFFF7F4EC);
+  static const Color textMutedDark = Color(0xFF97BEB0);
+  static const Color danger = Color(0xFFE0524E);
+  static const Color warning = Color(0xFFF0B449);
+  static const Color info = Color(0xFF4FB6D6);
+
+  static const LinearGradient heroGradient = LinearGradient(
+    begin: Alignment.topRight,
+    end: Alignment.bottomLeft,
+    colors: [Color(0xFF18885E), Color(0xFF0B3C2B), Color(0xFF041911)],
+  );
+
+  static const LinearGradient actionGradient = LinearGradient(
+    begin: Alignment.centerRight,
+    end: Alignment.centerLeft,
+    colors: [emeraldBright, emerald],
+  );
+
+  static const LinearGradient goldGradient = LinearGradient(
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+    colors: [goldSoft, gold, goldBronze],
+  );
 }
 
 class NaqaaTheme {
@@ -52,8 +74,39 @@ class NaqaaTheme {
         color: NaqaaColors.creamCard,
         elevation: 0,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(20),
-          side: BorderSide(color: NaqaaColors.emerald.withValues(alpha: 0.12)),
+          borderRadius: BorderRadius.circular(22),
+          side: BorderSide(color: NaqaaColors.goldBronze.withValues(alpha: 0.16)),
+        ),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          backgroundColor: NaqaaColors.emerald,
+          foregroundColor: Colors.white,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          textStyle: const TextStyle(fontFamily: 'Cairo', fontWeight: FontWeight.w700),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: NaqaaColors.emerald,
+          side: BorderSide(color: NaqaaColors.emerald.withValues(alpha: 0.35)),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          textStyle: const TextStyle(fontFamily: 'Cairo', fontWeight: FontWeight.w700),
+        ),
+      ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: NaqaaColors.darkCard,
+        contentTextStyle: const TextStyle(fontFamily: 'Cairo', color: NaqaaColors.textLight),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: NaqaaColors.gold.withValues(alpha: 0.32)),
+        ),
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: NaqaaColors.creamCard,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
         ),
       ),
       inputDecorationTheme: InputDecorationTheme(
@@ -106,8 +159,46 @@ class NaqaaTheme {
         color: NaqaaColors.darkCard,
         elevation: 0,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(20),
-          side: BorderSide(color: NaqaaColors.emeraldBright.withValues(alpha: 0.2)),
+          borderRadius: BorderRadius.circular(22),
+          side: BorderSide(color: NaqaaColors.gold.withValues(alpha: 0.18)),
+        ),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          backgroundColor: NaqaaColors.emeraldBright,
+          foregroundColor: Colors.white,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          textStyle: const TextStyle(fontFamily: 'Cairo', fontWeight: FontWeight.w700),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: NaqaaColors.goldSoft,
+          side: BorderSide(color: NaqaaColors.gold.withValues(alpha: 0.32)),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          textStyle: const TextStyle(fontFamily: 'Cairo', fontWeight: FontWeight.w700),
+        ),
+      ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: NaqaaColors.darkElevated,
+        contentTextStyle: const TextStyle(fontFamily: 'Cairo', color: NaqaaColors.textLight),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: NaqaaColors.gold.withValues(alpha: 0.38)),
+        ),
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: NaqaaColors.darkCard,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+        ),
+      ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: NaqaaColors.darkCard,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(22),
+          side: BorderSide(color: NaqaaColors.gold.withValues(alpha: 0.28)),
         ),
       ),
       inputDecorationTheme: InputDecorationTheme(
