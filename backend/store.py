@@ -672,6 +672,9 @@ class AppControlStore:
     def update_user_admin(self, user_id: str, updates: dict) -> Optional[dict]:
         allowed = {"role", "is_banned", "ban_reason", "daily_quota", "custom_rate_sec", "display_name", "vip_expires_at"}
         valid_roles = {"device", "guest", "user", "vip", "admin"}
+        existing = self.get_user(user_id)
+        if not existing:
+            return None
         sets = []
         vals = []
         revoke_sessions = False
@@ -681,15 +684,15 @@ class AppControlStore:
             if k == "role":
                 if str(v) not in valid_roles:
                     continue
-                revoke_sessions = True
+                # Immediately invalidate sessions when revoking admin privileges
+                if existing.get("role") == "admin" and str(v) != "admin":
+                    revoke_sessions = True
             if k == "is_banned":
                 v = 1 if v else 0
-                if v == 1:
-                    revoke_sessions = True
             sets.append(f"{k}=?")
             vals.append(v)
         if not sets:
-            return self.get_user(user_id)
+            return existing
         if revoke_sessions:
             sets.append("token_version = COALESCE(token_version, 1) + 1")
         vals.append(user_id)
