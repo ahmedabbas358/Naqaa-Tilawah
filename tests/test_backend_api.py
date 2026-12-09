@@ -1019,6 +1019,127 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         self.assertEqual(r_rest.status_code, 200)
         self.__class__.admin_token = r_rest.json()["access_token"]
 
+    def test_11_httponly_cookie_csrf_and_totp_mfa_lifecycle(self):
+        from fastapi.testclient import TestClient
+        from auth import totp_code
+        import main as backend_main
+
+        # Isolated TestClient so cookie jar reflects browser HttpOnly cookie behavior accurately
+        cookie_client = TestClient(backend_main.app)
+
+        # 1. Admin login sets HttpOnly SameSite=Strict cookie
+        r_login = cookie_client.post(
+            "/api/v1/auth/login",
+            json={"email": self.admin_email, "password": "StrongTestPassword!1"},
+        )
+        self.assertEqual(r_login.status_code, 200, msg=r_login.text)
+        set_cookie_hdr = r_login.headers.get("set-cookie", "").lower()
+        self.assertIn("naqaa_admin_session=", set_cookie_hdr)
+        self.assertIn("httponly", set_cookie_hdr)
+        self.assertIn("samesite=strict", set_cookie_hdr)
+
+        # 2. Cookie-only GET /auth/me works without any Authorization header
+        r_me = cookie_client.get("/api/v1/auth/me")
+        self.assertEqual(r_me.status_code, 200, msg=r_me.text)
+        self.assertEqual(r_me.json()["user"]["role"], "admin")
+        self.assertFalse(r_me.json()["user"].get("mfa_enabled", False))
+
+        # 3. CSRF guard rejects state-changing cookie requests without X-Naqaa-CSRF: 1 or from disallowed Origin
+        r_csrf_miss = cookie_client.patch("/api/v1/admin/config", json={"rate_limit_sec": 30})
+        self.assertEqual(r_csrf_miss.status_code, 403, msg=r_csrf_miss.text)
+
+        r_csrf_bad_origin = cookie_client.patch(
+            "/api/v1/admin/config",
+            headers={"X-Naqaa-CSRF": "1", "Origin": "https://evil-attacker.example"},
+            json={"rate_limit_sec": 30},
+        )
+        self.assertEqual(r_csrf_bad_origin.status_code, 403, msg=r_csrf_bad_origin.text)
+
+        r_csrf_ok = cookie_client.patch(
+            "/api/v1/admin/config",
+            headers={"X-Naqaa-CSRF": "1", "Origin": "https://naqaa-tilawah.vercel.app"},
+            json={"rate_limit_sec": 30},
+        )
+        self.assertEqual(r_csrf_ok.status_code, 200, msg=r_csrf_ok.text)
+
+        # 4. Full TOTP MFA enrollment, verification, recovery code single-use & disable
+        csrf_h = {"X-Naqaa-CSRF": "1"}
+        r_setup = cookie_client.post("/api/v1/admin/mfa/setup", headers=csrf_h)
+        self.assertEqual(r_setup.status_code, 200, msg=r_setup.text)
+        secret = r_setup.json()["secret"]
+        self.assertTrue(r_setup.json()["otpauth_uri"].startswith("otpauth://totp/"))
+
+        # Wrong code fails to enable MFA
+        r_en_bad = cookie_client.post("/api/v1/admin/mfa/enable", headers=csrf_h, json={"code": "000000"})
+        if totp_code(secret) != "000000":
+            self.assertEqual(r_en_bad.status_code, 400)
+
+        # Valid 6-digit TOTP enables MFA and returns 8 one-time recovery codes
+        r_en_ok = cookie_client.post("/api/v1/admin/mfa/enable", headers=csrf_h, json={"code": totp_code(secret)})
+        self.assertEqual(r_en_ok.status_code, 200, msg=r_en_ok.text)
+        recovery_codes = r_en_ok.json()["recovery_codes"]
+        self.assertEqual(len(recovery_codes), 8)
+
+        # Posture reflects active Cookie+CSRF guard and Admin MFA
+        r_pos = cookie_client.get("/api/v1/admin/security-posture")
+        self.assertEqual(r_pos.status_code, 200)
+        pos = r_pos.json()["posture"]
+        self.assertTrue(pos["httponly_cookie_csrf_guard"])
+        self.assertTrue(pos["totp_mfa_supported"])
+        self.assertTrue(pos["admin_mfa_enabled"])
+
+        # Logout clears HttpOnly cookie (and enforces CSRF when cookie is present)
+        self.assertEqual(cookie_client.post("/api/v1/auth/logout").status_code, 403)
+        self.assertEqual(cookie_client.post("/api/v1/auth/logout", headers=csrf_h).status_code, 200)
+        self.assertEqual(cookie_client.get("/api/v1/auth/me").status_code, 401)
+
+        # Password login now requires step-2 MFA challenge and returns NO access_token
+        r_step1 = cookie_client.post(
+            "/api/v1/auth/login",
+            json={"email": self.admin_email, "password": "StrongTestPassword!1"},
+        )
+        self.assertEqual(r_step1.status_code, 200, msg=r_step1.text)
+        self.assertTrue(r_step1.json().get("mfa_required"))
+        self.assertNotIn("access_token", r_step1.json())
+        challenge = r_step1.json()["mfa_challenge_token"]
+
+        # Invalid MFA code is rejected
+        r_mfa_bad = cookie_client.post(
+            "/api/v1/auth/mfa/verify",
+            json={"challenge_token": challenge, "code": "999999" if totp_code(secret) != "999999" else "111111"},
+        )
+        self.assertEqual(r_mfa_bad.status_code, 401)
+
+        # Valid TOTP completes login and sets HttpOnly cookie
+        r_mfa_ok = cookie_client.post(
+            "/api/v1/auth/mfa/verify",
+            json={"challenge_token": challenge, "code": totp_code(secret)},
+        )
+        self.assertEqual(r_mfa_ok.status_code, 200, msg=r_mfa_ok.text)
+        self.assertEqual(cookie_client.get("/api/v1/auth/me").status_code, 200)
+
+        # One-time recovery code works once and fails on replay
+        rec_code = recovery_codes[0]
+        r_step1_b = cookie_client.post(
+            "/api/v1/auth/login",
+            json={"email": self.admin_email, "password": "StrongTestPassword!1"},
+        )
+        ch_b = r_step1_b.json()["mfa_challenge_token"]
+        r_rec_ok = cookie_client.post("/api/v1/auth/mfa/verify", json={"challenge_token": ch_b, "code": rec_code})
+        self.assertEqual(r_rec_ok.status_code, 200, msg=r_rec_ok.text)
+        r_rec_replay = cookie_client.post("/api/v1/auth/mfa/verify", json={"challenge_token": ch_b, "code": rec_code})
+        self.assertEqual(r_rec_replay.status_code, 401)
+
+        # Disable MFA cleanly (rotates session token_version and re-issues cookie)
+        r_dis = cookie_client.post(
+            "/api/v1/admin/mfa/disable",
+            headers=csrf_h,
+            json={"current_password": "StrongTestPassword!1", "code": totp_code(secret)},
+        )
+        self.assertEqual(r_dis.status_code, 200, msg=r_dis.text)
+        self.assertFalse(r_dis.json()["user"]["mfa_enabled"])
+        self.__class__.admin_token = r_dis.json()["access_token"]
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

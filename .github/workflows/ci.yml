@@ -33,6 +33,11 @@ jobs:
           python tests/test_ml_and_admin.py
           python tests/test_backend_api.py
 
+      - name: Python dependency vulnerability scan (SCA)
+        run: |
+          pip install --no-cache-dir pip-audit
+          pip-audit --progress-spinner off
+
   admin-web-check:
     name: Admin Web Build & Typecheck
     runs-on: ubuntu-latest
@@ -46,10 +51,11 @@ jobs:
           cache: npm
           cache-dependency-path: admin-web/package-lock.json
 
-      - name: Install and build admin-web
+      - name: Install, audit, and build admin-web
         working-directory: admin-web
         run: |
           npm ci
+          npm audit --audit-level=critical
           npm run build
 
   flutter-check:

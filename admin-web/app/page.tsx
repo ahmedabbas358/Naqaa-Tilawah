@@ -9,12 +9,11 @@ import {
   AppJob,
   AuditLogEntry,
   EmailDeliveryStatus,
-  getStoredToken,
   LicenseKeyItem,
   OverviewStats,
+  purgeLegacyLocalStorageToken,
   RemoteConfig,
   SecurityPosture,
-  setStoredToken,
 } from "@/lib/api";
 import AuthGate from "@/components/AuthGate";
 import JobsTab from "@/components/JobsTab";
@@ -75,24 +74,26 @@ export default function AdminDashboardPage() {
 
   useEffect(() => {
     let active = true;
+    purgeLegacyLocalStorageToken();
     (async () => {
       try {
         const init = await adminApi.getAppInitStatus();
         if (!active) return;
         setNeedsSetup(!init.admin_initialized);
         setSetupOtpRequired(Boolean(init.email_verification?.required && init.email_verification?.delivery_configured));
-        const tok = getStoredToken();
-        if (tok && init.admin_initialized) {
-          const me = await adminApi.getMe();
-          if (me.user.role === "admin" && !me.user.is_banned) {
-            setAdminUser(me.user);
-            await loadAll();
-          } else {
-            setStoredToken("");
+        if (init.admin_initialized) {
+          try {
+            const me = await adminApi.getMe();
+            if (active && me.user.role === "admin" && !me.user.is_banned) {
+              setAdminUser(me.user);
+              await loadAll();
+            }
+          } catch {
+            // No active HttpOnly cookie session yet
           }
         }
       } catch {
-        setStoredToken("");
+        // Backend unreachable or uninitialized
       } finally {
         if (active) setBooting(false);
       }
@@ -104,12 +105,22 @@ export default function AdminDashboardPage() {
 
   useEffect(() => {
     const onUnauthorized = () => {
-      setStoredToken("");
+      purgeLegacyLocalStorageToken();
       setAdminUser(null);
     };
     window.addEventListener("naqaa-admin-unauthorized", onUnauthorized);
     return () => window.removeEventListener("naqaa-admin-unauthorized", onUnauthorized);
   }, []);
+
+  async function handleLogout() {
+    try {
+      await adminApi.logout();
+    } catch {
+      // ignore network error on logout
+    }
+    purgeLegacyLocalStorageToken();
+    setAdminUser(null);
+  }
 
   if (booting) {
     return (
@@ -156,10 +167,7 @@ export default function AdminDashboardPage() {
               </div>
             </div>
             <button
-              onClick={() => {
-                setStoredToken("");
-                setAdminUser(null);
-              }}
+              onClick={handleLogout}
               title="تسجيل الخروج"
               className="lg:hidden p-2 rounded-lg text-red-300 hover:bg-red-500/15"
             >
@@ -191,10 +199,7 @@ export default function AdminDashboardPage() {
             <div className="text-[11px] text-[#7da793]">مدير المنصة</div>
           </div>
           <button
-            onClick={() => {
-              setStoredToken("");
-              setAdminUser(null);
-            }}
+            onClick={handleLogout}
             title="تسجيل الخروج"
             className="p-2 rounded-lg text-red-300 hover:bg-red-500/15"
           >

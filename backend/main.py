@@ -48,12 +48,20 @@ for _p in (ROOT_DIR, BACKEND_DIR, SRC_DIR):
         sys.path.insert(0, _p)
 
 from auth import (
+    ADMIN_TOKEN_TTL_SEC,
+    build_totp_uri,
     create_access_token,
     create_file_signature,
+    create_mfa_challenge_token,
     decode_access_token,
+    decode_mfa_challenge_token,
+    generate_recovery_codes,
+    generate_totp_secret,
     hash_password,
+    hash_recovery_code,
     verify_file_signature,
     verify_password,
+    verify_totp_code,
 )
 from config import DOWNLOADS_DIR
 from emailer import get_email_delivery_status, send_verification_email, validate_real_email
@@ -110,9 +118,9 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_env_origins or _DEFAULT_CORS_ORIGINS,
     allow_origin_regex=r"^https://naqaa-tilawah(?:-[a-z0-9-]+)?\.vercel\.app$",
-    allow_credentials=False,
+    allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Signature", "X-Release-Secret"],
+    allow_headers=["Authorization", "Content-Type", "X-Signature", "X-Release-Secret", "X-Naqaa-CSRF"],
 )
 
 
@@ -205,6 +213,50 @@ _rate_map: dict = {}
 #   AUTH & PERMISSION DEPENDENCIES
 # ═══════════════════════════════════════
 
+ADMIN_COOKIE_NAME = "naqaa_admin_session"
+_ALLOWED_ORIGIN_SET = set(_env_origins or _DEFAULT_CORS_ORIGINS)
+
+
+def _is_https_request(request: Optional[Request]) -> bool:
+    if request is None:
+        return False
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+    return proto == "https"
+
+
+def _is_allowed_origin(origin: str) -> bool:
+    clean = (origin or "").strip().rstrip("/")
+    if not clean:
+        return True
+    if clean in _ALLOWED_ORIGIN_SET:
+        return True
+    if clean.startswith("https://naqaa-tilawah") and clean.endswith(".vercel.app"):
+        return True
+    return False
+
+
+def _set_admin_cookie(response: Response, token: str, request: Optional[Request]):
+    response.set_cookie(
+        key=ADMIN_COOKIE_NAME,
+        value=token,
+        max_age=ADMIN_TOKEN_TTL_SEC,
+        httponly=True,
+        secure=_is_https_request(request),
+        samesite="strict",
+        path="/api",
+    )
+
+
+def _clear_admin_cookie(response: Response, request: Optional[Request]):
+    response.delete_cookie(
+        key=ADMIN_COOKIE_NAME,
+        httponly=True,
+        secure=_is_https_request(request),
+        samesite="strict",
+        path="/api",
+    )
+
+
 def _extract_bearer(authorization: Optional[str]) -> Optional[dict]:
     if not authorization:
         return None
@@ -214,8 +266,19 @@ def _extract_bearer(authorization: Optional[str]) -> Optional[dict]:
     return decode_access_token(parts[1].strip())
 
 
-def get_current_user(authorization: Optional[str] = Header(default=None)) -> dict:
+def get_current_user(request: Request, authorization: Optional[str] = Header(default=None)) -> dict:
     payload = _extract_bearer(authorization)
+    if not payload:
+        cookie_tok = (request.cookies.get(ADMIN_COOKIE_NAME) or "").strip()
+        if cookie_tok:
+            # Enforce CSRF defense-in-depth on every state-changing cookie-authenticated call
+            if request.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+                if request.headers.get("x-naqaa-csrf") != "1":
+                    raise HTTPException(status_code=403, detail="فشل التحقق من حماية CSRF.")
+                origin = request.headers.get("origin") or ""
+                if origin and not _is_allowed_origin(origin):
+                    raise HTTPException(status_code=403, detail="مصدر الطلب غير مصرح به.")
+            payload = decode_access_token(cookie_tok)
     if not payload:
         raise HTTPException(status_code=401, detail="يرجى تسجيل الدخول للمتابعة.")
     user = app_store.get_user(payload["sub"])
@@ -416,6 +479,20 @@ class AdminCreateAdminIn(BaseModel):
 class ChangePasswordIn(BaseModel):
     current_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=10, max_length=128)
+
+
+class MfaVerifyIn(BaseModel):
+    challenge_token: str = Field(min_length=20, max_length=1024)
+    code: str = Field(min_length=6, max_length=32)
+
+
+class MfaEnableIn(BaseModel):
+    code: str = Field(min_length=6, max_length=12)
+
+
+class MfaDisableIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    code: str = Field(min_length=6, max_length=32)
 
 
 class RedeemLicenseIn(BaseModel):
@@ -663,7 +740,7 @@ def verify_current_user_email(body: VerifyEmailCodeIn, user: dict = Depends(get_
 
 
 @app.post("/api/v1/auth/admin-setup")
-def admin_first_setup(body: AdminSetupIn, request: Request):
+def admin_first_setup(body: AdminSetupIn, request: Request, response: Response):
     """One-time secure initialization for the first admin account when none exist."""
     if app_store.count_admins() > 0:
         raise HTTPException(status_code=403, detail="تم إعداد حساب الإدارة مسبقاً.")
@@ -699,7 +776,10 @@ def admin_first_setup(body: AdminSetupIn, request: Request):
         role="admin",
         email_verified=email_verified,
     )
-    token = create_access_token(user["user_id"], user["role"])
+    token = create_access_token(
+        user["user_id"], user["role"], token_version=user.get("token_version", 1)
+    )
+    _set_admin_cookie(response, token, request)
     return {"access_token": token, "user": user}
 
 
@@ -743,7 +823,7 @@ _DUMMY_HASH = hash_password("NaqaaConstantTimeDummy!9")
 
 
 @app.post("/api/v1/auth/login")
-def login(body: LoginIn, request: Request):
+def login(body: LoginIn, request: Request, response: Response):
     norm_email = (body.email or "").strip().lower()
     ip = _client_ip(request)
     rl_key = f"{ip}|{norm_email}"
@@ -771,6 +851,14 @@ def login(body: LoginIn, request: Request):
     if user.get("is_banned") and user.get("role") == "admin":
         raise HTTPException(status_code=403, detail="تم إيقاف حساب الإدارة هذا.")
 
+    if user.get("role") == "admin" and user.get("mfa_enabled"):
+        challenge = create_mfa_challenge_token(user["user_id"], ttl_sec=300)
+        return {
+            "mfa_required": True,
+            "mfa_challenge_token": challenge,
+            "user": {"display_name": user.get("display_name", ""), "email": user.get("email", "")},
+        }
+
     app_store.touch_user(user["user_id"])
     app_store.record_audit_log(
         "admin_login" if user.get("role") == "admin" else "user_login",
@@ -781,13 +869,71 @@ def login(body: LoginIn, request: Request):
     token = create_access_token(
         user["user_id"], user["role"], token_version=user.get("token_version", 1)
     )
+    if user.get("role") == "admin":
+        _set_admin_cookie(response, token, request)
     return {"access_token": token, "user": user}
 
 
+@app.post("/api/v1/auth/mfa/verify")
+def verify_admin_mfa_login(body: MfaVerifyIn, request: Request, response: Response):
+    """Complete admin login with 6-digit TOTP code or one-time recovery code."""
+    ip = _client_ip(request)
+    payload = decode_mfa_challenge_token(body.challenge_token)
+    if not payload:
+        raise HTTPException(status_code=401, detail="انتهت صلاحية جلسة التحقق الثنائي؛ أعد تسجيل الدخول.")
+    uid = payload["sub"]
+    rl_key = f"{ip}|{uid}"
+    allowed, retry_s = app_store.check_auth_rate_limit("mfa_verify", rl_key, max_attempts=6, window_sec=900)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=f"محاولات تحقق كثيرة؛ حاول بعد {retry_s} ثانية.")
+
+    mfa_rec = app_store.get_user_mfa_record(uid)
+    user = app_store.get_user(uid)
+    if not user or not mfa_rec or not mfa_rec.get("mfa_enabled"):
+        raise HTTPException(status_code=401, detail="التحقق الثنائي غير مفعل لهذا الحساب.")
+    if user.get("is_banned"):
+        raise HTTPException(status_code=403, detail="تم إيقاف حساب الإدارة هذا.")
+
+    code_raw = body.code.strip()
+    valid = verify_totp_code(mfa_rec.get("mfa_secret", ""), code_raw)
+    used_recovery = False
+    if not valid:
+        used_recovery = app_store.consume_mfa_recovery_hash(uid, hash_recovery_code(code_raw))
+        valid = used_recovery
+    if not valid:
+        app_store.record_auth_failure("mfa_verify", rl_key)
+        raise HTTPException(status_code=401, detail="رمز التحقق الثنائي أو رمز الاسترداد غير صحيح.")
+
+    app_store.clear_auth_failures("mfa_verify", rl_key)
+    app_store.touch_user(uid)
+    app_store.record_audit_log(
+        "admin_mfa_login",
+        actor_id=uid,
+        actor_email=user.get("email") or "",
+        details={"used_recovery_code": used_recovery},
+        ip_addr=ip,
+    )
+    token = create_access_token(
+        user["user_id"], user["role"], token_version=user.get("token_version", 1)
+    )
+    _set_admin_cookie(response, token, request)
+    return {"access_token": token, "user": user}
+
+
+@app.post("/api/v1/auth/logout")
+def logout_cookie_session(request: Request, response: Response):
+    """Clear HttpOnly admin session cookie cleanly with CSRF protection."""
+    if request.cookies.get(ADMIN_COOKIE_NAME) and request.headers.get("x-naqaa-csrf") != "1":
+        raise HTTPException(status_code=403, detail="فشل التحقق من حماية CSRF.")
+    _clear_admin_cookie(response, request)
+    return {"ok": True}
+
+
 @app.post("/api/v1/auth/logout-all")
-def logout_all_sessions(request: Request, user: dict = Depends(get_current_user)):
+def logout_all_sessions(request: Request, response: Response, user: dict = Depends(get_current_user)):
     """Immediately revoke all issued JWT tokens for the current user across all devices."""
     updated = app_store.bump_token_version(user["user_id"])
+    _clear_admin_cookie(response, request)
     app_store.record_audit_log(
         "logout_all_sessions",
         actor_id=user["user_id"],
@@ -801,6 +947,7 @@ def logout_all_sessions(request: Request, user: dict = Depends(get_current_user)
 def admin_change_password(
     body: ChangePasswordIn,
     request: Request,
+    response: Response,
     admin_user: dict = Depends(require_admin),
 ):
     """Rotate admin password safely and revoke all previous admin sessions immediately."""
@@ -819,6 +966,71 @@ def admin_change_password(
     new_token = create_access_token(
         updated["user_id"], updated["role"], token_version=updated.get("token_version", 1)
     )
+    _set_admin_cookie(response, new_token, request)
+    return {"ok": True, "access_token": new_token, "user": updated}
+
+
+@app.post("/api/v1/admin/mfa/setup")
+def admin_mfa_setup(admin_user: dict = Depends(require_admin)):
+    """Generate a new RFC 6238 TOTP secret for authenticator app enrollment."""
+    secret = generate_totp_secret()
+    app_store.set_mfa_pending_secret(admin_user["user_id"], secret)
+    uri = build_totp_uri(secret, admin_user.get("email") or admin_user["user_id"])
+    return {"secret": secret, "otpauth_uri": uri}
+
+
+@app.post("/api/v1/admin/mfa/enable")
+def admin_mfa_enable(body: MfaEnableIn, request: Request, admin_user: dict = Depends(require_admin)):
+    """Verify the authenticator app's 6-digit code and activate MFA with 8 one-time recovery codes."""
+    rec = app_store.get_user_mfa_record(admin_user["user_id"])
+    pending = (rec or {}).get("mfa_pending_secret") or ""
+    if not pending:
+        raise HTTPException(status_code=400, detail="يرجى بدء إعداد المصادقة الثنائية أولاً.")
+    if not verify_totp_code(pending, body.code):
+        raise HTTPException(status_code=400, detail="رمز التحقق المكون من 6 أرقام غير صحيح.")
+    recovery_codes = generate_recovery_codes(8)
+    hashes = [hash_recovery_code(c) for c in recovery_codes]
+    updated = app_store.enable_user_mfa(admin_user["user_id"], pending, hashes)
+    app_store.record_audit_log(
+        "admin_mfa_enabled",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "recovery_codes": recovery_codes, "user": updated}
+
+
+@app.post("/api/v1/admin/mfa/disable")
+def admin_mfa_disable(
+    body: MfaDisableIn,
+    request: Request,
+    response: Response,
+    admin_user: dict = Depends(require_admin),
+):
+    """Disable admin MFA after verifying current password and TOTP/recovery code."""
+    row = app_store.get_user_with_secret_by_email(admin_user.get("email") or "")
+    if not row or not verify_password(body.current_password, row.get("password_hash") or _DUMMY_HASH):
+        raise HTTPException(status_code=401, detail="كلمة المرور الحالية غير صحيحة.")
+    rec = app_store.get_user_mfa_record(admin_user["user_id"])
+    if not rec or not rec.get("mfa_enabled"):
+        return {"ok": True, "user": admin_user}
+    code_raw = body.code.strip()
+    valid = verify_totp_code(rec.get("mfa_secret", ""), code_raw) or app_store.consume_mfa_recovery_hash(
+        admin_user["user_id"], hash_recovery_code(code_raw)
+    )
+    if not valid:
+        raise HTTPException(status_code=401, detail="رمز التحقق الثنائي أو الاسترداد غير صحيح.")
+    updated = app_store.disable_user_mfa(admin_user["user_id"])
+    app_store.record_audit_log(
+        "admin_mfa_disabled",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        ip_addr=_client_ip(request),
+    )
+    new_token = create_access_token(
+        updated["user_id"], updated["role"], token_version=updated.get("token_version", 1)
+    )
+    _set_admin_cookie(response, new_token, request)
     return {"ok": True, "access_token": new_token, "user": updated}
 
 
@@ -1897,7 +2109,7 @@ def admin_audit_logs(limit: int = 80, _admin: dict = Depends(require_admin)):
 
 
 @app.get("/api/v1/admin/security-posture")
-def admin_security_posture(_admin: dict = Depends(require_admin)):
+def admin_security_posture(admin_user: dict = Depends(require_admin)):
     """Read-only live security posture checklist (never exposes secret values)."""
     return {
         "posture": {
@@ -1910,6 +2122,9 @@ def admin_security_posture(_admin: dict = Depends(require_admin)):
             "public_config_allowlist_enforced": True,
             "token_version_session_revocation": True,
             "chunk_upload_bounds_enforced": True,
+            "httponly_cookie_csrf_guard": True,
+            "totp_mfa_supported": True,
+            "admin_mfa_enabled": bool(admin_user.get("mfa_enabled")),
             "admin_setup_token_configured": bool(os.getenv("ADMIN_SETUP_TOKEN", "").strip()),
             "billing_webhook_configured": bool(os.getenv("BILLING_WEBHOOK_SECRET", "").strip()),
             "apple_iap_configured": bool(os.getenv("APPLE_SHARED_SECRET", "").strip()),

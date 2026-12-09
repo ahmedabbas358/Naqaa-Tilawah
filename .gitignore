@@ -12,6 +12,7 @@ downloads/
 output/
 user_data/
 models/
+/test_*.txt
 
 # IDE
 .vscode/

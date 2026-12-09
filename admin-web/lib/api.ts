@@ -2,6 +2,7 @@ export interface AdminUser {
   user_id: string;
   email: string | null;
   email_verified?: boolean;
+  mfa_enabled?: boolean;
   platform?: "app" | "telegram" | "admin";
   telegram_id?: string | null;
   telegram_username?: string;
@@ -93,6 +94,9 @@ export interface SecurityPosture {
   public_config_allowlist_enforced?: boolean;
   token_version_session_revocation?: boolean;
   chunk_upload_bounds_enforced?: boolean;
+  httponly_cookie_csrf_guard?: boolean;
+  totp_mfa_supported?: boolean;
+  admin_mfa_enabled?: boolean;
   admin_setup_token_configured: boolean;
   billing_webhook_configured: boolean;
   apple_iap_configured: boolean;
@@ -162,7 +166,7 @@ export interface OverviewStats {
   modes: Record<string, number>;
 }
 
-const TOKEN_KEY = "naqaa_admin_jwt";
+const LEGACY_TOKEN_KEY = "naqaa_admin_jwt";
 const BASE_URL = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "");
 
 export function resolveApiUrl(pathOrUrl: string): string {
@@ -171,27 +175,36 @@ export function resolveApiUrl(pathOrUrl: string): string {
   return `${BASE_URL}${pathOrUrl.startsWith("/") ? "" : "/"}${pathOrUrl}`;
 }
 
-export function getStoredToken(): string {
-  if (typeof window === "undefined") return "";
-  return window.localStorage.getItem(TOKEN_KEY) || "";
+export function purgeLegacyLocalStorageToken() {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(LEGACY_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
 }
 
-export function setStoredToken(token: string) {
-  if (typeof window === "undefined") return;
-  if (token) window.localStorage.setItem(TOKEN_KEY, token);
-  else window.localStorage.removeItem(TOKEN_KEY);
+export function getStoredToken(): string {
+  // Admin JWT is stored exclusively in HttpOnly; Secure; SameSite=Strict cookie
+  return "";
+}
+
+export function setStoredToken(_token: string) {
+  purgeLegacyLocalStorageToken();
 }
 
 async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const token = getStoredToken();
+  purgeLegacyLocalStorageToken();
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
+    "X-Naqaa-CSRF": "1",
     ...(init.headers as Record<string, string> | undefined),
   };
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
-  const res = await fetch(`${BASE_URL}${path}`, { ...init, headers });
+  const res = await fetch(`${BASE_URL}${path}`, {
+    ...init,
+    credentials: "include",
+    headers,
+  });
   const text = await res.text();
   let data: Record<string, unknown> = {};
   try {
@@ -204,9 +217,10 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
       res.status === 401 &&
       typeof window !== "undefined" &&
       !path.includes("/auth/login") &&
-      !path.includes("/auth/admin-setup")
+      !path.includes("/auth/mfa/verify") &&
+      !path.includes("/auth/admin-setup") &&
+      !path.includes("/auth/me")
     ) {
-      setStoredToken("");
       window.dispatchEvent(new CustomEvent("naqaa-admin-unauthorized"));
     }
     const msg = typeof data.detail === "string" ? data.detail : `خطأ (${res.status})`;
@@ -249,10 +263,23 @@ export const adminApi = {
     }),
 
   login: (email: string, password: string) =>
-    req<{ access_token: string; user: AdminUser }>("/api/v1/auth/login", {
+    req<{
+      access_token?: string;
+      user?: AdminUser;
+      mfa_required?: boolean;
+      mfa_challenge_token?: string;
+    }>("/api/v1/auth/login", {
       method: "POST",
       body: JSON.stringify({ email, password }),
     }),
+
+  verifyMfaLogin: (challenge_token: string, code: string) =>
+    req<{ access_token: string; user: AdminUser }>("/api/v1/auth/mfa/verify", {
+      method: "POST",
+      body: JSON.stringify({ challenge_token, code }),
+    }),
+
+  logout: () => req<{ ok: boolean }>("/api/v1/auth/logout", { method: "POST" }),
 
   getMe: () => req<{ user: AdminUser }>("/api/v1/auth/me"),
 
@@ -402,5 +429,22 @@ export const adminApi = {
     req<{ ok: boolean; access_token: string; user: AdminUser }>("/api/v1/admin/change-password", {
       method: "POST",
       body: JSON.stringify({ current_password, new_password }),
+    }),
+
+  setupMfa: () =>
+    req<{ secret: string; otpauth_uri: string }>("/api/v1/admin/mfa/setup", {
+      method: "POST",
+    }),
+
+  enableMfa: (code: string) =>
+    req<{ ok: boolean; recovery_codes: string[]; user: AdminUser }>("/api/v1/admin/mfa/enable", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
+
+  disableMfa: (current_password: string, code: string) =>
+    req<{ ok: boolean; access_token: string; user: AdminUser }>("/api/v1/admin/mfa/disable", {
+      method: "POST",
+      body: JSON.stringify({ current_password, code }),
     }),
 };

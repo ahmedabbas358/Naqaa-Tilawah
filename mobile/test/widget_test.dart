@@ -1,12 +1,17 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:naqaa_tilawah/core/app_state.dart';
 import 'package:naqaa_tilawah/core/models.dart';
+import 'package:naqaa_tilawah/core/secure_store.dart';
 import 'package:naqaa_tilawah/core/youtube_local_puller_types.dart';
 import 'package:naqaa_tilawah/main.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  setUp(() {
+    FlutterSecureStorage.setMockInitialValues({});
+  });
   testWidgets('Onboarding opens Home directly without login and Maintenance Gate locks app',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
@@ -97,12 +102,12 @@ void main() {
     ];
     state.updateRemoteConfig(
       const RemoteAppConfig(
-        latestAppVersion: '1.6.0',
+        latestAppVersion: '1.7.0',
         forceUpdateUrl: 'https://github.com/ahmedabbas358/Naqaa-Tilawah/releases/latest',
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.textContaining('v1.6.0'), findsOneWidget);
+    expect(find.textContaining('v1.7.0'), findsOneWidget);
     expect(find.text('وِرد الاستماع اليومي'), findsOneWidget);
     expect(find.text('استماع اليوم'), findsOneWidget);
     expect(find.text('تصفح بالسور'), findsOneWidget);
@@ -502,5 +507,34 @@ void main() {
     }
     expect(find.text('حفظ ومراجعة بلا إنترنت (A-B)'), findsOneWidget);
     expect(find.text('ابدأ الآن ←'), findsOneWidget);
+  });
+
+  test('Migrates legacy plaintext SharedPreferences credentials into encrypted secure storage',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      'naqaa_onboarded_v1': true,
+      'naqaa_jwt_v1': 'legacy_jwt_token_value',
+      'naqaa_device_id_v1': 'dev_legacy_001122334455',
+      'naqaa_device_secret_v1': 'legacy_device_secret_value',
+    });
+    final vault = NaqaaSecureStore(useMemoryOnly: true);
+    final state = NaqaaAppState(secureStore: vault, disableAudioPlugin: true);
+    await state.init(skipRemoteFetch: true);
+
+    expect(state.api.token, 'legacy_jwt_token_value');
+    expect(await vault.read('naqaa_jwt_v1'), 'legacy_jwt_token_value');
+    expect(await vault.read('naqaa_device_id_v1'), 'dev_legacy_001122334455');
+    expect(await vault.read('naqaa_device_secret_v1'), 'legacy_device_secret_value');
+
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.containsKey('naqaa_jwt_v1'), isFalse);
+    expect(prefs.containsKey('naqaa_device_id_v1'), isFalse);
+    expect(prefs.containsKey('naqaa_device_secret_v1'), isFalse);
+
+    // Switching server origin immediately purges stored credentials from secure vault
+    await state.setServerUrl('https://other-trusted.example.com');
+    expect(state.api.token, isEmpty);
+    expect(await vault.read('naqaa_jwt_v1'), isNull);
+    expect(await vault.read('naqaa_device_secret_v1'), isNull);
   });
 }

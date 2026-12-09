@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'api_client.dart';
 import 'models.dart';
 import 'offline_cache.dart';
+import 'secure_store.dart';
 
 class OfflineQuotaExceededException implements Exception {
   final int limit;
@@ -21,7 +22,7 @@ class OfflineQuotaExceededException implements Exception {
 class NaqaaAppState extends ChangeNotifier {
   static const String appVersion = String.fromEnvironment(
     'NAQAA_APP_VERSION',
-    defaultValue: '1.5.0',
+    defaultValue: '1.6.0',
   );
   static const String defaultApiBase = String.fromEnvironment(
     'NAQAA_API_BASE',
@@ -48,6 +49,7 @@ class NaqaaAppState extends ChangeNotifier {
   static const String _kDailyGoal = 'naqaa_daily_goal_min_v1';
 
   final NaqaaApiClient api;
+  final NaqaaSecureStore _secureStore;
   final bool disableAudioPlugin;
   AudioPlayer? _playerInstance;
   AudioPlayer? get _player =>
@@ -118,8 +120,12 @@ class NaqaaAppState extends ChangeNotifier {
   String playerError = '';
   double uploadProgress = 0.0;
 
-  NaqaaAppState({NaqaaApiClient? apiClient, this.disableAudioPlugin = false})
-      : api = apiClient ?? NaqaaApiClient() {
+  NaqaaAppState({
+    NaqaaApiClient? apiClient,
+    NaqaaSecureStore? secureStore,
+    this.disableAudioPlugin = false,
+  })  : api = apiClient ?? NaqaaApiClient(),
+        _secureStore = secureStore ?? NaqaaSecureStore() {
     final p = _player;
     if (p == null) return;
     p.onPlayerStateChanged.listen((s) {
@@ -247,19 +253,19 @@ class NaqaaAppState extends ChangeNotifier {
     _listenDateStr = prefs.getString(_kListenDay) ?? today;
     listeningSecToday =
         (_listenDateStr == today) ? (prefs.getInt(_kListenSec) ?? 0) : 0;
-    _deviceId = prefs.getString(_kDeviceId) ?? '';
+    _deviceId = await _secureStore.readAndMigrate(prefs, _kDeviceId);
     if (_deviceId.isEmpty) {
       _deviceId = _generateDeviceId();
-      await prefs.setString(_kDeviceId, _deviceId);
+      await _secureStore.write(_kDeviceId, _deviceId);
     }
-    _deviceSecret = prefs.getString(_kDeviceSecret) ?? '';
+    _deviceSecret = await _secureStore.readAndMigrate(prefs, _kDeviceSecret);
     final savedUrl = prefs.getString(_kServer);
     if (savedUrl != null && savedUrl.isNotEmpty) {
       api.baseUrl = savedUrl;
     } else if (kIsWeb && (defaultApiBase.isEmpty || defaultApiBase == 'SAME_ORIGIN')) {
       api.baseUrl = Uri.base.origin;
     }
-    api.token = prefs.getString(_kToken) ?? '';
+    api.token = await _secureStore.readAndMigrate(prefs, _kToken);
 
     if (!skipRemoteFetch) {
       await syncRemoteAndSession();
@@ -307,6 +313,8 @@ class NaqaaAppState extends ChangeNotifier {
       // Never send previous origin's JWT or device secret to a different server
       api.token = '';
       _deviceSecret = '';
+      await _secureStore.delete(_kToken);
+      await _secureStore.delete(_kDeviceSecret);
       await prefs.remove(_kToken);
       await prefs.remove(_kDeviceSecret);
     }
@@ -364,8 +372,7 @@ class NaqaaAppState extends ChangeNotifier {
       } on ApiException catch (e) {
         if (e.statusCode == 401) {
           api.token = '';
-          final prefs = await SharedPreferences.getInstance();
-          await prefs.remove(_kToken);
+          await _secureStore.delete(_kToken);
         }
       } catch (_) {}
     }
@@ -382,8 +389,7 @@ class NaqaaAppState extends ChangeNotifier {
     if (_deviceId.isEmpty) {
       _deviceId = _generateDeviceId();
     }
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kDeviceId, _deviceId);
+    await _secureStore.write(_kDeviceId, _deviceId);
 
     try {
       final res = await api.authenticateDevice(
@@ -396,8 +402,8 @@ class NaqaaAppState extends ChangeNotifier {
       if (e.statusCode == 403) {
         _deviceId = _generateDeviceId();
         _deviceSecret = '';
-        await prefs.setString(_kDeviceId, _deviceId);
-        await prefs.remove(_kDeviceSecret);
+        await _secureStore.write(_kDeviceId, _deviceId);
+        await _secureStore.delete(_kDeviceSecret);
         final res = await api.authenticateDevice(
           deviceId: _deviceId,
           displayName: 'قارئ',
@@ -412,11 +418,10 @@ class NaqaaAppState extends ChangeNotifier {
   Future<void> _saveDeviceAuth(String tok, UserProfile profile, String issuedSecret) async {
     api.token = tok;
     user = profile;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kToken, tok);
+    await _secureStore.write(_kToken, tok);
     if (issuedSecret.isNotEmpty) {
       _deviceSecret = issuedSecret;
-      await prefs.setString(_kDeviceSecret, issuedSecret);
+      await _secureStore.write(_kDeviceSecret, issuedSecret);
     }
     await refreshJobsAndAnalytics();
   }

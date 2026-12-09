@@ -1,8 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { Eye, EyeOff, Lock, ShieldCheck, Sparkles } from "lucide-react";
-import { adminApi, setStoredToken, AdminUser } from "@/lib/api";
+import { Eye, EyeOff, KeyRound, Lock, ShieldCheck, Sparkles } from "lucide-react";
+import { adminApi, AdminUser } from "@/lib/api";
 import { NaqaaBrandMark } from "@/components/NaqaaBrandMark";
 
 interface AuthGateProps {
@@ -18,6 +18,8 @@ export default function AuthGate({ needsSetup, requireSetupOtp = false, onAuthen
   const [setupToken, setSetupToken] = useState("");
   const [verificationCode, setVerificationCode] = useState("");
   const [otpSent, setOtpSent] = useState(false);
+  const [mfaChallengeToken, setMfaChallengeToken] = useState("");
+  const [mfaCode, setMfaCode] = useState("");
   const [infoMsg, setInfoMsg] = useState("");
   const [loading, setLoading] = useState(false);
   const [showPass, setShowPass] = useState(false);
@@ -29,6 +31,14 @@ export default function AuthGate({ needsSetup, requireSetupOtp = false, onAuthen
     setInfoMsg("");
     setLoading(true);
     try {
+      if (mfaChallengeToken) {
+        const vRes = await adminApi.verifyMfaLogin(mfaChallengeToken, mfaCode.trim());
+        if (vRes.user.role !== "admin") {
+          throw new Error("هذا الحساب لا يملك صلاحيات الإدارة.");
+        }
+        onAuthenticated(vRes.user);
+        return;
+      }
       if (needsSetup && requireSetupOtp && !otpSent) {
         const res = await adminApi.sendEmailCode({
           email,
@@ -39,19 +49,29 @@ export default function AuthGate({ needsSetup, requireSetupOtp = false, onAuthen
         setInfoMsg(res.message);
         return;
       }
-      const res = needsSetup
-        ? await adminApi.adminSetup({
-            display_name: displayName,
-            email,
-            password,
-            setup_token: setupToken,
-            verification_code: verificationCode,
-          })
-        : await adminApi.login(email, password);
-      if (res.user.role !== "admin") {
+      if (needsSetup) {
+        const res = await adminApi.adminSetup({
+          display_name: displayName,
+          email,
+          password,
+          setup_token: setupToken,
+          verification_code: verificationCode,
+        });
+        if (res.user.role !== "admin") {
+          throw new Error("هذا الحساب لا يملك صلاحيات الإدارة.");
+        }
+        onAuthenticated(res.user);
+        return;
+      }
+      const res = await adminApi.login(email, password);
+      if (res.mfa_required && res.mfa_challenge_token) {
+        setMfaChallengeToken(res.mfa_challenge_token);
+        setInfoMsg("أدخل رمز المصادقة الثنائية (6 أرقام) من تطبيق المصادقة أو رمز الاسترداد.");
+        return;
+      }
+      if (!res.user || res.user.role !== "admin") {
         throw new Error("هذا الحساب لا يملك صلاحيات الإدارة.");
       }
-      setStoredToken(res.access_token);
       onAuthenticated(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : "تعذر تسجيل الدخول.");
@@ -83,7 +103,38 @@ export default function AuthGate({ needsSetup, requireSetupOtp = false, onAuthen
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          {needsSetup && (
+          {mfaChallengeToken ? (
+            <div className="space-y-3">
+              <div className="flex items-center gap-2 text-xs font-bold text-[#f4df9b]">
+                <KeyRound className="w-4 h-4" />
+                التحقق الثنائي (TOTP MFA)
+              </div>
+              <input
+                type="text"
+                required
+                autoFocus
+                value={mfaCode}
+                onChange={(e) => setMfaCode(e.target.value)}
+                placeholder="123456 أو NQ-REC-XXXX-XXXX"
+                className="w-full rounded-xl bg-[#072017] border border-[#dfb953]/45 px-4 py-3 text-center tracking-widest text-sm text-[#f4df9b] font-bold focus:outline-none focus:border-[#4ce0a8]"
+                dir="ltr"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setMfaChallengeToken("");
+                  setMfaCode("");
+                  setError("");
+                  setInfoMsg("");
+                }}
+                className="text-xs text-[#9ac3b0] hover:text-white underline"
+              >
+                العودة لتسجيل الدخول
+              </button>
+            </div>
+          ) : (
+            <>
+              {needsSetup && (
             <div>
               <label className="block text-xs text-[#a6c9b8] mb-1.5">الاسم</label>
               <input
@@ -150,20 +201,22 @@ export default function AuthGate({ needsSetup, requireSetupOtp = false, onAuthen
             </div>
           )}
 
-          {needsSetup && otpSent && (
-            <div>
-              <label className="block text-xs text-[#a6c9b8] mb-1.5">رمز التحقق المرسل للبريد (6 أرقام)</label>
-              <input
-                type="text"
-                required
-                maxLength={6}
-                value={verificationCode}
-                onChange={(e) => setVerificationCode(e.target.value)}
-                placeholder="123456"
-                className="w-full rounded-xl bg-[#072017] border border-[#1ca675]/35 px-4 py-2.5 text-center tracking-widest text-sm text-[#e7ca6b] font-bold focus:outline-none focus:border-[#d4af37]"
-                dir="ltr"
-              />
-            </div>
+              {needsSetup && otpSent && (
+                <div>
+                  <label className="block text-xs text-[#a6c9b8] mb-1.5">رمز التحقق المرسل للبريد (6 أرقام)</label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={6}
+                    value={verificationCode}
+                    onChange={(e) => setVerificationCode(e.target.value)}
+                    placeholder="123456"
+                    className="w-full rounded-xl bg-[#072017] border border-[#1ca675]/35 px-4 py-2.5 text-center tracking-widest text-sm text-[#e7ca6b] font-bold focus:outline-none focus:border-[#d4af37]"
+                    dir="ltr"
+                  />
+                </div>
+              )}
+            </>
           )}
 
           {infoMsg && (
@@ -186,6 +239,8 @@ export default function AuthGate({ needsSetup, requireSetupOtp = false, onAuthen
             <Lock className="w-4 h-4" />
             {loading
               ? "جاري التحقق..."
+              : mfaChallengeToken
+              ? "تأكيد رمز المصادقة الثنائية"
               : needsSetup
               ? requireSetupOtp && !otpSent
                 ? "إرسال رمز التحقق لبريد الإدارة"

@@ -165,6 +165,10 @@ class AppControlStore:
                 daily_quota INTEGER DEFAULT NULL,
                 vip_expires_at DOUBLE PRECISION DEFAULT NULL,
                 token_version INTEGER DEFAULT 1,
+                mfa_enabled INTEGER DEFAULT 0,
+                mfa_secret TEXT DEFAULT '',
+                mfa_pending_secret TEXT DEFAULT '',
+                mfa_recovery_hashes_json TEXT DEFAULT '[]',
                 settings_json TEXT NOT NULL,
                 jobs_count INTEGER DEFAULT 0,
                 total_audio_sec DOUBLE PRECISION DEFAULT 0.0,
@@ -294,6 +298,10 @@ class AppControlStore:
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS telegram_username TEXT DEFAULT ''")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS platform TEXT DEFAULT 'app'")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS token_version INTEGER DEFAULT 1")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS mfa_enabled INTEGER DEFAULT 0")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS mfa_secret TEXT DEFAULT ''")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS mfa_pending_secret TEXT DEFAULT ''")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS mfa_recovery_hashes_json TEXT DEFAULT '[]'")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_device_id ON app_users(device_id)")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_telegram_id ON app_users(telegram_id)")
         else:
@@ -316,6 +324,14 @@ class AppControlStore:
                 self._exec("ALTER TABLE app_users ADD COLUMN platform TEXT DEFAULT 'app'")
             if "token_version" not in cols:
                 self._exec("ALTER TABLE app_users ADD COLUMN token_version INTEGER DEFAULT 1")
+            if "mfa_enabled" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN mfa_enabled INTEGER DEFAULT 0")
+            if "mfa_secret" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN mfa_secret TEXT DEFAULT ''")
+            if "mfa_pending_secret" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN mfa_pending_secret TEXT DEFAULT ''")
+            if "mfa_recovery_hashes_json" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN mfa_recovery_hashes_json TEXT DEFAULT '[]'")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_device_id ON app_users(device_id)")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_telegram_id ON app_users(telegram_id)")
 
@@ -397,9 +413,13 @@ class AppControlStore:
         d = dict(row)
         d.pop("password_hash", None)
         d.pop("device_secret_hash", None)
+        d.pop("mfa_secret", None)
+        d.pop("mfa_pending_secret", None)
+        d.pop("mfa_recovery_hashes_json", None)
         d["settings"] = {**DEFAULT_SETTINGS, **_safe_json_loads(d.pop("settings_json", "{}"), {})}
         d["is_banned"] = bool(d.get("is_banned", 0))
         d["email_verified"] = bool(d.get("email_verified", 0))
+        d["mfa_enabled"] = bool(d.get("mfa_enabled", 0))
         d["token_version"] = int(d.get("token_version") or 1)
         exp = d.get("vip_expires_at")
         role = d.get("role", "user")
@@ -715,6 +735,61 @@ class AppControlStore:
             WHERE user_id=?
             """,
             (new_password_hash, user_id),
+        )
+        return self.get_user(user_id)
+
+    # ── TOTP MFA Storage ──
+
+    def get_user_mfa_record(self, user_id: str) -> Optional[dict]:
+        row = self._fetchone(
+            "SELECT user_id, mfa_enabled, mfa_secret, mfa_pending_secret, mfa_recovery_hashes_json FROM app_users WHERE user_id=?",
+            (user_id,),
+        )
+        if not row:
+            return None
+        d = dict(row)
+        d["mfa_enabled"] = bool(d.get("mfa_enabled", 0))
+        d["recovery_hashes"] = _safe_json_loads(d.pop("mfa_recovery_hashes_json", "[]"), [])
+        return d
+
+    def set_mfa_pending_secret(self, user_id: str, secret: str):
+        self._exec("UPDATE app_users SET mfa_pending_secret=? WHERE user_id=?", (secret, user_id))
+
+    def enable_user_mfa(self, user_id: str, secret: str, recovery_hashes: list[str]) -> Optional[dict]:
+        self._exec(
+            """
+            UPDATE app_users
+            SET mfa_enabled=1, mfa_secret=?, mfa_pending_secret='', mfa_recovery_hashes_json=?
+            WHERE user_id=?
+            """,
+            (secret, json.dumps(recovery_hashes), user_id),
+        )
+        return self.get_user(user_id)
+
+    def consume_mfa_recovery_hash(self, user_id: str, target_hash: str) -> bool:
+        rec = self.get_user_mfa_record(user_id)
+        if not rec:
+            return False
+        hashes = list(rec.get("recovery_hashes") or [])
+        for idx, h in enumerate(hashes):
+            if hmac.compare_digest(str(h), target_hash):
+                hashes.pop(idx)
+                self._exec(
+                    "UPDATE app_users SET mfa_recovery_hashes_json=? WHERE user_id=?",
+                    (json.dumps(hashes), user_id),
+                )
+                return True
+        return False
+
+    def disable_user_mfa(self, user_id: str) -> Optional[dict]:
+        self._exec(
+            """
+            UPDATE app_users
+            SET mfa_enabled=0, mfa_secret='', mfa_pending_secret='', mfa_recovery_hashes_json='[]',
+                token_version = COALESCE(token_version, 1) + 1
+            WHERE user_id=?
+            """,
+            (user_id,),
         )
         return self.get_user(user_id)
 

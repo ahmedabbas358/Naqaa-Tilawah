@@ -9,8 +9,10 @@ import hmac
 import json
 import os
 import secrets
+import struct
 import time
 from typing import Optional
+from urllib.parse import quote
 
 from config import SETTINGS_DIR
 
@@ -180,3 +182,107 @@ def verify_file_signature(job_id: str, filename: str, sig_token: str) -> bool:
         return hmac.compare_digest(actual, expected_v1)
     except Exception:
         return False
+
+
+# ═══════════════════════════════════════
+#   TOTP MFA (RFC 6238) & CHALLENGE TOKENS
+# ═══════════════════════════════════════
+
+def generate_totp_secret() -> str:
+    """Generate a 160-bit Base32 TOTP secret compatible with Google Authenticator / Authy / 1Password."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def build_totp_uri(secret: str, account_email: str, issuer: str = "Naqaa Tilawah") -> str:
+    label = quote(f"{issuer}:{account_email}")
+    iss = quote(issuer)
+    return f"otpauth://totp/{label}?secret={secret}&issuer={iss}&algorithm=SHA1&digits=6&period=30"
+
+
+def _totp_at_counter(secret: str, counter: int, digits: int = 6) -> str:
+    clean = secret.strip().upper().replace(" ", "")
+    pad = "=" * ((8 - len(clean) % 8) % 8)
+    key = base64.b32decode((clean + pad).encode("ascii"))
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code_int).zfill(digits)
+
+
+def totp_code(secret: str, at_time: Optional[float] = None, period: int = 30, digits: int = 6) -> str:
+    ts = int(time.time() if at_time is None else at_time)
+    return _totp_at_counter(secret, ts // period, digits=digits)
+
+
+def verify_totp_code(secret: str, code: str, window: int = 1, period: int = 30, digits: int = 6) -> bool:
+    clean_code = "".join(ch for ch in (code or "").strip() if ch.isdigit())
+    if len(clean_code) != digits or not secret:
+        return False
+    try:
+        cur_counter = int(time.time()) // period
+        for delta in range(-window, window + 1):
+            expected = _totp_at_counter(secret, cur_counter + delta, digits=digits)
+            if hmac.compare_digest(clean_code, expected):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def generate_recovery_codes(count: int = 8) -> list[str]:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    codes = []
+    for _ in range(count):
+        p1 = "".join(secrets.choice(alphabet) for _ in range(4))
+        p2 = "".join(secrets.choice(alphabet) for _ in range(4))
+        codes.append(f"NQ-REC-{p1}-{p2}")
+    return codes
+
+
+def hash_recovery_code(code: str) -> str:
+    norm = (code or "").strip().upper()
+    return hmac.new(_derive_domain_key("mfa:recovery"), norm.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def create_mfa_challenge_token(user_id: str, ttl_sec: int = 300) -> str:
+    """Mint a short-lived domain-separated MFA challenge token (cannot be used as a Bearer access token)."""
+    now = int(time.time())
+    header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "MFA"}, separators=(",", ":")).encode())
+    payload = _b64url_encode(
+        json.dumps(
+            {
+                "iss": "naqaa-tilawah-mfa",
+                "sub": user_id,
+                "jti": secrets.token_hex(8),
+                "iat": now,
+                "exp": now + max(60, int(ttl_sec)),
+            },
+            separators=(",", ":"),
+        ).encode()
+    )
+    signing_input = f"{header}.{payload}".encode("ascii")
+    sig = hmac.new(_derive_domain_key("mfa:challenge"), signing_input, hashlib.sha256).digest()
+    return f"{header}.{payload}.{_b64url_encode(sig)}"
+
+
+def decode_mfa_challenge_token(token: str) -> Optional[dict]:
+    if not token or token.count(".") != 2:
+        return None
+    try:
+        header_b64, payload_b64, sig_b64 = token.split(".", 2)
+        header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
+        if header.get("alg") != "HS256" or header.get("typ") != "MFA":
+            return None
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        if payload.get("iss") != "naqaa-tilawah-mfa":
+            return None
+        if int(payload.get("exp", 0)) < int(time.time()) or not payload.get("sub"):
+            return None
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        expected = hmac.new(_derive_domain_key("mfa:challenge"), signing_input, hashlib.sha256).digest()
+        if not hmac.compare_digest(_b64url_decode(sig_b64), expected):
+            return None
+        return payload
+    except Exception:
+        return None
