@@ -100,6 +100,7 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
             "password": "StrongTestPassword!1",
         })
         self.assertEqual(r2.status_code, 200)
+        self.__class__.admin_email = "admin@naqaa-verify.org"
         self.__class__.admin_token = r2.json()["access_token"]
         self.assertEqual(r2.json()["user"]["role"], "admin")
 
@@ -1027,7 +1028,20 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         # Isolated TestClient so cookie jar reflects browser HttpOnly cookie behavior accurately
         cookie_client = TestClient(backend_main.app)
 
-        # 1. Admin login sets HttpOnly SameSite=Strict cookie
+        # 1. Admin login sets HttpOnly SameSite=Strict cookie (and Secure on HTTPS)
+        r_login_https = cookie_client.post(
+            "/api/v1/auth/login",
+            headers={"X-Forwarded-Proto": "https"},
+            json={"email": self.admin_email, "password": "StrongTestPassword!1"},
+        )
+        self.assertEqual(r_login_https.status_code, 200, msg=r_login_https.text)
+        https_cookie_hdr = r_login_https.headers.get("set-cookie", "").lower()
+        self.assertIn("naqaa_admin_session=", https_cookie_hdr)
+        self.assertIn("httponly", https_cookie_hdr)
+        self.assertIn("secure", https_cookie_hdr)
+        self.assertIn("samesite=strict", https_cookie_hdr)
+
+        # Login over plain testserver HTTP so TestClient cookie jar transmits cookie in test requests
         r_login = cookie_client.post(
             "/api/v1/auth/login",
             json={"email": self.admin_email, "password": "StrongTestPassword!1"},
