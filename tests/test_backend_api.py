@@ -1033,6 +1033,10 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         # Isolated TestClient so cookie jar reflects browser HttpOnly cookie behavior accurately
         cookie_client = TestClient(backend_main.app)
 
+        # 0. Scanner probe paths are rejected immediately with 403
+        self.assertEqual(cookie_client.get("/api/.env").status_code, 403)
+        self.assertEqual(cookie_client.get("/api/wp-login.php").status_code, 403)
+
         # 1. Admin login sets HttpOnly SameSite=Strict cookie (and Secure on HTTPS)
         r_login_https = cookie_client.post(
             "/api/v1/auth/login",

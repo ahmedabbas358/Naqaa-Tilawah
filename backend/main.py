@@ -37,7 +37,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -124,8 +124,31 @@ app.add_middleware(
 )
 
 
+_BLOCKED_PROBE_SEGMENTS = (
+    "/.env",
+    "/.git",
+    "/wp-admin",
+    "/wp-login",
+    "/wp-content",
+    "/phpmyadmin",
+    "/xmlrpc.php",
+    "/cgi-bin/",
+    "/server-status",
+)
+
+
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    path_low = (request.url.path or "").lower()
+    if (
+        any(seg in path_low for seg in _BLOCKED_PROBE_SEGMENTS)
+        or path_low.endswith((".php", ".env", ".bak", ".sql"))
+    ):
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "Forbidden"},
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
