@@ -52,12 +52,14 @@ body {
 }
 
 .card-glass {
-  background: linear-gradient(150deg, rgba(13, 47, 35, 0.92), rgba(7, 30, 22, 0.94));
-  border: 1px solid rgba(223, 185, 83, 0.24);
+  background: linear-gradient(155deg, rgba(13, 47, 35, 0.78), rgba(6, 26, 19, 0.88));
+  border: 1px solid rgba(223, 185, 83, 0.28);
   box-shadow:
-    0 18px 42px -14px rgba(0, 0, 0, 0.58),
-    inset 0 1px 0 rgba(244, 223, 155, 0.08);
-  backdrop-filter: blur(12px);
+    0 20px 46px -14px rgba(0, 0, 0, 0.62),
+    inset 0 1px 0 rgba(244, 223, 155, 0.16),
+    inset 0 -1px 0 rgba(29, 185, 131, 0.08);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
 }
 
 .card-sanctuary-glow {

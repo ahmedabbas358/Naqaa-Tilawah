@@ -83,6 +83,15 @@ def _b64url_decode(s: str) -> bytes:
     return base64.urlsafe_b64decode((s + pad).encode("ascii"))
 
 
+def _derive_domain_key(purpose: str) -> bytes:
+    """Derive a domain-separated HMAC subkey from the master JWT secret."""
+    return hmac.new(_JWT_SECRET, f"naqaa:kdf:v2:{purpose}".encode("ascii"), hashlib.sha256).digest()
+
+
+def _jwt_key_for_role(role: str) -> bytes:
+    return _derive_domain_key("jwt:admin" if role == "admin" else "jwt:user")
+
+
 def create_access_token(user_id: str, role: str, ttl_sec: Optional[int] = None) -> str:
     now = int(time.time())
     effective_ttl = ttl_sec if ttl_sec is not None else (ADMIN_TOKEN_TTL_SEC if role == "admin" else TOKEN_TTL_SEC)
@@ -93,6 +102,8 @@ def create_access_token(user_id: str, role: str, ttl_sec: Optional[int] = None) 
                 "iss": "naqaa-tilawah-api",
                 "sub": user_id,
                 "role": role,
+                "jti": secrets.token_hex(8),
+                "v": 2,
                 "iat": now,
                 "exp": now + effective_ttl,
             },
@@ -100,7 +111,7 @@ def create_access_token(user_id: str, role: str, ttl_sec: Optional[int] = None) 
         ).encode()
     )
     signing_input = f"{header}.{payload}".encode("ascii")
-    sig = hmac.new(_JWT_SECRET, signing_input, hashlib.sha256).digest()
+    sig = hmac.new(_jwt_key_for_role(role), signing_input, hashlib.sha256).digest()
     return f"{header}.{payload}.{_b64url_encode(sig)}"
 
 
@@ -109,26 +120,39 @@ def decode_access_token(token: str) -> Optional[dict]:
         return None
     try:
         header_b64, payload_b64, sig_b64 = token.split(".", 2)
-        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
-        expected_sig = hmac.new(_JWT_SECRET, signing_input, hashlib.sha256).digest()
-        actual_sig = _b64url_decode(sig_b64)
-        if not hmac.compare_digest(actual_sig, expected_sig):
+        header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
+        if header.get("alg") != "HS256" or header.get("typ") != "JWT":
             return None
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        if payload.get("iss") != "naqaa-tilawah-api":
+            return None
         if int(payload.get("exp", 0)) < int(time.time()):
             return None
         if not payload.get("sub"):
             return None
-        return payload
+
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        actual_sig = _b64url_decode(sig_b64)
+        role = str(payload.get("role") or "")
+        # Primary: domain-separated v2 subkey (prevents cross-domain key confusion)
+        v2_sig = hmac.new(_jwt_key_for_role(role), signing_input, hashlib.sha256).digest()
+        if hmac.compare_digest(actual_sig, v2_sig):
+            return payload
+        # Backward compatibility for active v1 tokens already issued before key separation
+        if payload.get("v") != 2:
+            v1_sig = hmac.new(_JWT_SECRET, signing_input, hashlib.sha256).digest()
+            if hmac.compare_digest(actual_sig, v1_sig):
+                return payload
+        return None
     except Exception:
         return None
 
 
 def create_file_signature(job_id: str, filename: str, ttl_sec: int = 604800) -> str:
-    """Mint a compact URL-safe HMAC signature bound to job_id, filename, and expiry."""
+    """Mint a compact URL-safe domain-separated HMAC signature bound to job_id, filename, and expiry."""
     exp = int(time.time()) + max(60, int(ttl_sec))
     msg = f"{job_id}:{filename}:{exp}".encode("utf-8")
-    mac = hmac.new(_JWT_SECRET, msg, hashlib.sha256).digest()
+    mac = hmac.new(_derive_domain_key("file:sig"), msg, hashlib.sha256).digest()
     return f"{exp}.{_b64url_encode(mac)}"
 
 
@@ -142,8 +166,11 @@ def verify_file_signature(job_id: str, filename: str, sig_token: str) -> bool:
         if exp < int(time.time()):
             return False
         msg = f"{job_id}:{filename}:{exp}".encode("utf-8")
-        expected = hmac.new(_JWT_SECRET, msg, hashlib.sha256).digest()
         actual = _b64url_decode(mac_b64)
-        return hmac.compare_digest(actual, expected)
+        expected_v2 = hmac.new(_derive_domain_key("file:sig"), msg, hashlib.sha256).digest()
+        if hmac.compare_digest(actual, expected_v2):
+            return True
+        expected_v1 = hmac.new(_JWT_SECRET, msg, hashlib.sha256).digest()
+        return hmac.compare_digest(actual, expected_v1)
     except Exception:
         return False

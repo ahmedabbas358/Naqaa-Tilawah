@@ -260,7 +260,20 @@ class AppControlStore:
                 created_at DOUBLE PRECISION NOT NULL
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS admin_audit_logs (
+                id {exp_id_col},
+                actor_id TEXT DEFAULT '',
+                actor_email TEXT DEFAULT '',
+                action TEXT NOT NULL,
+                target TEXT DEFAULT '',
+                details_json TEXT DEFAULT '{{}}',
+                ip_addr TEXT DEFAULT '',
+                created_at DOUBLE PRECISION NOT NULL
+            )
+            """,
             "CREATE INDEX IF NOT EXISTS idx_ml_task ON ml_experiences(task)",
+            "CREATE INDEX IF NOT EXISTS idx_audit_created ON admin_audit_logs(created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_app_jobs_user ON app_jobs(user_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_app_jobs_created ON app_jobs(created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_email_verif_lookup ON app_email_verifications(email, purpose, created_at DESC)",
@@ -704,6 +717,147 @@ class AppControlStore:
 
     def delete_license_key(self, key_code: str):
         self._exec("DELETE FROM license_keys WHERE key_code=?", (key_code.strip().upper(),))
+
+    def get_user_licenses(self, user_id: str) -> list:
+        """Return license keys currently bound to the given user/device."""
+        out = []
+        for lic in self.list_license_keys(limit=500):
+            if user_id in (lic.get("redeemed_users") or []):
+                out.append({
+                    "key_code": lic["key_code"],
+                    "plan_name": lic["plan_name"],
+                    "duration_days": lic["duration_days"],
+                    "max_devices": lic["max_devices"],
+                    "redeemed_count": lic["redeemed_count"],
+                    "active": lic["active"],
+                    "created_at": lic["created_at"],
+                })
+        return out
+
+    def deactivate_license_seat(self, key_code: str, user_id: str) -> tuple[Optional[dict], str]:
+        """Release a device seat from a license key atomically so it can be reused elsewhere."""
+        clean_code = (key_code or "").strip().upper()
+        if not clean_code:
+            return None, "رمز الترخيص مطلوب."
+
+        def _tx():
+            if self.is_postgres:
+                cur = self._conn.cursor()
+                cur.execute(
+                    "SELECT * FROM license_keys WHERE key_code=%s FOR UPDATE",
+                    (clean_code,),
+                )
+                row = cur.fetchone()
+                lic_row = dict(row) if row else None
+            else:
+                lic_row = self._conn.execute(
+                    "SELECT * FROM license_keys WHERE key_code=?",
+                    (clean_code,),
+                ).fetchone()
+                lic_row = dict(lic_row) if lic_row else None
+
+            if not lic_row:
+                return None, "رمز الترخيص غير موجود."
+
+            redeemed = list(_safe_json_loads(lic_row.get("redeemed_users_json", "[]"), []))
+            if user_id not in redeemed:
+                return None, "هذا الجهاز غير مرتبط برمز الترخيص المحدد."
+
+            redeemed = [uid for uid in redeemed if uid != user_id]
+            self._exec(
+                "UPDATE license_keys SET redeemed_count=?, redeemed_users_json=? WHERE key_code=?",
+                (len(redeemed), json.dumps(redeemed), clean_code),
+            )
+            user = self.get_user(user_id)
+            if user and user.get("role") == "vip":
+                # Keep VIP if another active license is still bound to this user
+                other_active = [
+                    l for l in self.get_user_licenses(user_id)
+                    if l["key_code"] != clean_code and l.get("active")
+                ]
+                if not other_active:
+                    fallback_role = "device" if user.get("device_id") else "user"
+                    self._exec(
+                        "UPDATE app_users SET role=?, vip_expires_at=NULL WHERE user_id=?",
+                        (fallback_role, user_id),
+                    )
+            return self.get_user(user_id), ""
+
+        return self._run_with_retry(_tx)
+
+    def revoke_license_and_users(self, key_code: str) -> int:
+        """Disable a license (e.g. on refund/chargeback) and downgrade non-admin users who hold only this key."""
+        lic = self.get_license_key(key_code)
+        if not lic:
+            return 0
+        self.toggle_license_key(key_code, False)
+        affected = 0
+        for uid in lic.get("redeemed_users") or []:
+            u = self.get_user(uid)
+            if not u or u.get("role") != "vip":
+                continue
+            other_active = [
+                l for l in self.get_user_licenses(uid)
+                if l["key_code"] != lic["key_code"] and l.get("active")
+            ]
+            if not other_active:
+                fallback_role = "device" if u.get("device_id") else "user"
+                self._exec(
+                    "UPDATE app_users SET role=?, vip_expires_at=NULL WHERE user_id=?",
+                    (fallback_role, uid),
+                )
+                affected += 1
+        return affected
+
+    # ── Security Audit Logs ──
+
+    def record_audit_log(
+        self,
+        action: str,
+        actor_id: str = "",
+        actor_email: str = "",
+        target: str = "",
+        details: Optional[dict] = None,
+        ip_addr: str = "",
+    ):
+        """Record an immutable security/admin audit trail entry (never stores secrets)."""
+        try:
+            safe_details = {}
+            for k, v in (details or {}).items():
+                kl = str(k).lower()
+                if any(s in kl for s in ("password", "secret", "token", "key_hash", "authorization")):
+                    continue
+                safe_details[str(k)[:48]] = v
+            self._exec(
+                """
+                INSERT INTO admin_audit_logs
+                (actor_id, actor_email, action, target, details_json, ip_addr, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    (actor_id or "")[:64],
+                    (actor_email or "")[:120],
+                    (action or "")[:80],
+                    (target or "")[:120],
+                    json.dumps(safe_details, ensure_ascii=False)[:1000],
+                    (ip_addr or "")[:64],
+                    time.time(),
+                ),
+            )
+        except Exception as exc:
+            logger.debug("Audit log write skipped: %s", exc)
+
+    def list_audit_logs(self, limit: int = 80) -> list:
+        rows = self._fetchall(
+            "SELECT * FROM admin_audit_logs ORDER BY created_at DESC LIMIT ?",
+            (max(1, min(250, int(limit))),),
+        )
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["details"] = _safe_json_loads(d.pop("details_json", "{}"), {})
+            out.append(d)
+        return out
 
     def redeem_license_key(self, key_code: str, user_id: str) -> tuple[Optional[dict], str]:
         clean_code = (key_code or "").strip().upper()

@@ -1,17 +1,19 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Brain, KeyRound, LayoutDashboard, ListMusic, LogOut, RefreshCw, Sliders, Users } from "lucide-react";
+import { Brain, KeyRound, LayoutDashboard, ListMusic, LogOut, RefreshCw, ShieldCheck, Sliders, Users } from "lucide-react";
 import {
   adminApi,
   AdminUser,
   AnnouncementItem,
   AppJob,
+  AuditLogEntry,
   EmailDeliveryStatus,
   getStoredToken,
   LicenseKeyItem,
   OverviewStats,
   RemoteConfig,
+  SecurityPosture,
   setStoredToken,
 } from "@/lib/api";
 import AuthGate from "@/components/AuthGate";
@@ -21,9 +23,10 @@ import MLTab from "@/components/MLTab";
 import OverviewTab from "@/components/OverviewTab";
 import { NaqaaBrandMark } from "@/components/NaqaaBrandMark";
 import RemoteControlTab from "@/components/RemoteControlTab";
+import SecurityTab from "@/components/SecurityTab";
 import UsersTab from "@/components/UsersTab";
 
-type TabId = "overview" | "remote" | "users" | "licenses" | "jobs" | "ml";
+type TabId = "overview" | "remote" | "users" | "licenses" | "jobs" | "ml" | "security";
 
 export default function AdminDashboardPage() {
   const [booting, setBooting] = useState(true);
@@ -44,14 +47,18 @@ export default function AdminDashboardPage() {
   const [jobs, setJobs] = useState<AppJob[]>([]);
   const [jobFilter, setJobFilter] = useState("all");
   const [licenses, setLicenses] = useState<LicenseKeyItem[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [securityPosture, setSecurityPosture] = useState<SecurityPosture | null>(null);
 
   const loadAll = useCallback(async () => {
-    const [ov, anns, us, js, lic] = await Promise.all([
+    const [ov, anns, us, js, lic, secLogs, secPos] = await Promise.all([
       adminApi.getOverview(),
       adminApi.listAnnouncements(),
       adminApi.listUsers(userSearch, userFilter),
       adminApi.listJobs(jobFilter),
       adminApi.listLicenses().catch(() => ({ licenses: [] as LicenseKeyItem[] })),
+      adminApi.getAuditLogs().catch(() => ({ logs: [] as AuditLogEntry[] })),
+      adminApi.getSecurityPosture().catch(() => ({ posture: null as SecurityPosture | null })),
     ]);
     setOverview(ov.overview);
     setConfig(ov.config);
@@ -62,6 +69,8 @@ export default function AdminDashboardPage() {
     setUsers(us.users);
     setJobs(js.jobs);
     setLicenses(lic.licenses || []);
+    setAuditLogs(secLogs.logs || []);
+    setSecurityPosture(secPos.posture || null);
   }, [userSearch, userFilter, jobFilter]);
 
   useEffect(() => {
@@ -131,6 +140,7 @@ export default function AdminDashboardPage() {
     { id: "licenses", label: "تراخيص برو", icon: KeyRound },
     { id: "jobs", label: "المعالجات", icon: ListMusic },
     { id: "ml", label: "التعلم الآلي", icon: Brain },
+    { id: "security", label: "الأمان والتدقيق", icon: ShieldCheck },
   ];
 
   return (
@@ -269,6 +279,10 @@ export default function AdminDashboardPage() {
         )}
 
         {tab === "ml" && <MLTab ml={ml} onUpdated={(next) => setMl(next)} />}
+
+        {tab === "security" && (
+          <SecurityTab posture={securityPosture} logs={auditLogs} onReload={loadAll} />
+        )}
       </main>
     </div>
   );

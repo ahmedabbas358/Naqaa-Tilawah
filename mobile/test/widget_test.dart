@@ -97,12 +97,13 @@ void main() {
     ];
     state.updateRemoteConfig(
       const RemoteAppConfig(
-        latestAppVersion: '1.5.0',
+        latestAppVersion: '1.6.0',
         forceUpdateUrl: 'https://github.com/ahmedabbas358/Naqaa-Tilawah/releases/latest',
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.textContaining('v1.5.0'), findsOneWidget);
+    expect(find.textContaining('v1.6.0'), findsOneWidget);
+    expect(find.text('وِرد الاستماع اليومي'), findsOneWidget);
     expect(find.text('استماع اليوم'), findsOneWidget);
     expect(find.text('تصفح بالسور'), findsOneWidget);
     expect(find.textContaining('الضحى'), findsWidgets);
@@ -142,11 +143,13 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('استماع الآن'));
     await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, -320));
+    await tester.pumpAndSettle();
     expect(find.text('وضع الحفظ والمراجعة (تكرار مقطع محدد A-B)'), findsOneWidget);
     expect(find.text('تحديد أ'), findsOneWidget);
     expect(find.text('تحديد ب'), findsOneWidget);
-    await tester.drag(find.byType(ListView).first, const Offset(0, -320));
-    await tester.pumpAndSettle();
+    expect(find.text('3×'), findsOneWidget);
+    expect(find.text('5×'), findsOneWidget);
     expect(find.text('نسخ الملخص'), findsOneWidget);
     expect(find.text('حفظ علامة'), findsOneWidget);
     await tester.pageBack();
@@ -290,7 +293,37 @@ void main() {
 
     expect(find.text('نقاء برو · VIP Studio'), findsOneWidget);
     expect(find.text('تفعيل مفتاح الترخيص'), findsOneWidget);
+    expect(find.text('استعادة المشتريات'), findsOneWidget);
+    expect(find.text('المساجد B2B'), findsOneWidget);
     expect(find.text('29 \$ / سنة'), findsOneWidget);
+  });
+
+  test('v1.5.0 cinema lighting, skip interval, daily goal & A-B repeat counter persist', () async {
+    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
+    final state = NaqaaAppState(disableAudioPlugin: true);
+    await state.init(skipRemoteFetch: true);
+
+    expect(state.cinemaLighting, isTrue);
+    expect(state.skipIntervalSec, 15);
+    expect(state.dailyGoalMin, 20);
+
+    await state.setCinemaLighting(false);
+    await state.setSkipIntervalSec(30);
+    await state.setDailyGoalMin(30);
+    state.setAbRepeatTarget(5);
+    state.toggleCinemaTheaterMode(true);
+
+    expect(state.cinemaLighting, isFalse);
+    expect(state.skipIntervalSec, 30);
+    expect(state.dailyGoalMin, 30);
+    expect(state.abRepeatTarget, 5);
+    expect(state.cinemaTheaterMode, isTrue);
+
+    final state2 = NaqaaAppState(disableAudioPlugin: true);
+    await state2.init(skipRemoteFetch: true);
+    expect(state2.cinemaLighting, isFalse);
+    expect(state2.skipIntervalSec, 30);
+    expect(state2.dailyGoalMin, 30);
   });
 
   test('saveJobOffline enforces freeOfflineLimit for non-Pro users when monetization is enabled', () async {

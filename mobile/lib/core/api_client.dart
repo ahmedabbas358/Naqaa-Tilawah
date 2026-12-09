@@ -115,6 +115,49 @@ class NaqaaApiClient {
     );
   }
 
+  Future<Map<String, dynamic>> getBillingStatus() async {
+    final res = await _client
+        .get(
+          Uri.parse('$cleanBase/api/v1/billing/status'),
+          headers: _headers(jsonBody: false),
+        )
+        .timeout(_timeout);
+    return _handle(res);
+  }
+
+  Future<({UserProfile user, String message})> deactivateLicenseSeat(String key) async {
+    final res = await _client
+        .post(
+          Uri.parse('$cleanBase/api/v1/billing/deactivate-seat'),
+          headers: _headers(),
+          body: jsonEncode({'license_key': key.trim()}),
+        )
+        .timeout(_timeout);
+    final data = await _handle(res);
+    return (
+      user: UserProfile.fromJson(data['user'] as Map<String, dynamic>),
+      message: (data['message'] ?? 'تم تحرير المقعد بنجاح').toString(),
+    );
+  }
+
+  Future<({bool restored, UserProfile user, String message})> restorePurchases({
+    String licenseKey = '',
+  }) async {
+    final res = await _client
+        .post(
+          Uri.parse('$cleanBase/api/v1/billing/restore-purchases'),
+          headers: _headers(),
+          body: jsonEncode({'license_key': licenseKey.trim()}),
+        )
+        .timeout(_timeout);
+    final data = await _handle(res);
+    return (
+      restored: data['restored'] == true || data['ok'] == true,
+      user: UserProfile.fromJson(data['user'] as Map<String, dynamic>),
+      message: (data['message'] ?? '').toString(),
+    );
+  }
+
   Future<({UserProfile user, int usedToday, int? dailyLimit})> getMe() async {
     final res = await _client
         .get(

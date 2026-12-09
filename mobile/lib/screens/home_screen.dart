@@ -471,8 +471,77 @@ class HomeScreen extends StatelessWidget {
 
                 const SizedBox(height: 12),
 
+                // Cinematic Daily Listening Goal & Glass Status Ribbon
                 StaggeredReveal(
                   index: 4,
+                  child: CinematicGlassCard(
+                    highlighted: state.dailyGoalProgress >= 1.0,
+                    borderRadius: 18,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(
+                                  state.dailyGoalProgress >= 1.0
+                                      ? Icons.verified_rounded
+                                      : Icons.brightness_auto_rounded,
+                                  color: NaqaaColors.goldSoft,
+                                  size: 17,
+                                ),
+                                const SizedBox(width: 7),
+                                Text(
+                                  s.en ? 'Daily Listening Goal' : 'وِرد الاستماع اليومي',
+                                  style: const TextStyle(
+                                      fontSize: 12.5, fontWeight: FontWeight.w800),
+                                ),
+                              ],
+                            ),
+                            PopupMenuButton<int>(
+                              tooltip: 'تعديل هدف الاستماع اليومي',
+                              initialValue: state.dailyGoalMin,
+                              onSelected: (m) => state.setDailyGoalMin(m),
+                              itemBuilder: (_) => const [
+                                PopupMenuItem(value: 10, child: Text('10 دقائق يومياً')),
+                                PopupMenuItem(value: 20, child: Text('20 دقيقة يومياً')),
+                                PopupMenuItem(value: 30, child: Text('30 دقيقة يومياً')),
+                                PopupMenuItem(value: 60, child: Text('60 دقيقة يومياً')),
+                              ],
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(999),
+                                  color: NaqaaColors.emerald.withValues(alpha: 0.22),
+                                  border: Border.all(
+                                      color: NaqaaColors.gold.withValues(alpha: 0.38)),
+                                ),
+                                child: Text(
+                                  '${(state.listeningSecToday / 60).floor()} / ${state.dailyGoalMin} د ▾',
+                                  style: const TextStyle(
+                                    color: NaqaaColors.goldSoft,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        LuminousLightStrip(progress: state.dailyGoalProgress, height: 5),
+                      ],
+                    ),
+                  ),
+                ),
+
+                const SizedBox(height: 12),
+
+                StaggeredReveal(
+                  index: 5,
                   child: Row(
                     children: [
                       _StatChip(

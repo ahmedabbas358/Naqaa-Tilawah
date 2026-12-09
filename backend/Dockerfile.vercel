@@ -19,7 +19,11 @@ RUN pip install --no-cache-dir -r backend/requirements.txt
 COPY src/ ./src/
 COPY backend/ ./backend/
 
-RUN mkdir -p /app/downloads /app/output /app/user_data /app/models
+RUN adduser --disabled-password --gecos "" naqaa \
+    && mkdir -p /app/downloads /app/output /app/user_data /app/models \
+    && chown -R naqaa:naqaa /app/downloads /app/output /app/user_data /app/models
+
+USER naqaa
 
 EXPOSE 80
 

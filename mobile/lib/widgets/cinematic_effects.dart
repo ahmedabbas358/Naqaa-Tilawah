@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/theme.dart';
@@ -91,15 +92,17 @@ class _CinematicTapScaleState extends State<CinematicTapScale> {
   }
 }
 
-/// Cinematic multi-halo aurora gradient + subtle geometric Islamic lattice background.
+/// Cinematic multi-halo aurora gradient + volumetric spotlighting + geometric Islamic lattice.
 class CinematicAuroraBackdrop extends StatelessWidget {
   final Widget child;
   final bool forceDark;
+  final bool cinemaLighting;
 
   const CinematicAuroraBackdrop({
     super.key,
     required this.child,
     this.forceDark = false,
+    this.cinemaLighting = true,
   });
 
   @override
@@ -111,56 +114,103 @@ class CinematicAuroraBackdrop extends StatelessWidget {
           begin: Alignment.topRight,
           end: Alignment.bottomLeft,
           colors: dark
-              ? const [Color(0xFF0A3224), Color(0xFF041811), Color(0xFF020D09)]
-              : const [Color(0xFFF9F6EE), Color(0xFFF3EEE0), Color(0xFFEBE4D2)],
+              ? const [Color(0xFF0A3425), Color(0xFF041710), Color(0xFF020B08)]
+              : const [Color(0xFFFBF8F1), Color(0xFFF3EEE0), Color(0xFFE9E2CE)],
         ),
       ),
       child: Stack(
         children: [
-          Positioned(
-            top: -80,
-            right: -60,
-            child: IgnorePointer(
-              child: Container(
-                width: 260,
-                height: 260,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: RadialGradient(
-                    colors: [
-                      NaqaaColors.emeraldBright.withValues(alpha: dark ? 0.16 : 0.08),
-                      Colors.transparent,
-                    ],
+          if (cinemaLighting) ...[
+            // Top-right emerald cinema key light
+            Positioned(
+              top: -95,
+              right: -70,
+              child: IgnorePointer(
+                child: Container(
+                  width: 320,
+                  height: 320,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: RadialGradient(
+                      colors: [
+                        NaqaaColors.emeraldBright.withValues(alpha: dark ? 0.22 : 0.10),
+                        NaqaaColors.emerald.withValues(alpha: dark ? 0.08 : 0.03),
+                        Colors.transparent,
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-          Positioned(
-            bottom: -70,
-            left: -70,
-            child: IgnorePointer(
-              child: Container(
-                width: 240,
-                height: 240,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: RadialGradient(
-                    colors: [
-                      NaqaaColors.gold.withValues(alpha: dark ? 0.10 : 0.07),
-                      Colors.transparent,
-                    ],
+            // Top-left warm royal gold rim glow
+            Positioned(
+              top: -40,
+              left: -80,
+              child: IgnorePointer(
+                child: Container(
+                  width: 240,
+                  height: 240,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: RadialGradient(
+                      colors: [
+                        NaqaaColors.gold.withValues(alpha: dark ? 0.14 : 0.09),
+                        Colors.transparent,
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
+            // Bottom-left sanctuary bounce light
+            Positioned(
+              bottom: -85,
+              left: -65,
+              child: IgnorePointer(
+                child: Container(
+                  width: 290,
+                  height: 290,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: RadialGradient(
+                      colors: [
+                        NaqaaColors.goldSoft.withValues(alpha: dark ? 0.11 : 0.07),
+                        NaqaaColors.emeraldMint.withValues(alpha: dark ? 0.05 : 0.02),
+                        Colors.transparent,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            // Hairline top cinema light beam
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: IgnorePointer(
+                child: Container(
+                  height: 1.4,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [
+                        Colors.transparent,
+                        NaqaaColors.goldSoft.withValues(alpha: dark ? 0.45 : 0.25),
+                        NaqaaColors.emeraldMint.withValues(alpha: dark ? 0.38 : 0.20),
+                        Colors.transparent,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
           Positioned.fill(
             child: IgnorePointer(
               child: CustomPaint(
                 painter: IslamicStarLatticePainter(
                   color: (dark ? NaqaaColors.gold : NaqaaColors.emerald)
-                      .withValues(alpha: dark ? 0.045 : 0.035),
+                      .withValues(alpha: dark ? 0.048 : 0.036),
                 ),
               ),
             ),
@@ -168,6 +218,137 @@ class CinematicAuroraBackdrop extends StatelessWidget {
           child,
         ],
       ),
+    );
+  }
+}
+
+/// True frosted glassmorphic panel with BackdropFilter blur, specular top highlight, and ambient glow.
+class CinematicGlassCard extends StatelessWidget {
+  final Widget child;
+  final EdgeInsetsGeometry padding;
+  final double borderRadius;
+  final double blurSigma;
+  final bool highlighted;
+  final bool forceDark;
+  final Color? glowColor;
+
+  const CinematicGlassCard({
+    super.key,
+    required this.child,
+    this.padding = const EdgeInsets.all(14),
+    this.borderRadius = 20,
+    this.blurSigma = 16,
+    this.highlighted = false,
+    this.forceDark = false,
+    this.glowColor,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = forceDark || Theme.of(context).brightness == Brightness.dark;
+    final radius = BorderRadius.circular(borderRadius);
+    final accent = glowColor ?? (highlighted ? NaqaaColors.gold : NaqaaColors.emeraldBright);
+
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: dark ? 0.36 : 0.08),
+            blurRadius: 22,
+            offset: const Offset(0, 10),
+          ),
+          if (highlighted)
+            BoxShadow(
+              color: accent.withValues(alpha: dark ? 0.22 : 0.12),
+              blurRadius: 24,
+              spreadRadius: -4,
+            ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: radius,
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
+          child: Container(
+            padding: padding,
+            decoration: BoxDecoration(
+              borderRadius: radius,
+              gradient: LinearGradient(
+                begin: Alignment.topRight,
+                end: Alignment.bottomLeft,
+                colors: dark
+                    ? [
+                        (highlighted ? const Color(0xFF144B37) : const Color(0xFF0E3426))
+                            .withValues(alpha: 0.78),
+                        const Color(0xFF051811).withValues(alpha: 0.86),
+                      ]
+                    : [
+                        Colors.white.withValues(alpha: 0.84),
+                        const Color(0xFFF6F1E5).withValues(alpha: 0.90),
+                      ],
+              ),
+              border: Border.all(
+                color: highlighted
+                    ? NaqaaColors.gold.withValues(alpha: dark ? 0.52 : 0.42)
+                    : (dark
+                        ? NaqaaColors.goldSoft.withValues(alpha: 0.18)
+                        : NaqaaColors.emerald.withValues(alpha: 0.16)),
+                width: highlighted ? 1.25 : 0.95,
+              ),
+            ),
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Luminous horizontal hairline divider/progress strip for cinema bars and panels.
+class LuminousLightStrip extends StatelessWidget {
+  final double progress;
+  final double height;
+
+  const LuminousLightStrip({
+    super.key,
+    required this.progress,
+    this.height = 4,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final clamped = progress.clamp(0.0, 1.0);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final fillW = constraints.maxWidth * clamped;
+        return Container(
+          height: height,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            color: Colors.white.withValues(alpha: 0.10),
+          ),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: Container(
+              width: fillW,
+              height: height,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                gradient: const LinearGradient(
+                  colors: [NaqaaColors.emeraldMint, NaqaaColors.gold, NaqaaColors.goldSoft],
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: NaqaaColors.gold.withValues(alpha: 0.45),
+                    blurRadius: 8,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

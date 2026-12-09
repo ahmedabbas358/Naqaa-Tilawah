@@ -172,60 +172,64 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
           StaggeredReveal(
             index: 1,
-            child: Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Row(
-                  children: [
-                    CircleAvatar(
-                      radius: 26,
-                      backgroundColor: NaqaaColors.emerald.withValues(alpha: 0.2),
-                      child: const Icon(Icons.auto_awesome_rounded,
-                          color: NaqaaColors.goldSoft),
+            child: CinematicGlassCard(
+              highlighted: u?.isPro == true,
+              borderRadius: 20,
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                children: [
+                  CircleAvatar(
+                    radius: 26,
+                    backgroundColor: NaqaaColors.emerald.withValues(alpha: 0.24),
+                    child: Icon(
+                      u?.isPro == true
+                          ? Icons.workspace_premium_rounded
+                          : Icons.verified_user_outlined,
+                      color: NaqaaColors.goldSoft,
                     ),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            str.en ? 'Direct Sanctuary Access' : 'وصول مباشر بلا حساب',
-                            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15.5),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            connected
-                                ? (str.en
-                                    ? 'Synced automatically with Naqaa Cloud'
-                                    : 'جلسة تلقائية مربوطة بالخادم لحفظ تلاواتك')
-                                : (str.en
-                                    ? 'Offline preferences saved locally'
-                                    : 'يعمل مباشرة دون تسجيل دخول أو كلمة مرور'),
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .onSurface
-                                  .withValues(alpha: 0.68),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Chip(
-                      label: Text(
-                        u?.isPro == true
-                            ? 'VIP PRO'
-                            : (connected ? (str.en ? 'SYNCED' : 'متصل') : (str.en ? 'LOCAL' : 'تلقائي')),
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w800,
-                          color: u?.isPro == true ? NaqaaColors.gold : NaqaaColors.emeraldMint,
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          str.en ? 'Direct Sanctuary Access' : 'وصول مباشر بلا حساب',
+                          style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15.5),
                         ),
+                        const SizedBox(height: 2),
+                        Text(
+                          connected
+                              ? (str.en
+                                  ? 'HTTPS encrypted device session · Zero passwords'
+                                  : 'جلسة جهاز محمية بـ HTTPS · دون كلمة مرور')
+                              : (str.en
+                                  ? 'Offline preferences saved locally'
+                                  : 'يعمل مباشرة دون تسجيل دخول أو كلمة مرور'),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurface
+                                .withValues(alpha: 0.68),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Chip(
+                    label: Text(
+                      u?.isPro == true
+                          ? 'VIP PRO'
+                          : (connected ? (str.en ? 'SYNCED' : 'متصل') : (str.en ? 'LOCAL' : 'تلقائي')),
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        color: u?.isPro == true ? NaqaaColors.gold : NaqaaColors.emeraldMint,
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -309,6 +313,52 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     title: Text(str.themeLabel),
                     value: widget.state.isDark,
                     onChanged: (v) => widget.state.toggleTheme(v),
+                  ),
+                  const Divider(height: 1),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.auto_awesome_rounded, color: NaqaaColors.goldSoft),
+                    title: Text(str.en
+                        ? 'Cinematic Lighting & Glass Glow'
+                        : 'الإضاءة السينمائية والتأثيرات الزجاجية'),
+                    value: widget.state.cinemaLighting,
+                    onChanged: (v) => widget.state.setCinemaLighting(v),
+                  ),
+                  const Divider(height: 1),
+                  ListTile(
+                    leading: const Icon(Icons.fast_forward_rounded,
+                        color: NaqaaColors.emeraldBright),
+                    title: Text(str.en ? 'Quick Skip Interval' : 'خطوة التقديم والترجيع السريع'),
+                    trailing: DropdownButton<int>(
+                      value: widget.state.skipIntervalSec,
+                      underline: const SizedBox.shrink(),
+                      items: const [
+                        DropdownMenuItem(value: 5, child: Text('5ث')),
+                        DropdownMenuItem(value: 10, child: Text('10ث')),
+                        DropdownMenuItem(value: 15, child: Text('15ث')),
+                        DropdownMenuItem(value: 30, child: Text('30ث')),
+                      ],
+                      onChanged: (v) {
+                        if (v != null) widget.state.setSkipIntervalSec(v);
+                      },
+                    ),
+                  ),
+                  const Divider(height: 1),
+                  ListTile(
+                    leading: const Icon(Icons.brightness_auto_rounded, color: NaqaaColors.gold),
+                    title: Text(str.en ? 'Daily Listening Goal' : 'وِرد الاستماع اليومي'),
+                    trailing: DropdownButton<int>(
+                      value: widget.state.dailyGoalMin,
+                      underline: const SizedBox.shrink(),
+                      items: const [
+                        DropdownMenuItem(value: 10, child: Text('10 د')),
+                        DropdownMenuItem(value: 20, child: Text('20 د')),
+                        DropdownMenuItem(value: 30, child: Text('30 د')),
+                        DropdownMenuItem(value: 60, child: Text('60 د')),
+                      ],
+                      onChanged: (v) {
+                        if (v != null) widget.state.setDailyGoalMin(v);
+                      },
+                    ),
                   ),
                   const Divider(height: 1),
                   ListTile(

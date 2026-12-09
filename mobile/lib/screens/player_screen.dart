@@ -194,6 +194,18 @@ class PlayerScreen extends StatelessWidget {
             tooltip: isCached ? 'محفوظ بدون نت (اضغط للإزالة)' : 'حفظ للاستماع بدون إنترنت',
           ),
           IconButton(
+            onPressed: () => state.toggleCinemaTheaterMode(),
+            icon: Icon(
+              state.cinemaTheaterMode
+                  ? Icons.wb_twilight_rounded
+                  : Icons.auto_awesome_outlined,
+              color: state.cinemaTheaterMode ? NaqaaColors.goldSoft : Colors.white,
+            ),
+            tooltip: state.cinemaTheaterMode
+                ? 'إنهاء وضع الخشوع السينمائي'
+                : 'وضع الخشوع السينمائي',
+          ),
+          IconButton(
             onPressed: onOpenAnalysis,
             icon: const Icon(Icons.analytics_outlined),
             tooltip: 'تفاصيل التحليل',
@@ -202,6 +214,7 @@ class PlayerScreen extends StatelessWidget {
       ),
       body: CinematicAuroraBackdrop(
         forceDark: true,
+        cinemaLighting: state.cinemaLighting,
         child: ListView(
           padding: const EdgeInsets.fromLTRB(22, 8, 22, 32),
           children: [
@@ -368,111 +381,138 @@ class PlayerScreen extends StatelessWidget {
 
             const SizedBox(height: 18),
 
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-              children: [
-                IconButton(
-                  onPressed: () => state.toggleLoop(),
-                  tooltip: 'تكرار المقطع',
-                  icon: Icon(
-                    Icons.repeat_rounded,
-                    color: state.loopAudio ? NaqaaColors.gold : Colors.white54,
-                  ),
-                ),
-                if (files.length > 1)
+            CinematicGlassCard(
+              forceDark: true,
+              highlighted: state.isPlaying,
+              borderRadius: 22,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
                   IconButton(
-                    onPressed: activeIdx > 0 ? () => state.playPrevInJob() : null,
-                    tooltip: 'السورة/الركعة السابقة',
+                    onPressed: () => state.toggleLoop(),
+                    tooltip: 'تكرار المقطع',
                     icon: Icon(
-                      Icons.skip_next_rounded,
-                      color: activeIdx > 0 ? Colors.white : Colors.white24,
-                      size: 30,
-                    ),
-                  )
-                else
-                  IconButton(
-                    onPressed: () => state.seekRelative(-15),
-                    icon: const Icon(Icons.replay_10_rounded, color: Colors.white, size: 32),
-                  ),
-                CinematicTapScale(
-                  onTap: () {
-                    if (state.currentPlayingFile?.filename != activeFile.filename) {
-                      state.playJobFile(job, activeFile);
-                    } else {
-                      state.togglePlayPause();
-                    }
-                  },
-                  child: Container(
-                    width: 76,
-                    height: 76,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: NaqaaColors.actionGradient,
-                      border: Border.all(
-                          color: NaqaaColors.goldSoft.withValues(alpha: 0.72), width: 1.6),
-                      boxShadow: [
-                        BoxShadow(
-                          color: NaqaaColors.emeraldBright.withValues(alpha: 0.45),
-                          blurRadius: 24,
-                          spreadRadius: 2,
-                        ),
-                        BoxShadow(
-                          color: NaqaaColors.gold.withValues(alpha: 0.18),
-                          blurRadius: 16,
-                        ),
-                      ],
-                    ),
-                    child: Icon(
-                      state.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                      color: Colors.white,
-                      size: 42,
+                      Icons.repeat_rounded,
+                      color: state.loopAudio ? NaqaaColors.gold : Colors.white54,
                     ),
                   ),
-                ),
-                if (files.length > 1)
-                  IconButton(
-                    onPressed: (activeIdx >= 0 && activeIdx + 1 < files.length)
-                        ? () => state.playNextInJob()
-                        : null,
-                    tooltip: 'السورة/الركعة التالية',
-                    icon: Icon(
-                      Icons.skip_previous_rounded,
-                      color: (activeIdx >= 0 && activeIdx + 1 < files.length)
-                          ? Colors.white
-                          : Colors.white24,
-                      size: 30,
+                  if (files.length > 1)
+                    IconButton(
+                      onPressed: activeIdx > 0 ? () => state.playPrevInJob() : null,
+                      tooltip: 'السورة/الركعة السابقة',
+                      icon: Icon(
+                        Icons.skip_next_rounded,
+                        color: activeIdx > 0 ? Colors.white : Colors.white24,
+                        size: 30,
+                      ),
+                    )
+                  else
+                    IconButton(
+                      tooltip: 'ترجيع ${state.skipIntervalSec} ثانية',
+                      onPressed: () => state.seekRelative(-state.skipIntervalSec),
+                      icon: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.replay_rounded, color: Colors.white, size: 24),
+                          Text(
+                            '-${state.skipIntervalSec}ث',
+                            style: const TextStyle(color: NaqaaColors.goldSoft, fontSize: 9.5, fontWeight: FontWeight.w800),
+                          ),
+                        ],
+                      ),
                     ),
-                  )
-                else
-                  IconButton(
-                    onPressed: () => state.seekRelative(15),
-                    icon: const Icon(Icons.forward_10_rounded, color: Colors.white, size: 32),
+                  CinematicTapScale(
+                    onTap: () {
+                      if (state.currentPlayingFile?.filename != activeFile.filename) {
+                        state.playJobFile(job, activeFile);
+                      } else {
+                        state.togglePlayPause();
+                      }
+                    },
+                    child: Container(
+                      width: 76,
+                      height: 76,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: NaqaaColors.actionGradient,
+                        border: Border.all(
+                            color: NaqaaColors.goldSoft.withValues(alpha: 0.78), width: 1.8),
+                        boxShadow: [
+                          BoxShadow(
+                            color: NaqaaColors.emeraldBright.withValues(alpha: 0.52),
+                            blurRadius: 28,
+                            spreadRadius: 3,
+                          ),
+                          BoxShadow(
+                            color: NaqaaColors.gold.withValues(alpha: 0.28),
+                            blurRadius: 18,
+                          ),
+                        ],
+                      ),
+                      child: Icon(
+                        state.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                        color: Colors.white,
+                        size: 42,
+                      ),
+                    ),
                   ),
-                PopupMenuButton<double>(
-                  initialValue: state.playbackSpeed,
-                  onSelected: (v) => state.setSpeed(v),
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(value: 0.5, child: Text('0.5x (مراجعة دقيقة)')),
-                    PopupMenuItem(value: 0.75, child: Text('0.75x')),
-                    PopupMenuItem(value: 1.0, child: Text('1.0x (طبيعي)')),
-                    PopupMenuItem(value: 1.25, child: Text('1.25x')),
-                    PopupMenuItem(value: 1.5, child: Text('1.5x')),
-                    PopupMenuItem(value: 2.0, child: Text('2.0x')),
-                  ],
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(10),
-                      color: Colors.white.withValues(alpha: 0.1),
+                  if (files.length > 1)
+                    IconButton(
+                      onPressed: (activeIdx >= 0 && activeIdx + 1 < files.length)
+                          ? () => state.playNextInJob()
+                          : null,
+                      tooltip: 'السورة/الركعة التالية',
+                      icon: Icon(
+                        Icons.skip_previous_rounded,
+                        color: (activeIdx >= 0 && activeIdx + 1 < files.length)
+                            ? Colors.white
+                            : Colors.white24,
+                        size: 30,
+                      ),
+                    )
+                  else
+                    IconButton(
+                      tooltip: 'تقديم ${state.skipIntervalSec} ثانية',
+                      onPressed: () => state.seekRelative(state.skipIntervalSec),
+                      icon: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.forward_rounded, color: Colors.white, size: 24),
+                          Text(
+                            '+${state.skipIntervalSec}ث',
+                            style: const TextStyle(color: NaqaaColors.goldSoft, fontSize: 9.5, fontWeight: FontWeight.w800),
+                          ),
+                        ],
+                      ),
                     ),
-                    child: Text(
-                      '${state.playbackSpeed}x',
-                      style: const TextStyle(
-                          color: NaqaaColors.goldSoft, fontWeight: FontWeight.w700, fontSize: 12),
+                  PopupMenuButton<double>(
+                    initialValue: state.playbackSpeed,
+                    onSelected: (v) => state.setSpeed(v),
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 0.5, child: Text('0.5x (مراجعة دقيقة)')),
+                      PopupMenuItem(value: 0.75, child: Text('0.75x')),
+                      PopupMenuItem(value: 1.0, child: Text('1.0x (طبيعي)')),
+                      PopupMenuItem(value: 1.25, child: Text('1.25x')),
+                      PopupMenuItem(value: 1.5, child: Text('1.5x')),
+                      PopupMenuItem(value: 2.0, child: Text('2.0x')),
+                    ],
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(10),
+                        color: Colors.white.withValues(alpha: 0.12),
+                        border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.35)),
+                      ),
+                      child: Text(
+                        '${state.playbackSpeed}x',
+                        style: const TextStyle(
+                            color: NaqaaColors.goldSoft, fontWeight: FontWeight.w800, fontSize: 12),
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
 
             const SizedBox(height: 14),
@@ -507,101 +547,146 @@ class PlayerScreen extends StatelessWidget {
                 ),
               ),
             ],
-            // A-B Hifz Loop Bar for students & memorizers
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(16),
-                color: NaqaaColors.darkCard.withValues(alpha: 0.85),
-                border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.25)),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text(
-                        'وضع الحفظ والمراجعة (تكرار مقطع محدد A-B)',
-                        style: TextStyle(
-                          color: NaqaaColors.goldSoft,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                      TextButton.icon(
-                        style: TextButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                          minimumSize: Size.zero,
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        ),
-                        onPressed: () => _promptSaveBookmark(context, activeFile),
-                        icon: const Icon(Icons.bookmark_add_outlined,
-                            color: NaqaaColors.emeraldMint, size: 16),
-                        label: const Text(
-                          'حفظ علامة',
-                          style: TextStyle(
-                            color: NaqaaColors.emeraldMint,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton(
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: state.loopStart != null ? NaqaaColors.goldSoft : Colors.white70,
-                            side: BorderSide(
-                              color: state.loopStart != null
-                                  ? NaqaaColors.gold
-                                  : Colors.white24,
-                            ),
-                            padding: const EdgeInsets.symmetric(vertical: 8),
-                          ),
-                          onPressed: () => state.setLoopPointA(),
+            // A-B Hifz Loop Glass Console (hidden in pure Cinema Theater Mode)
+            if (!state.cinemaTheaterMode)
+              CinematicGlassCard(
+                forceDark: true,
+                highlighted: state.loopStart != null && state.loopEnd != null,
+                borderRadius: 18,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Expanded(
                           child: Text(
-                            state.loopStart != null ? 'نقطة أ (${_fmt(state.loopStart!)})' : 'تحديد أ',
-                            style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: OutlinedButton(
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: state.loopEnd != null ? NaqaaColors.goldSoft : Colors.white70,
-                            side: BorderSide(
-                              color: state.loopEnd != null
-                                  ? NaqaaColors.gold
-                                  : Colors.white24,
+                            'وضع الحفظ والمراجعة (تكرار مقطع محدد A-B)',
+                            style: TextStyle(
+                              color: NaqaaColors.goldSoft,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w800,
                             ),
-                            padding: const EdgeInsets.symmetric(vertical: 8),
-                          ),
-                          onPressed: () => state.setLoopPointB(),
-                          child: Text(
-                            state.loopEnd != null ? 'نقطة ب (${_fmt(state.loopEnd!)})' : 'تحديد ب',
-                            style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
                           ),
                         ),
-                      ),
-                      if (state.loopStart != null || state.loopEnd != null) ...[
-                        const SizedBox(width: 6),
-                        IconButton(
-                          tooltip: 'مسح تكرار A-B',
-                          onPressed: () => state.clearABLoop(),
-                          icon: const Icon(Icons.close_rounded, color: Colors.white60, size: 20),
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: () => _promptSaveBookmark(context, activeFile),
+                          icon: const Icon(Icons.bookmark_add_outlined,
+                              color: NaqaaColors.emeraldMint, size: 16),
+                          label: const Text(
+                            'حفظ علامة',
+                            style: TextStyle(
+                              color: NaqaaColors.emeraldMint,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
                         ),
                       ],
-                    ],
-                  ),
-                ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: state.loopStart != null ? NaqaaColors.goldSoft : Colors.white70,
+                              side: BorderSide(
+                                color: state.loopStart != null
+                                    ? NaqaaColors.gold
+                                    : Colors.white24,
+                              ),
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                            ),
+                            onPressed: () => state.setLoopPointA(),
+                            child: Text(
+                              state.loopStart != null ? 'نقطة أ (${_fmt(state.loopStart!)})' : 'تحديد أ',
+                              style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: state.loopEnd != null ? NaqaaColors.goldSoft : Colors.white70,
+                              side: BorderSide(
+                                color: state.loopEnd != null
+                                    ? NaqaaColors.gold
+                                    : Colors.white24,
+                              ),
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                            ),
+                            onPressed: () => state.setLoopPointB(),
+                            child: Text(
+                              state.loopEnd != null ? 'نقطة ب (${_fmt(state.loopEnd!)})' : 'تحديد ب',
+                              style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ),
+                        if (state.loopStart != null || state.loopEnd != null) ...[
+                          const SizedBox(width: 6),
+                          IconButton(
+                            tooltip: 'مسح تكرار A-B',
+                            onPressed: () => state.clearABLoop(),
+                            icon: const Icon(Icons.close_rounded, color: Colors.white60, size: 20),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Text(
+                          state.abRepeatTarget > 0
+                              ? 'عداد التكرار (${state.abRepeatsDone}/${state.abRepeatTarget}):'
+                              : 'عداد التكرار:',
+                          style: const TextStyle(color: NaqaaColors.textMutedDark, fontSize: 11),
+                        ),
+                        const SizedBox(width: 8),
+                        for (final cnt in [0, 3, 5, 10])
+                          Padding(
+                            padding: const EdgeInsets.only(left: 5),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(8),
+                              onTap: () => state.setAbRepeatTarget(cnt),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(8),
+                                  color: state.abRepeatTarget == cnt
+                                      ? NaqaaColors.gold.withValues(alpha: 0.25)
+                                      : Colors.white.withValues(alpha: 0.06),
+                                  border: Border.all(
+                                    color: state.abRepeatTarget == cnt
+                                        ? NaqaaColors.gold
+                                        : Colors.white12,
+                                  ),
+                                ),
+                                child: Text(
+                                  cnt == 0 ? '∞' : '$cnt×',
+                                  style: TextStyle(
+                                    color: state.abRepeatTarget == cnt
+                                        ? NaqaaColors.goldSoft
+                                        : Colors.white70,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
-            ),
 
             Builder(builder: (ctx) {
               final jobBookmarks = state.bookmarksForJob(job.jobId);

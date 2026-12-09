@@ -422,72 +422,138 @@ class _RootRouterState extends State<_RootRouter> {
           );
         }
 
-        // Frosted Sanctuary Glass NavigationBar + Floating MiniPlayer
+        // Frosted Sanctuary Floating Cinema Glass Dock + Floating MiniPlayer
         final isDark = Theme.of(context).brightness == Brightness.dark;
         return Scaffold(
           body: CinematicAuroraBackdrop(
+            cinemaLighting: s.cinemaLighting,
             child: IndexedStack(index: s.navIndex, children: pages),
           ),
-          bottomNavigationBar: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              MiniPlayerBar(
-                state: s,
-                onTap: () => _openMiniPlayerTarget(s),
-              ),
-              ClipRect(
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-                  child: DecoratedBox(
+          bottomNavigationBar: SafeArea(
+            top: false,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                MiniPlayerBar(
+                  state: s,
+                  onTap: () => _openMiniPlayerTarget(s),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                  child: Container(
                     decoration: BoxDecoration(
-                      color: isDark
-                          ? NaqaaColors.deepForest.withValues(alpha: 0.90)
-                          : const Color(0xFFF7F4EC).withValues(alpha: 0.94),
-                      border: Border(
-                        top: BorderSide(
-                          color: NaqaaColors.gold.withValues(alpha: isDark ? 0.24 : 0.28),
-                          width: 0.9,
+                      borderRadius: BorderRadius.circular(24),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: isDark ? 0.45 : 0.12),
+                          blurRadius: 24,
+                          offset: const Offset(0, 8),
                         ),
-                      ),
-                    ),
-                    child: NavigationBar(
-                      backgroundColor: Colors.transparent,
-                      elevation: 0,
-                      indicatorColor:
-                          NaqaaColors.emerald.withValues(alpha: isDark ? 0.34 : 0.16),
-                      selectedIndex: s.navIndex,
-                      onDestinationSelected: (i) => setState(() => s.navIndex = i),
-                      destinations: [
-                        NavigationDestination(
-                          icon: const Icon(Icons.home_outlined),
-                          selectedIcon: Icon(Icons.home_rounded,
-                              color: isDark ? NaqaaColors.goldSoft : NaqaaColors.emerald),
-                          label: str.tabHome,
-                        ),
-                        NavigationDestination(
-                          icon: const Icon(Icons.library_music_outlined),
-                          selectedIcon: Icon(Icons.library_music_rounded,
-                              color: isDark ? NaqaaColors.goldSoft : NaqaaColors.emerald),
-                          label: str.tabLibrary,
-                        ),
-                        NavigationDestination(
-                          icon: const Icon(Icons.history_rounded),
-                          selectedIcon: Icon(Icons.history_toggle_off_rounded,
-                              color: isDark ? NaqaaColors.goldSoft : NaqaaColors.emerald),
-                          label: str.tabHistory,
-                        ),
-                        NavigationDestination(
-                          icon: const Icon(Icons.settings_outlined),
-                          selectedIcon: Icon(Icons.settings_rounded,
-                              color: isDark ? NaqaaColors.goldSoft : NaqaaColors.emerald),
-                          label: str.tabSettings,
+                        BoxShadow(
+                          color: NaqaaColors.emeraldBright
+                              .withValues(alpha: isDark ? 0.14 : 0.06),
+                          blurRadius: 18,
+                          spreadRadius: -4,
                         ),
                       ],
                     ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(24),
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(24),
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: isDark
+                                  ? [
+                                      const Color(0xFF0E3829).withValues(alpha: 0.86),
+                                      const Color(0xFF041610).withValues(alpha: 0.94),
+                                    ]
+                                  : [
+                                      Colors.white.withValues(alpha: 0.92),
+                                      const Color(0xFFF6F1E5).withValues(alpha: 0.96),
+                                    ],
+                            ),
+                            border: Border.all(
+                              color: NaqaaColors.gold
+                                  .withValues(alpha: isDark ? 0.36 : 0.30),
+                              width: 1.0,
+                            ),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                height: 1.2,
+                                margin: const EdgeInsets.symmetric(horizontal: 28),
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    colors: [
+                                      Colors.transparent,
+                                      NaqaaColors.goldSoft
+                                          .withValues(alpha: isDark ? 0.55 : 0.35),
+                                      Colors.transparent,
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              NavigationBar(
+                                height: 64,
+                                backgroundColor: Colors.transparent,
+                                elevation: 0,
+                                indicatorColor: NaqaaColors.emerald
+                                    .withValues(alpha: isDark ? 0.42 : 0.16),
+                                selectedIndex: s.navIndex,
+                                onDestinationSelected: (i) =>
+                                    setState(() => s.navIndex = i),
+                                destinations: [
+                                  NavigationDestination(
+                                    icon: const Icon(Icons.home_outlined),
+                                    selectedIcon: Icon(Icons.home_rounded,
+                                        color: isDark
+                                            ? NaqaaColors.goldSoft
+                                            : NaqaaColors.emerald),
+                                    label: str.tabHome,
+                                  ),
+                                  NavigationDestination(
+                                    icon: const Icon(Icons.library_music_outlined),
+                                    selectedIcon: Icon(Icons.library_music_rounded,
+                                        color: isDark
+                                            ? NaqaaColors.goldSoft
+                                            : NaqaaColors.emerald),
+                                    label: str.tabLibrary,
+                                  ),
+                                  NavigationDestination(
+                                    icon: const Icon(Icons.history_rounded),
+                                    selectedIcon: Icon(
+                                        Icons.history_toggle_off_rounded,
+                                        color: isDark
+                                            ? NaqaaColors.goldSoft
+                                            : NaqaaColors.emerald),
+                                    label: str.tabHistory,
+                                  ),
+                                  NavigationDestination(
+                                    icon: const Icon(Icons.settings_outlined),
+                                    selectedIcon: Icon(Icons.settings_rounded,
+                                        color: isDark
+                                            ? NaqaaColors.goldSoft
+                                            : NaqaaColors.emerald),
+                                    label: str.tabSettings,
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         );
       },

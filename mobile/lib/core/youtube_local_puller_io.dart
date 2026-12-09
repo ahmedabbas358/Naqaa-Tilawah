@@ -32,6 +32,57 @@ class YoutubeLocalPuller {
     return '$base$normExt';
   }
 
+  static Directory _privateBinDir() {
+    final sep = Platform.pathSeparator;
+    if (Platform.isWindows) {
+      final base = Platform.environment['LOCALAPPDATA'] ??
+          Platform.environment['USERPROFILE'] ??
+          Directory.systemTemp.path;
+      return Directory('$base${sep}NaqaaTilawah${sep}bin');
+    }
+    final home = Platform.environment['HOME'] ?? Directory.systemTemp.path;
+    return Directory('$home$sep.local${sep}share${sep}naqaa_tilawah${sep}bin');
+  }
+
+  static Future<String?> _computeFileSha256(File file) async {
+    try {
+      if (Platform.isWindows) {
+        final res = await Process.run('certutil', ['-hashfile', file.path, 'SHA256'])
+            .timeout(const Duration(seconds: 20));
+        if (res.exitCode == 0) {
+          for (final line in res.stdout.toString().split(RegExp(r'[\r\n]+'))) {
+            final clean = line.replaceAll(' ', '').trim().toLowerCase();
+            if (RegExp(r'^[0-9a-f]{64}$').hasMatch(clean)) return clean;
+          }
+        }
+      } else {
+        final res = await Process.run('sha256sum', [file.path])
+            .timeout(const Duration(seconds: 20));
+        if (res.exitCode == 0) {
+          final tok = res.stdout.toString().trim().split(RegExp(r'\s+')).first.toLowerCase();
+          if (RegExp(r'^[0-9a-f]{64}$').hasMatch(tok)) return tok;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<String?> _fetchExpectedYtDlpSha256(http.Client client, String assetName) async {
+    try {
+      final res = await client
+          .get(Uri.parse('https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS'))
+          .timeout(const Duration(seconds: 15));
+      if (res.statusCode < 200 || res.statusCode >= 300) return null;
+      for (final line in res.body.split(RegExp(r'[\r\n]+'))) {
+        final parts = line.trim().split(RegExp(r'\s+'));
+        if (parts.length >= 2 && parts.last == assetName && RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(parts.first)) {
+          return parts.first.toLowerCase();
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   static Future<_YtDlpRunner?> _findOrProvisionYtDlp({
     void Function(String status)? onStatus,
   }) async {
@@ -42,9 +93,7 @@ class YoutubeLocalPuller {
       return _YtDlpRunner(bundled.path);
     }
 
-    final toolsDir = Directory(
-      '${Directory.systemTemp.path}${Platform.pathSeparator}naqaa_tools',
-    );
+    final toolsDir = _privateBinDir();
     final cachedBin = File('${toolsDir.path}${Platform.pathSeparator}$exeName');
     if (cachedBin.existsSync() && cachedBin.lengthSync() > 100000) {
       return _YtDlpRunner(cachedBin.path);
@@ -85,13 +134,16 @@ class YoutubeLocalPuller {
       return null;
     }
     try {
-      onStatus?.call('جاري تجهيز أداة yt-dlp محلياً لأول مرة...');
+      onStatus?.call('جاري تجهيز أداة yt-dlp محلياً مع التحقق من التوقيع الرقمي SHA-256...');
       await toolsDir.create(recursive: true);
-      final dlUrl = Platform.isWindows
-          ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
-          : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
+      final assetName = Platform.isWindows ? 'yt-dlp.exe' : 'yt-dlp_linux';
+      final dlUrl = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/$assetName';
       final client = http.Client();
       try {
+        final expectedHash = await _fetchExpectedYtDlpSha256(client, assetName);
+        if (expectedHash == null) {
+          return null;
+        }
         final req = http.Request('GET', Uri.parse(dlUrl));
         final streamed =
             await client.send(req).timeout(const Duration(seconds: 45));
@@ -103,11 +155,15 @@ class YoutubeLocalPuller {
           }
           await sink.flush();
           await sink.close();
-          if (part.existsSync() && part.lengthSync() > 1000000) {
+          final actualHash = await _computeFileSha256(part);
+          if (part.existsSync() &&
+              part.lengthSync() > 1000000 &&
+              actualHash != null &&
+              actualHash == expectedHash) {
             if (cachedBin.existsSync()) cachedBin.deleteSync();
             await part.rename(cachedBin.path);
             if (!Platform.isWindows) {
-              await Process.run('chmod', ['+x', cachedBin.path]);
+              await Process.run('chmod', ['700', cachedBin.path]);
             }
             return _YtDlpRunner(cachedBin.path);
           }
@@ -155,8 +211,14 @@ class YoutubeLocalPuller {
             : 'إعادة المحاولة عبر عميل yt-dlp بديل...',
       );
 
+      final trimmedUrl = url.trim();
+      if (!trimmedUrl.startsWith('https://') && !trimmedUrl.startsWith('http://')) {
+        throw Exception('رابط يوتيوب غير صالح.');
+      }
+
       final args = <String>[
         ...runner.prefixArgs,
+        '--ignore-config',
         '--no-playlist',
         '--no-warnings',
         '--newline',
@@ -176,7 +238,8 @@ class YoutubeLocalPuller {
         'after_move:NAQAA_FILE:%(filepath)s',
         '-o',
         outTmpl,
-        url,
+        '--',
+        trimmedUrl,
       ];
 
       final proc = await Process.start(runner.executable, args);

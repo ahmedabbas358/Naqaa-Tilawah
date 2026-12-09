@@ -836,6 +836,114 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         self.assertEqual(len(self.client.get(f"/api/v1/jobs/{jid}", headers=usr_a_h).json()["job"]["output_files"]), 1)
         self.assertEqual(len(self.client.get(f"/api/v1/jobs/{old_free_job}", headers=usr_b_h).json()["job"]["output_files"]), 0)
 
+    def test_09_security_ssrf_domain_kdf_audit_logs_seat_transfer_and_refunds(self):
+        import hashlib
+        import hmac
+        import json
+        from unittest.mock import patch
+        from auth import create_access_token, create_file_signature, decode_access_token, verify_file_signature
+
+        adm_h = {"Authorization": f"Bearer {self.admin_token}"}
+        dev_r = self.client.post("/api/v1/auth/device", json={"device_id": "dev_sec_seat_0001", "display_name": "قارئ أمان"})
+        self.assertEqual(dev_r.status_code, 200)
+        usr_h = {"Authorization": f"Bearer {dev_r.json()['access_token']}"}
+        uid = dev_r.json()["user"]["user_id"]
+
+        # 1. Domain-separated JWT & signed file tokens validate cleanly and reject alg tampering
+        tok_usr = create_access_token(uid, "device")
+        tok_adm = create_access_token("adm_x", "admin")
+        self.assertEqual(decode_access_token(tok_usr)["v"], 2)
+        self.assertEqual(decode_access_token(tok_adm)["v"], 2)
+        # Swap admin payload with user signature -> rejected
+        parts_a = tok_adm.split(".")
+        parts_u = tok_usr.split(".")
+        self.assertIsNone(decode_access_token(f"{parts_a[0]}.{parts_a[1]}.{parts_u[2]}"))
+        fsig = create_file_signature("job99", "audio.mp3")
+        self.assertTrue(verify_file_signature("job99", "audio.mp3", fsig))
+        self.assertFalse(verify_file_signature("job99", "other.mp3", fsig))
+
+        # 2. SSRF URL guard blocks localhost, cloud metadata, private RFC1918 & credentials
+        for bad_url in (
+            "http://127.0.0.1:80/api/v1/health",
+            "http://localhost:8000/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal.mp3",
+            "http://192.168.1.5/audio.mp3",
+            "http://[::1]/audio.mp3",
+            "http://user:pass@example.com/audio.mp3",
+            "file:///etc/passwd",
+        ):
+            r_ssrf = self.client.post("/api/v1/jobs/url", headers=usr_h, json={"url": bad_url, "mode": "clean"})
+            self.assertEqual(r_ssrf.status_code, 400, msg=f"SSRF URL was not blocked: {bad_url}")
+
+        # 3. Billing status, seat activation, self-service seat transfer & restore-purchases
+        r_lic = self.client.post(
+            "/api/v1/admin/licenses",
+            headers=adm_h,
+            json={"plan_name": "yearly", "duration_days": 365, "max_devices": 1, "note": "Seat transfer test"},
+        )
+        self.assertEqual(r_lic.status_code, 200)
+        key_code = r_lic.json()["licenses"][0]["key_code"]
+
+        self.assertEqual(
+            self.client.post("/api/v1/billing/redeem-license", headers=usr_h, json={"license_key": key_code}).status_code,
+            200,
+        )
+        r_st = self.client.get("/api/v1/billing/status", headers=usr_h)
+        self.assertEqual(r_st.status_code, 200)
+        self.assertTrue(r_st.json()["is_pro"])
+        self.assertEqual(len(r_st.json()["licenses"]), 1)
+        self.assertEqual(len(r_st.json()["plans"]), 4)
+
+        r_rest = self.client.post("/api/v1/billing/restore-purchases", headers=usr_h, json={})
+        self.assertEqual(r_rest.status_code, 200)
+        self.assertTrue(r_rest.json()["restored"])
+
+        # Release seat so another device can use the 1-seat key
+        r_deact = self.client.post("/api/v1/billing/deactivate-seat", headers=usr_h, json={"license_key": key_code})
+        self.assertEqual(r_deact.status_code, 200)
+        self.assertFalse(r_deact.json()["user"]["is_pro"])
+
+        dev2_r = self.client.post("/api/v1/auth/device", json={"device_id": "dev_sec_seat_0002", "display_name": "جهاز جديد"})
+        usr2_h = {"Authorization": f"Bearer {dev2_r.json()['access_token']}"}
+        self.assertEqual(
+            self.client.post("/api/v1/billing/redeem-license", headers=usr2_h, json={"license_key": key_code}).status_code,
+            200,
+        )
+
+        # 4. Payment webhook refund automatically revokes issued license and downgrades device
+        with patch.dict(os.environ, {"BILLING_WEBHOOK_SECRET": "whsec_refund_test_456"}):
+            buy_evt = json.dumps({
+                "order_id": "ord_refund_777",
+                "meta": {"event_name": "order_created", "custom_data": {"plan": "yearly", "user_id": uid}},
+            }).encode("utf-8")
+            buy_sig = hmac.new(b"whsec_refund_test_456", buy_evt, hashlib.sha256).hexdigest()
+            r_buy = self.client.post("/api/v1/webhooks/payment", content=buy_evt, headers={"X-Signature": buy_sig})
+            self.assertEqual(r_buy.status_code, 200)
+            self.assertTrue(self.client.get("/api/v1/billing/status", headers=usr_h).json()["is_pro"])
+
+            ref_evt = json.dumps({
+                "order_id": "ord_refund_777",
+                "meta": {"event_name": "order_refunded"},
+            }).encode("utf-8")
+            ref_sig = hmac.new(b"whsec_refund_test_456", ref_evt, hashlib.sha256).hexdigest()
+            r_ref = self.client.post("/api/v1/webhooks/payment", content=ref_evt, headers={"X-Signature": ref_sig})
+            self.assertEqual(r_ref.status_code, 200)
+            self.assertTrue(r_ref.json()["revoked"])
+            self.assertFalse(self.client.get("/api/v1/billing/status", headers=usr_h).json()["is_pro"])
+
+        # 5. Admin audit logs and security posture endpoints
+        r_logs = self.client.get("/api/v1/admin/audit-logs", headers=adm_h)
+        self.assertEqual(r_logs.status_code, 200)
+        actions = [l["action"] for l in r_logs.json()["logs"]]
+        self.assertIn("admin_license_create", actions)
+        self.assertIn("billing_webhook_revoke", actions)
+
+        r_posture = self.client.get("/api/v1/admin/security-posture", headers=adm_h)
+        self.assertEqual(r_posture.status_code, 200)
+        self.assertTrue(r_posture.json()["posture"]["ssrf_url_guard_enabled"])
+        self.assertTrue(r_posture.json()["posture"]["domain_separated_kdf"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

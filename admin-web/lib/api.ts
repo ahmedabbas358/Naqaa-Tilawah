@@ -72,6 +72,34 @@ export interface LicenseKeyItem {
   created_at: number;
 }
 
+export interface AuditLogEntry {
+  id: number;
+  actor_id: string;
+  actor_email: string;
+  action: string;
+  target: string;
+  details: Record<string, unknown>;
+  ip_addr: string;
+  created_at: number;
+}
+
+export interface SecurityPosture {
+  jwt_secret_env_configured: boolean;
+  domain_separated_kdf: boolean;
+  cors_restricted: boolean;
+  ssrf_url_guard_enabled: boolean;
+  non_root_container: boolean;
+  signed_audio_urls: boolean;
+  admin_setup_token_configured: boolean;
+  billing_webhook_configured: boolean;
+  apple_iap_configured: boolean;
+  release_sync_secret_configured: boolean;
+  blob_storage_configured: boolean;
+  postgres_unified_db: boolean;
+  email_delivery: EmailDeliveryStatus;
+  admin_count: number;
+}
+
 export interface AnnouncementItem {
   id: string;
   title: string;
@@ -346,4 +374,19 @@ export const adminApi = {
     req<{ ok: boolean; purged_jobs: number }>("/api/v1/admin/storage/purge-expired", {
       method: "POST",
     }),
+
+  releaseLicenseSeat: (keyCode: string, userId: string) =>
+    req<{ ok: boolean; user: AdminUser }>(
+      `/api/v1/admin/licenses/${encodeURIComponent(keyCode)}/release-seat`,
+      {
+        method: "POST",
+        body: JSON.stringify({ user_id: userId }),
+      }
+    ),
+
+  getAuditLogs: (limit = 80) =>
+    req<{ logs: AuditLogEntry[] }>(`/api/v1/admin/audit-logs?limit=${limit}`),
+
+  getSecurityPosture: () =>
+    req<{ posture: SecurityPosture }>("/api/v1/admin/security-posture"),
 };

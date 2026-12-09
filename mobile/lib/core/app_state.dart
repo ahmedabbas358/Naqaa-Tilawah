@@ -21,7 +21,7 @@ class OfflineQuotaExceededException implements Exception {
 class NaqaaAppState extends ChangeNotifier {
   static const String appVersion = String.fromEnvironment(
     'NAQAA_APP_VERSION',
-    defaultValue: '1.4.0',
+    defaultValue: '1.5.0',
   );
   static const String defaultApiBase = String.fromEnvironment(
     'NAQAA_API_BASE',
@@ -43,6 +43,9 @@ class NaqaaAppState extends ChangeNotifier {
   static const String _kResume = 'naqaa_resume_v1';
   static const String _kListenDay = 'naqaa_listen_day_v1';
   static const String _kListenSec = 'naqaa_listen_sec_v1';
+  static const String _kCinemaLighting = 'naqaa_cinema_lighting_v1';
+  static const String _kSkipSec = 'naqaa_skip_sec_v1';
+  static const String _kDailyGoal = 'naqaa_daily_goal_min_v1';
 
   final NaqaaApiClient api;
   final bool disableAudioPlugin;
@@ -53,6 +56,14 @@ class NaqaaAppState extends ChangeNotifier {
   bool booting = true;
   bool seenOnboarding = false;
   bool isDark = true;
+  bool cinemaLighting = true;
+  bool cinemaTheaterMode = false;
+  int skipIntervalSec = 15;
+  int dailyGoalMin = 20;
+  int abRepeatTarget = 0; // 0 = infinite loop, >0 = exact repetition count
+  int abRepeatsDone = 0;
+  List<Map<String, dynamic>> boundLicenses = const [];
+  int? vipDaysRemaining;
   bool notificationsEnabled = true;
   String languageCode = 'ar';
   int navIndex = 0;
@@ -146,8 +157,16 @@ class NaqaaAppState extends ChangeNotifier {
         if (_lastAbSeekAt == null ||
             now.difference(_lastAbSeekAt!) > const Duration(milliseconds: 450)) {
           _lastAbSeekAt = now;
-          p.seek(a);
-          playerPos = a;
+          abRepeatsDone += 1;
+          if (abRepeatTarget > 0 && abRepeatsDone >= abRepeatTarget) {
+            abRepeatsDone = 0;
+            p.pause();
+            p.seek(a);
+            playerPos = a;
+          } else {
+            p.seek(a);
+            playerPos = a;
+          }
         }
       }
       notifyListeners();
@@ -193,6 +212,9 @@ class NaqaaAppState extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     seenOnboarding = prefs.getBool(_kOnboarded) ?? false;
     isDark = prefs.getBool(_kDark) ?? true;
+    cinemaLighting = prefs.getBool(_kCinemaLighting) ?? true;
+    skipIntervalSec = (prefs.getInt(_kSkipSec) ?? 15).clamp(5, 60);
+    dailyGoalMin = (prefs.getInt(_kDailyGoal) ?? 20).clamp(5, 180);
     languageCode = prefs.getString(_kLang) ?? 'ar';
     notificationsEnabled = prefs.getBool(_kNotif) ?? true;
     favoriteJobIds = (prefs.getStringList(_kFavs) ?? const []).toSet();
@@ -763,7 +785,80 @@ class NaqaaAppState extends ChangeNotifier {
   void clearABLoop() {
     loopStart = null;
     loopEnd = null;
+    abRepeatsDone = 0;
     notifyListeners();
+  }
+
+  void setAbRepeatTarget(int count) {
+    abRepeatTarget = count.clamp(0, 50);
+    abRepeatsDone = 0;
+    notifyListeners();
+  }
+
+  void toggleCinemaTheaterMode([bool? value]) {
+    cinemaTheaterMode = value ?? !cinemaTheaterMode;
+    notifyListeners();
+  }
+
+  Future<void> setCinemaLighting(bool enabled) async {
+    cinemaLighting = enabled;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kCinemaLighting, enabled);
+    notifyListeners();
+  }
+
+  Future<void> setSkipIntervalSec(int sec) async {
+    skipIntervalSec = sec.clamp(5, 60);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kSkipSec, skipIntervalSec);
+    notifyListeners();
+  }
+
+  Future<void> setDailyGoalMin(int minutes) async {
+    dailyGoalMin = minutes.clamp(5, 180);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_kDailyGoal, dailyGoalMin);
+    notifyListeners();
+  }
+
+  double get dailyGoalProgress {
+    final targetSec = (dailyGoalMin * 60).clamp(60, 10800);
+    return (listeningSecToday / targetSec).clamp(0.0, 1.0);
+  }
+
+  Future<void> refreshBillingStatus() async {
+    if (api.token.isEmpty) return;
+    try {
+      final data = await api.getBillingStatus();
+      boundLicenses = ((data['licenses'] as List?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .toList();
+      vipDaysRemaining = (data['days_remaining'] as num?)?.toInt();
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<String> deactivateLicenseSeat(String keyCode) async {
+    if (api.token.isEmpty) {
+      await ensureDeviceSession();
+    }
+    final res = await api.deactivateLicenseSeat(keyCode);
+    user = res.user;
+    await refreshBillingStatus();
+    await refreshJobsAndAnalytics();
+    notifyListeners();
+    return res.message;
+  }
+
+  Future<({bool restored, String message})> restorePurchases({String licenseKey = ''}) async {
+    if (api.token.isEmpty) {
+      await ensureDeviceSession();
+    }
+    final res = await api.restorePurchases(licenseKey: licenseKey);
+    user = res.user;
+    await refreshBillingStatus();
+    notifyListeners();
+    return (restored: res.restored, message: res.message);
   }
 
   void clearPlayerError() {

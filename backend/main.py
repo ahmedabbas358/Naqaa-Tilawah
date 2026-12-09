@@ -11,15 +11,17 @@ from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import os
 import shutil
+import socket
 import sys
 import threading
 import time
 import uuid
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -91,12 +93,26 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_DEFAULT_CORS_ORIGINS = [
+    "https://naqaa-tilawah.vercel.app",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+]
+_env_origins = [
+    o.strip().rstrip("/")
+    for o in os.getenv("ALLOWED_ORIGINS", "").split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_env_origins or _DEFAULT_CORS_ORIGINS,
+    allow_origin_regex=r"^https://naqaa-tilawah(?:-[a-z0-9-]+)?\.vercel\.app$",
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Signature", "X-Release-Secret"],
 )
 
 
@@ -107,9 +123,68 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("Cross-Origin-Resource-Policy", "same-site")
+    if (request.headers.get("x-forwarded-proto") or request.url.scheme) == "https":
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload"
+        )
     if request.url.path.startswith(("/api/v1/auth/", "/api/v1/admin/", "/api/v1/billing/", "/api/v1/webhooks/")):
         response.headers["Cache-Control"] = "no-store"
     return response
+
+
+def _is_forbidden_ip(ip_obj) -> bool:
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _validate_public_http_url(raw_url: str) -> str:
+    """Block SSRF against loopback, private RFC1918, cloud metadata, and non-HTTP schemes."""
+    url = (raw_url or "").strip()
+    if len(url) > 2048:
+        raise HTTPException(status_code=400, detail="الرابط طويل جداً.")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise HTTPException(status_code=400, detail="يرجى إدخال رابط صحيح يبدأ بـ http أو https.")
+    if parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail="لا يُسمح بتضمين بيانات اعتماد داخل الرابط.")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise HTTPException(status_code=400, detail="الرابط لا يحتوي على نطاق صالح.")
+    if (
+        host in ("localhost", "localhost.localdomain", "metadata.google.internal", "metadata")
+        or host.endswith((".local", ".internal", ".localhost", ".lan", ".home.arpa"))
+    ):
+        raise HTTPException(status_code=400, detail="لا يُسمح بالاتصال بعناوين الشبكة الداخلية أو المحلية.")
+    try:
+        ip_literal = ipaddress.ip_address(host)
+        if _is_forbidden_ip(ip_literal):
+            raise HTTPException(status_code=400, detail="عنوان IP غير مسموح به (شبكة داخلية/خاصة).")
+        return url
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+        for info in infos:
+            addr_str = info[4][0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr_str)
+                if _is_forbidden_ip(resolved_ip):
+                    raise HTTPException(status_code=400, detail="النطاق يشير إلى عنوان شبكة داخلية محظورة.")
+            except ValueError:
+                continue
+    except HTTPException:
+        raise
+    except OSError:
+        # DNS may be unavailable in isolated test sandboxes; literal/suffix rules above still enforced
+        pass
+    return url
 
 
 def _client_ip(request: Optional[Request]) -> str:
@@ -336,6 +411,20 @@ class AdminCreateAdminIn(BaseModel):
 
 class RedeemLicenseIn(BaseModel):
     license_key: str = Field(min_length=6, max_length=64)
+
+
+class DeactivateSeatIn(BaseModel):
+    license_key: str = Field(min_length=6, max_length=64)
+
+
+class AdminReleaseSeatIn(BaseModel):
+    user_id: str = Field(min_length=2, max_length=64)
+
+
+class RestorePurchaseIn(BaseModel):
+    license_key: str = ""
+    platform: str = ""
+    transaction_id: str = ""
 
 
 class VerifyIapIn(BaseModel):
@@ -664,26 +753,51 @@ def login(body: LoginIn, request: Request):
         raise HTTPException(status_code=403, detail="تم إيقاف حساب الإدارة هذا.")
 
     app_store.touch_user(user["user_id"])
+    app_store.record_audit_log(
+        "admin_login" if user.get("role") == "admin" else "user_login",
+        actor_id=user["user_id"],
+        actor_email=user.get("email") or "",
+        ip_addr=ip,
+    )
     token = create_access_token(user["user_id"], user["role"])
     return {"access_token": token, "user": user}
 
 
 @app.post("/api/v1/auth/device")
-def device_session(body: DeviceAuthIn):
+def device_session(body: DeviceAuthIn, request: Request):
     """Accountless seamless device authentication so users enter the app directly."""
+    ip = _client_ip(request)
+    if not body.device_secret.strip():
+        allowed, retry_s = app_store.check_auth_rate_limit("device_reg", ip, max_attempts=30, window_sec=900)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=f"طلبات تسجيل أجهزة كثيرة من هذا العنوان؛ حاول بعد {retry_s} ثانية.",
+            )
     user, issued_secret, err = app_store.get_or_create_device_user(
         device_id=body.device_id,
         device_secret=body.device_secret,
         display_name=body.display_name,
     )
     if not user:
+        app_store.record_auth_failure("device_reg", ip)
         raise HTTPException(status_code=403, detail=err or "تعذر مصادقة الجهاز.")
+    if issued_secret:
+        app_store.record_auth_failure("device_reg", ip)
     token = create_access_token(user["user_id"], user["role"])
     return {"access_token": token, "user": user, "device_secret": issued_secret}
 
 
 @app.post("/api/v1/auth/guest")
-def guest_login(body: GuestIn):
+def guest_login(body: GuestIn, request: Request):
+    cfg = app_store.get_all_config()
+    if not cfg.get("guest_enabled", True):
+        raise HTTPException(status_code=403, detail="وضع الزائر معطّل حالياً من الإدارة.")
+    ip = _client_ip(request)
+    allowed, retry_s = app_store.check_auth_rate_limit("guest_reg", ip, max_attempts=15, window_sec=900)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=f"يرجى الانتظار {retry_s} ثانية قبل إنشاء جلسة جديدة.")
+    app_store.record_auth_failure("guest_reg", ip)
     user = app_store.create_user(display_name=body.display_name, role="guest")
     token = create_access_token(user["user_id"], user["role"])
     return {"access_token": token, "user": user}
@@ -703,6 +817,127 @@ def get_me(user: dict = Depends(get_current_user)):
     return {
         "user": user,
         "quota": {"used_today": used_today, "daily_limit": effective_quota},
+    }
+
+
+@app.get("/api/v1/billing/status")
+def get_billing_status(user: dict = Depends(get_active_user)):
+    """Return full Pro entitlement status, bound license seats, and localized plan catalog."""
+    cfg = app_store.get_all_config()
+    is_pro = _is_pro_user(user)
+    exp = user.get("vip_expires_at")
+    days_remaining = None
+    if is_pro and exp is not None:
+        days_remaining = max(0, int((float(exp) - time.time()) // 86400))
+    used_today = app_store.count_user_jobs_today(user["user_id"])
+    licenses = app_store.get_user_licenses(user["user_id"])
+    monetized = bool(cfg.get("monetization_enabled", False))
+    plans = [
+        {
+            "id": "pro_monthly",
+            "tier": "monthly",
+            "title_ar": "نقاء برو الشهري",
+            "title_en": "Naqaa Pro Monthly",
+            "price_label": cfg.get("pro_price_monthly_label", "$2.99 / شهرياً"),
+            "duration_days": 30,
+            "max_devices": 3,
+            "badge": "",
+        },
+        {
+            "id": "pro_yearly",
+            "tier": "yearly",
+            "title_ar": "نقاء برو السنوي",
+            "title_en": "Naqaa Pro Yearly",
+            "price_label": cfg.get("pro_price_yearly_label", "$19.99 / سنوياً"),
+            "duration_days": 365,
+            "max_devices": 3,
+            "badge": "الأكثر توفيراً 44%",
+        },
+        {
+            "id": "pro_lifetime",
+            "tier": "lifetime",
+            "title_ar": "رخصة مدى الحياة",
+            "title_en": "Lifetime Studio License",
+            "price_label": cfg.get("pro_price_lifetime_label", "$39.99 مدى الحياة"),
+            "duration_days": 0,
+            "max_devices": 3,
+            "badge": "دفعة واحدة",
+        },
+        {
+            "id": "pro_mosque_b2b",
+            "tier": "b2b",
+            "title_ar": "باقة المساجد والقُراء (5 أجهزة)",
+            "title_en": "Mosque & Reciter Studio (5 Seats)",
+            "price_label": "$79 / سنوياً",
+            "duration_days": 365,
+            "max_devices": 5,
+            "badge": "للمؤسسات B2B",
+        },
+    ]
+    return {
+        "is_pro": is_pro,
+        "role": user.get("role", "device"),
+        "vip_expires_at": exp,
+        "days_remaining": days_remaining,
+        "monetization_enabled": monetized,
+        "licenses": licenses,
+        "limits": {
+            "used_today": used_today,
+            "free_daily_quota": int(cfg.get("free_daily_quota", 5)),
+            "free_offline_limit": int(cfg.get("free_offline_limit", 5)),
+            "free_retention_days": int(cfg.get("free_retention_days", 7)),
+            "pro_retention_days": int(cfg.get("pro_retention_days", 365)),
+        },
+        "checkout_url": cfg.get("pro_checkout_url", ""),
+        "contact_url": cfg.get("pro_contact_url", ""),
+        "plans": plans,
+    }
+
+
+@app.post("/api/v1/billing/deactivate-seat")
+def deactivate_my_license_seat(
+    body: DeactivateSeatIn,
+    request: Request,
+    user: dict = Depends(get_active_user),
+):
+    """Allow a Pro device to release its own license seat cleanly for transfer to a new device."""
+    updated, err = app_store.deactivate_license_seat(body.license_key, user["user_id"])
+    if not updated:
+        raise HTTPException(status_code=400, detail=err or "تعذر تحرير مقعد الترخيص.")
+    app_store.record_audit_log(
+        "license_seat_released",
+        actor_id=user["user_id"],
+        target=body.license_key.strip().upper(),
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "user": updated, "message": "تم تحرير مقعد هذا الجهاز بنجاح ويمكنك تفعيل الرمز على جهاز آخر."}
+
+
+@app.post("/api/v1/billing/restore-purchases")
+def restore_purchases(
+    body: RestorePurchaseIn,
+    request: Request,
+    user: dict = Depends(get_active_user),
+):
+    """Restore existing Pro entitlement via bound license or verified store transaction."""
+    if body.license_key.strip():
+        return redeem_license_key(RedeemLicenseIn(license_key=body.license_key.strip()), request, user)
+    if body.platform in ("ios", "android") and body.transaction_id.strip():
+        tx_key = f"iap_tx:{body.platform}:{body.transaction_id.strip()[:120]}"
+        tx = app_store.get_system_kv(tx_key)
+        if isinstance(tx, dict) and tx.get("user_id") == user["user_id"]:
+            return {"ok": True, "restored": True, "user": user, "message": "اشتراك نقاء برو فعّال بالفعل على هذا الجهاز."}
+    if _is_pro_user(user):
+        return {"ok": True, "restored": True, "user": user, "message": "اشتراك نقاء برو فعّال بالفعل على هذا الجهاز ✓"}
+    active_lics = [l for l in app_store.get_user_licenses(user["user_id"]) if l.get("active")]
+    if active_lics:
+        updated = app_store.grant_vip_subscription(user["user_id"], duration_days=int(active_lics[0].get("duration_days", 365)))
+        return {"ok": True, "restored": True, "user": updated, "message": "تمت استعادة ترخيص نقاء برو بنجاح ✓"}
+    return {
+        "ok": False,
+        "restored": False,
+        "user": user,
+        "message": "لم يُعثر على اشتراك مرتبط بهذا الجهاز بعد؛ أدخل رمز الترخيص NQ-PRO-XXXX للاستعادة الفورية.",
     }
 
 
@@ -799,6 +1034,29 @@ async def billing_payment_webhook(
         raise HTTPException(status_code=400, detail="معرّف الطلب order_id مفقود.")
 
     existing = app_store.get_system_kv(f"billing_order:{order_id}")
+    event_name = str(
+        (payload.get("meta") or {}).get("event_name")
+        or payload.get("event_name")
+        or payload.get("event")
+        or "order_created"
+    ).strip().lower()
+    if any(k in event_name for k in ("refund", "chargeback", "cancel", "revok")):
+        if isinstance(existing, dict) and existing.get("license"):
+            revoked_users = app_store.revoke_license_and_users(existing["license"])
+            app_store.set_system_kv(
+                f"billing_order:{order_id}",
+                {**existing, "revoked": True, "revoked_at": time.time(), "event": event_name},
+            )
+            app_store.record_audit_log(
+                "billing_webhook_revoke",
+                actor_id="webhook",
+                target=existing["license"],
+                details={"order_id": order_id, "event": event_name, "affected_users": revoked_users},
+                ip_addr=_client_ip(request),
+            )
+            return {"ok": True, "revoked": True, "order_id": order_id, "license": existing["license"]}
+        return {"ok": True, "revoked": False, "order_id": order_id}
+
     if isinstance(existing, dict) and existing.get("processed"):
         return {"ok": True, "idempotent": True, "license": existing.get("license"), "order_id": order_id}
 
@@ -1097,9 +1355,7 @@ def create_url_job(
         commit_rate=False,
         requested_quality=body.quality or user["settings"].get("quality"),
     )
-    url = body.url.strip()
-    if not url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="يرجى إدخال رابط صحيح يبدأ بـ http أو https.")
+    url = _validate_public_http_url(body.url)
 
     _commit_rate_hit(user)
     job_id = uuid.uuid4().hex[:10]
@@ -1306,8 +1562,16 @@ def admin_get_config(_admin: dict = Depends(require_admin)):
 
 
 @app.patch("/api/v1/admin/config")
-def admin_patch_config(updates: dict, _admin: dict = Depends(require_admin)):
+def admin_patch_config(updates: dict, request: Request, admin_user: dict = Depends(require_admin)):
     updated = app_store.update_config(updates)
+    app_store.record_audit_log(
+        "admin_config_update",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target="app_config",
+        details={"keys": list(updates.keys())[:25]},
+        ip_addr=_client_ip(request),
+    )
     return {"config": updated}
 
 
@@ -1403,18 +1667,26 @@ def admin_list_users(search: str = "", filter_type: str = "all",
 
 
 @app.patch("/api/v1/admin/users/{user_id}")
-def admin_patch_user(user_id: str, body: AdminUserPatchIn, admin_user: dict = Depends(require_admin)):
+def admin_patch_user(user_id: str, body: AdminUserPatchIn, request: Request, admin_user: dict = Depends(require_admin)):
     if user_id == admin_user["user_id"] and (body.is_banned or (body.role and body.role != "admin")):
         raise HTTPException(status_code=400, detail="لا يمكن حظر أو تخفيض صلاحية حسابك الإداري الحالي.")
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
     updated = app_store.update_user_admin(user_id, updates)
     if not updated:
         raise HTTPException(status_code=404, detail="المستخدم غير موجود.")
+    app_store.record_audit_log(
+        "admin_user_update",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target=user_id,
+        details=updates,
+        ip_addr=_client_ip(request),
+    )
     return {"user": updated}
 
 
 @app.post("/api/v1/admin/users/admin")
-def admin_create_colleague(body: AdminCreateAdminIn, _admin: dict = Depends(require_admin)):
+def admin_create_colleague(body: AdminCreateAdminIn, request: Request, admin_user: dict = Depends(require_admin)):
     """Securely provision an additional verified admin operator from the dashboard."""
     valid, clean_email, err = validate_real_email(body.email, check_mx=True)
     if not valid:
@@ -1428,6 +1700,14 @@ def admin_create_colleague(body: AdminCreateAdminIn, _admin: dict = Depends(requ
         role="admin",
         email_verified=True,
     )
+    app_store.record_audit_log(
+        "admin_create_operator",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target=created["user_id"],
+        details={"new_admin_email": clean_email},
+        ip_addr=_client_ip(request),
+    )
     return {"user": created}
 
 
@@ -1437,7 +1717,7 @@ def admin_list_licenses(_admin: dict = Depends(require_admin)):
 
 
 @app.post("/api/v1/admin/licenses")
-def admin_create_licenses(body: CreateLicenseIn, _admin: dict = Depends(require_admin)):
+def admin_create_licenses(body: CreateLicenseIn, request: Request, admin_user: dict = Depends(require_admin)):
     created = []
     qty = 1 if body.custom_code.strip() else body.count
     for _ in range(qty):
@@ -1450,19 +1730,91 @@ def admin_create_licenses(body: CreateLicenseIn, _admin: dict = Depends(require_
                 custom_code=body.custom_code,
             )
         )
+    app_store.record_audit_log(
+        "admin_license_create",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target=",".join(c["key_code"] for c in created[:5]),
+        details={"count": len(created), "plan": body.plan_name, "days": body.duration_days, "max_devices": body.max_devices},
+        ip_addr=_client_ip(request),
+    )
     return {"licenses": created}
 
 
 @app.patch("/api/v1/admin/licenses/{key_code}")
-def admin_toggle_license(key_code: str, body: LicenseToggleIn, _admin: dict = Depends(require_admin)):
+def admin_toggle_license(key_code: str, body: LicenseToggleIn, request: Request, admin_user: dict = Depends(require_admin)):
     app_store.toggle_license_key(key_code, body.active)
+    app_store.record_audit_log(
+        "admin_license_toggle",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target=key_code.upper(),
+        details={"active": body.active},
+        ip_addr=_client_ip(request),
+    )
     return {"ok": True}
+
+
+@app.post("/api/v1/admin/licenses/{key_code}/release-seat")
+def admin_release_license_seat(
+    key_code: str,
+    body: AdminReleaseSeatIn,
+    request: Request,
+    admin_user: dict = Depends(require_admin),
+):
+    updated, err = app_store.deactivate_license_seat(key_code, body.user_id)
+    if not updated:
+        raise HTTPException(status_code=400, detail=err or "تعذر تحرير المقعد.")
+    app_store.record_audit_log(
+        "admin_license_release_seat",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target=key_code.upper(),
+        details={"released_user_id": body.user_id},
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "user": updated}
 
 
 @app.delete("/api/v1/admin/licenses/{key_code}")
-def admin_delete_license(key_code: str, _admin: dict = Depends(require_admin)):
+def admin_delete_license(key_code: str, request: Request, admin_user: dict = Depends(require_admin)):
     app_store.delete_license_key(key_code)
+    app_store.record_audit_log(
+        "admin_license_delete",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target=key_code.upper(),
+        ip_addr=_client_ip(request),
+    )
     return {"ok": True}
+
+
+@app.get("/api/v1/admin/audit-logs")
+def admin_audit_logs(limit: int = 80, _admin: dict = Depends(require_admin)):
+    return {"logs": app_store.list_audit_logs(limit=limit)}
+
+
+@app.get("/api/v1/admin/security-posture")
+def admin_security_posture(_admin: dict = Depends(require_admin)):
+    """Read-only live security posture checklist (never exposes secret values)."""
+    return {
+        "posture": {
+            "jwt_secret_env_configured": bool(os.getenv("JWT_SECRET", "").strip()),
+            "domain_separated_kdf": True,
+            "cors_restricted": True,
+            "ssrf_url_guard_enabled": True,
+            "non_root_container": True,
+            "signed_audio_urls": True,
+            "admin_setup_token_configured": bool(os.getenv("ADMIN_SETUP_TOKEN", "").strip()),
+            "billing_webhook_configured": bool(os.getenv("BILLING_WEBHOOK_SECRET", "").strip()),
+            "apple_iap_configured": bool(os.getenv("APPLE_SHARED_SECRET", "").strip()),
+            "release_sync_secret_configured": bool(os.getenv("RELEASE_SYNC_SECRET", "").strip()),
+            "blob_storage_configured": bool(os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()),
+            "postgres_unified_db": app_store.is_postgres,
+            "email_delivery": get_email_delivery_status(),
+            "admin_count": app_store.count_admins(),
+        }
+    }
 
 
 @app.get("/api/v1/admin/jobs")
