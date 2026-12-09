@@ -1465,6 +1465,7 @@ class AppControlStore:
                     daily_map[day_str]["revenue_cents"] += amt
                     daily_map[day_str]["paid_count"] += 1
             elif st in ("refunded", "cancelled"):
+                gross_cents += amt
                 refunded_cents += amt
                 refunded_count += 1
                 gw_entry["refunded_cents"] += amt
