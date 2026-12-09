@@ -61,7 +61,13 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 _rate = defaultdict(float)
+_vip_failures = defaultdict(list)
 _jobs = 0
+
+_ALLOWED_MODES = {"merged", "separate", "rakahs", "clean"}
+_ALLOWED_FEEDBACK = {"good", "missed_fatiha", "clipped_surah", "kept_takbeer"}
+_ALLOWED_TOGGLES = {"remove_fatiha"}
+_ALLOWED_QUALITIES = {"low", "medium", "high"}
 
 SUPPORTED_DOC_EXTS = {
     ".mp3", ".wav", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wma", ".webm", ".mp4", ".mkv", ".mov",
@@ -253,8 +259,9 @@ async def cmd_start(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_vip(u: Update, c: ContextTypes.DEFAULT_TYPE):
-    """Redeem a unified NQ-PRO-... license key inside Telegram."""
+    """Redeem a unified NQ-PRO-... license key inside Telegram with brute-force throttling."""
     _sync_user(u)
+    uid = u.effective_user.id
     key = " ".join(c.args).strip() if c.args else ""
     if not key:
         await u.message.reply_text(
@@ -264,10 +271,18 @@ async def cmd_vip(u: Update, c: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML",
         )
         return
-    updated, err = db.redeem_license_key(key, u.effective_user.id)
+    now = time.time()
+    recent_fails = [t for t in _vip_failures[uid] if now - t < 900]
+    _vip_failures[uid] = recent_fails
+    if len(recent_fails) >= 5:
+        await u.message.reply_text("⏳ محاولات متكررة لإدخال رموز الترخيص؛ يرجى الانتظار 15 دقيقة.")
+        return
+    updated, err = db.redeem_license_key(key, uid)
     if not updated:
+        _vip_failures[uid].append(now)
         await u.message.reply_text(f"❌ {html.escape(err)}")
         return
+    _vip_failures.pop(uid, None)
     await u.message.reply_text(
         "✅ <b>تم تفعيل باقة نقاء برو VIP على حسابك بنجاح!</b>\n"
         "استمتع بجودة الاستوديو 320 kbps والذكاء الهجين والمعالجات المفتوحة.",
@@ -356,6 +371,9 @@ async def on_cb(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return
 
     if d.startswith("m:"):
+        chosen_mode = d[2:]
+        if chosen_mode not in _ALLOWED_MODES:
+            return
         fp = c.user_data.get("pending_file")
         title = c.user_data.get("pending_title", "")
         source_type = c.user_data.get("pending_source", "file")
@@ -369,11 +387,19 @@ async def on_cb(u: Update, c: ContextTypes.DEFAULT_TYPE):
         if not fp or not os.path.exists(fp):
             await q.edit_message_text("⚠️ انتهت صلاحية الملف أو لم يعد موجوداً. أرسل ملفاً أو رابطاً جديداً.")
             return
-        await _process(q, c, fp, d[2:], uid, title, source_type=source_type)
+        await _process(q, c, fp, chosen_mode, uid, title, source_type=source_type)
         return
 
     if d.startswith("fb:"):
-        _, job_id, fb_type = d.split(":", 2)
+        parts = d.split(":", 2)
+        if len(parts) != 3:
+            return
+        _, job_id, fb_type = parts
+        if fb_type not in _ALLOWED_FEEDBACK:
+            return
+        db_job = db.get_job(job_id)
+        if db_job and str(db_job.get("user_id", "")) not in (str(uid), f"tg_{uid}") and not is_admin(uid):
+            return
         learned = await asyncio.to_thread(ml_engine.learn_from_feedback, job_id, fb_type)
         if fb_type == "good":
             await q.edit_message_text(
@@ -384,7 +410,7 @@ async def on_cb(u: Update, c: ContextTypes.DEFAULT_TYPE):
             can_retry = bool(job_ctx and os.path.exists(job_ctx["filepath"]))
             if not can_retry:
                 db_fp, _, _ = db.get_user_pending(uid)
-                can_retry = bool(db_fp and os.path.exists(db_fp) and db.get_job(job_id))
+                can_retry = bool(db_fp and os.path.exists(db_fp) and db_job)
             kb = (
                 InlineKeyboardMarkup([[
                     InlineKeyboardButton(
@@ -403,12 +429,22 @@ async def on_cb(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return
 
     if d.startswith("retry:"):
-        _, job_id, sens = d.split(":", 2)
+        parts = d.split(":", 2)
+        if len(parts) != 3:
+            return
+        _, job_id, sens = parts
+        if sens not in _ALLOWED_FEEDBACK:
+            return
         job_ctx = (c.user_data.get("last_jobs") or {}).get(job_id)
         if not job_ctx or not os.path.exists(job_ctx["filepath"]):
             db_fp, db_title, db_src = db.get_user_pending(uid)
             db_job = db.get_job(job_id)
-            if db_fp and os.path.exists(db_fp) and db_job:
+            if (
+                db_fp
+                and os.path.exists(db_fp)
+                and db_job
+                and (str(db_job.get("user_id", "")) in (str(uid), f"tg_{uid}") or is_admin(uid))
+            ):
                 job_ctx = {
                     "filepath": db_fp,
                     "mode": db_job.get("mode", "merged"),
@@ -427,6 +463,8 @@ async def on_cb(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
     if d.startswith("t:"):
         k = d[2:]
+        if k not in _ALLOWED_TOGGLES:
+            return
         s = user_settings.get(uid)
         user_settings.set(uid, k, not s.get(k, True))
         s = user_settings.get(uid)
@@ -439,6 +477,8 @@ async def on_cb(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
     if d.startswith("q:"):
         chosen_q = d[2:]
+        if chosen_q not in _ALLOWED_QUALITIES:
+            return
         monetized = bool(db.get_config("monetization_enabled", False))
         is_pro = is_admin(uid) or bool(user_rec.get("is_pro")) or user_rec.get("role") == "vip"
         if chosen_q == "high" and monetized and not is_pro:
@@ -727,8 +767,10 @@ async def _process(query, ctx, filepath, mode, uid, title,
             processing_ms=proc_ms, status="error", error_msg=str(e),
         )
         try:
+            logger.exception("Processing error for job %s", job_id)
             await query.edit_message_text(
-                f"❌ <b>خطأ أثناء المعالجة:</b>\n<code>{html.escape(str(e)[:300])}</code>",
+                "❌ <b>تعذرت معالجة هذا الملف الصوتي.</b>\n"
+                "تأكد من سلامة الملف أو جرّب جودة أخرى من /settings.",
                 parse_mode="HTML",
             )
         except Exception:
@@ -884,17 +926,12 @@ def main():
 
     _ensure_local_ffmpeg()
 
-    # Restore saved GROQ_API_KEY from SQLite if not set in environment
-    saved_groq = db.get_config("groq_api_key", "")
-    if saved_groq and not os.environ.get("GROQ_API_KEY", "").strip():
-        os.environ["GROQ_API_KEY"] = str(saved_groq)
-
     groq_ready = bool(os.environ.get("GROQ_API_KEY", "").strip())
     ml_ver = ml_engine.version
     logger.info(
         f"Processing mode: {'Hybrid AI + ML + Acoustic' if groq_ready else f'ML v{ml_ver} + Acoustic'}"
     )
-    logger.info(f"Admin IDs: {sorted(ADMIN_IDS)}")
+    logger.info("Configured static admin count: %d", len(ADMIN_IDS))
 
     app = (
         Application.builder()

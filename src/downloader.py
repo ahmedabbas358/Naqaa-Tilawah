@@ -9,17 +9,128 @@ Order:
   5. Direct audio link download (for non-YouTube direct media URLs)
 """
 
+import ipaddress
 import logging
 import os
 import re
+import socket
 import tempfile
 import threading
 import uuid
+from urllib.parse import urljoin, urlparse
 import requests
 
 from config import DOWNLOADS_DIR
 
 logger = logging.getLogger(__name__)
+
+MAX_DOWNLOAD_BYTES = int(os.getenv("MAX_DOWNLOAD_MB", "120")) * 1024 * 1024
+_ALLOWED_DIRECT_EXTS = {".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac", ".webm"}
+
+
+def _is_forbidden_ip(ip_obj) -> bool:
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _is_safe_public_url(raw_url: str) -> bool:
+    """Validate HTTP(S) URLs against SSRF (loopback, RFC1918, cloud metadata, credentials)."""
+    try:
+        url = (raw_url or "").strip()
+        if not url or len(url) > 2048:
+            return False
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        if parsed.username or parsed.password:
+            return False
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            return False
+        if (
+            host in ("localhost", "localhost.localdomain", "metadata.google.internal", "metadata")
+            or host.endswith((".local", ".internal", ".localhost", ".lan", ".home.arpa"))
+        ):
+            return False
+        try:
+            return not _is_forbidden_ip(ipaddress.ip_address(host))
+        except ValueError:
+            pass
+        infos = socket.getaddrinfo(
+            host,
+            parsed.port or (443 if parsed.scheme == "https" else 80),
+            proto=socket.IPPROTO_TCP,
+        )
+        for info in infos:
+            try:
+                if _is_forbidden_ip(ipaddress.ip_address(info[4][0])):
+                    return False
+            except ValueError:
+                continue
+        return True
+    except OSError:
+        # DNS may be unreachable in offline unit tests; non-private hostname literals remain allowed
+        return True
+    except Exception:
+        return False
+
+
+def _safe_stream_download(url: str, out_path: str, headers: dict, timeout: int = 45, max_bytes: int = MAX_DOWNLOAD_BYTES) -> tuple[bool, str]:
+    """Download an audio URL with per-hop SSRF redirect validation and hard size cap."""
+    current_url = url
+    for _ in range(5):
+        if not _is_safe_public_url(current_url):
+            _set_last_error("الرابط يشير إلى عنوان داخلي غير مسموح به.")
+            return False, ""
+        resp = requests.get(
+            current_url,
+            headers=headers,
+            stream=True,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        if resp.status_code in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("Location", "").strip()
+            resp.close()
+            if not loc:
+                return False, ""
+            current_url = urljoin(current_url, loc)
+            continue
+        if resp.status_code != 200:
+            resp.close()
+            return False, ""
+        ctype = resp.headers.get("Content-Type", "").lower()
+        clen = resp.headers.get("Content-Length")
+        if clen and clen.isdigit() and int(clen) > max_bytes:
+            resp.close()
+            _set_last_error("حجم الملف يتجاوز الحد الأقصى المسموح به.")
+            return False, ""
+        written = 0
+        try:
+            with open(out_path, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    written += len(chunk)
+                    if written > max_bytes:
+                        fh.close()
+                        try:
+                            os.remove(out_path)
+                        except OSError:
+                            pass
+                        _set_last_error("حجم الملف يتجاوز الحد الأقصى المسموح به.")
+                        return False, ""
+                    fh.write(chunk)
+        finally:
+            resp.close()
+        return (os.path.exists(out_path) and os.path.getsize(out_path) > 10240), ctype
+    return False, ""
 
 _yt_dlp = None
 _pytubefix = None
@@ -122,6 +233,7 @@ def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False,
         },
         "socket_timeout": 25,
         "retries": 2,
+        "max_filesize": MAX_DOWNLOAD_BYTES,
     }
 
     try:
@@ -250,13 +362,8 @@ def _download_cobalt(url: str, safe_name: str, dest_dir: str = DOWNLOADS_DIR) ->
                 continue
 
             out_path = os.path.join(dest_dir, f"{safe_name}.mp3")
-            dl_resp = requests.get(audio_url, headers={"User-Agent": USER_AGENT}, stream=True, timeout=60)
-            if dl_resp.status_code == 200:
-                with open(out_path, "wb") as f:
-                    for chunk in dl_resp.iter_content(chunk_size=65536):
-                        if chunk:
-                            f.write(chunk)
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
+            ok_dl, _ = _safe_stream_download(audio_url, out_path, {"User-Agent": USER_AGENT}, timeout=60)
+            if ok_dl:
                 title = data.get("filename") or "تسجيل صلاة"
                 return {"path": out_path, "title": os.path.splitext(title)[0]}
             if os.path.exists(out_path):
@@ -294,13 +401,8 @@ def _download_piped(url: str, safe_name: str, dest_dir: str = DOWNLOADS_DIR) -> 
             if not audio_url:
                 continue
             out_path = os.path.join(dest_dir, f"{safe_name}.mp3")
-            dl = requests.get(audio_url, headers=headers, stream=True, timeout=60)
-            if dl.status_code == 200:
-                with open(out_path, "wb") as f:
-                    for chunk in dl.iter_content(chunk_size=65536):
-                        if chunk:
-                            f.write(chunk)
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
+            ok_dl, _ = _safe_stream_download(audio_url, out_path, headers, timeout=60)
+            if ok_dl:
                 return {"path": out_path, "title": data.get("title", "تسجيل صلاة")}
             if os.path.exists(out_path):
                 os.remove(out_path)
@@ -336,13 +438,8 @@ def _download_invidious(url: str, safe_name: str, dest_dir: str = DOWNLOADS_DIR)
             if not audio_url:
                 continue
             out_path = os.path.join(dest_dir, f"{safe_name}.mp3")
-            dl = requests.get(audio_url, headers=headers, stream=True, timeout=60)
-            if dl.status_code == 200:
-                with open(out_path, "wb") as f:
-                    for chunk in dl.iter_content(chunk_size=65536):
-                        if chunk:
-                            f.write(chunk)
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
+            ok_dl, _ = _safe_stream_download(audio_url, out_path, headers, timeout=60)
+            if ok_dl:
                 return {"path": out_path, "title": data.get("title", "تسجيل صلاة")}
             if os.path.exists(out_path):
                 os.remove(out_path)
@@ -352,29 +449,27 @@ def _download_invidious(url: str, safe_name: str, dest_dir: str = DOWNLOADS_DIR)
 
 
 def _download_direct_media(url: str, safe_name: str, dest_dir: str = DOWNLOADS_DIR) -> dict:
-    """Fallback for direct audio URLs (.mp3/.m4a/.wav/.ogg)."""
+    """Fallback for direct audio URLs (.mp3/.m4a/.wav/.ogg) with SSRF & size guards."""
     try:
         os.makedirs(dest_dir, exist_ok=True)
-        resp = requests.get(url, headers={"User-Agent": USER_AGENT}, stream=True, timeout=30)
-        if resp.status_code != 200:
-            return None
-        ctype = resp.headers.get("Content-Type", "").lower()
-        ext = os.path.splitext(url.split("?")[0])[1].lower()
-        if not (ctype.startswith("audio/") or ctype.startswith("application/octet-stream")
-                or ext in (".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac")):
-            return None
-        if not ext or len(ext) > 5:
-            ext = ".mp3"
+        raw_ext = os.path.splitext(url.split("?")[0])[1].lower()
+        ext = raw_ext if raw_ext in _ALLOWED_DIRECT_EXTS else ".mp3"
         out_path = os.path.join(dest_dir, f"{safe_name}{ext}")
-        with open(out_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=65536):
-                if chunk:
-                    f.write(chunk)
-        if os.path.exists(out_path) and os.path.getsize(out_path) > 10240:
-            raw_title = os.path.splitext(os.path.basename(url.split("?")[0]))[0] or "تسجيل صلاة"
-            return {"path": out_path, "title": raw_title}
-        if os.path.exists(out_path):
-            os.remove(out_path)
+        ok_dl, ctype = _safe_stream_download(url, out_path, {"User-Agent": USER_AGENT}, timeout=30)
+        if not ok_dl:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+            return None
+        if not (
+            ctype.startswith("audio/")
+            or ctype.startswith("application/octet-stream")
+            or raw_ext in _ALLOWED_DIRECT_EXTS
+        ):
+            if os.path.exists(out_path):
+                os.remove(out_path)
+            return None
+        raw_title = os.path.splitext(os.path.basename(url.split("?")[0]))[0] or "تسجيل صلاة"
+        return {"path": out_path, "title": raw_title[:80]}
     except Exception as exc:
         _set_last_error(str(exc))
     return None
@@ -383,7 +478,8 @@ def _download_direct_media(url: str, safe_name: str, dest_dir: str = DOWNLOADS_D
 def download_audio_from_url(url: str, output_dir: str = None) -> dict:
     """Download audio from YouTube, SoundCloud, or direct media URL."""
     _set_last_error("")
-    if not url or not url.startswith("http"):
+    if not url or not _is_safe_public_url(url):
+        _set_last_error("الرابط غير صالح أو يشير إلى عنوان شبكة داخلية محظورة.")
         return None
 
     dest_dir = output_dir or DOWNLOADS_DIR

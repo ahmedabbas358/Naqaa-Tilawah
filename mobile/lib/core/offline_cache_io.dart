@@ -27,14 +27,32 @@ class OfflineAudioCache {
     return Directory('${Directory.systemTemp.path}${sep}naqaa_offline_cache');
   }
 
-  static String _safeName(String raw) =>
-      raw.replaceAll(RegExp(r'[\\/:*?"<>|]+'), '_').trim();
+  static String _safeSegment(String raw, {String fallback = 'item'}) {
+    var cleaned = raw
+        .replaceAll('..', '_')
+        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F]+'), '_')
+        .trim();
+    cleaned = cleaned.replaceAll(RegExp(r'^\.+|\.+$'), '');
+    if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') {
+      return fallback;
+    }
+    return cleaned.length > 100 ? cleaned.substring(0, 100) : cleaned;
+  }
 
   static File _targetFile(String jobId, String filename) {
     final sep = Platform.pathSeparator;
-    final cleanJob = _safeName(jobId);
-    final cleanName = _safeName(filename.isEmpty ? 'tilawah.mp3' : filename);
-    return File('${_rootDir().path}$sep$cleanJob$sep$cleanName');
+    final rootPath = _rootDir().absolute.path;
+    final cleanJob = _safeSegment(jobId, fallback: 'job');
+    final cleanName = _safeSegment(
+      filename.isEmpty ? 'tilawah.mp3' : filename,
+      fallback: 'tilawah.mp3',
+    );
+    final candidate = File('$rootPath$sep$cleanJob$sep$cleanName');
+    final normRoot = rootPath.endsWith(sep) ? rootPath : '$rootPath$sep';
+    if (!candidate.absolute.path.startsWith(normRoot)) {
+      throw StateError('Invalid cache path outside offline root');
+    }
+    return candidate;
   }
 
   static Future<String?> findExistingLocalPath(String jobId, String filename) async {
@@ -120,7 +138,12 @@ class OfflineAudioCache {
   static Future<void> removeJob(String jobId) async {
     try {
       final sep = Platform.pathSeparator;
-      final dir = Directory('${_rootDir().path}$sep${_safeName(jobId)}');
+      final rootPath = _rootDir().absolute.path;
+      final cleanJob = _safeSegment(jobId, fallback: '');
+      if (cleanJob.isEmpty) return;
+      final dir = Directory('$rootPath$sep$cleanJob');
+      final normRoot = rootPath.endsWith(sep) ? rootPath : '$rootPath$sep';
+      if (!dir.absolute.path.startsWith(normRoot)) return;
       if (await dir.exists()) {
         await dir.delete(recursive: true);
       }

@@ -221,6 +221,10 @@ def get_current_user(authorization: Optional[str] = Header(default=None)) -> dic
     user = app_store.get_user(payload["sub"])
     if not user:
         raise HTTPException(status_code=401, detail="الحساب غير موجود.")
+    token_tv = int(payload.get("tv") or 1)
+    user_tv = int(user.get("token_version") or 1)
+    if token_tv != user_tv:
+        raise HTTPException(status_code=401, detail="انتهت صلاحية الجلسة؛ يرجى إعادة تسجيل الدخول.")
     app_store.touch_user(user["user_id"])
     return user
 
@@ -409,6 +413,11 @@ class AdminCreateAdminIn(BaseModel):
     password: str = Field(min_length=10, max_length=128)
 
 
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=10, max_length=128)
+
+
 class RedeemLicenseIn(BaseModel):
     license_key: str = Field(min_length=6, max_length=64)
 
@@ -552,7 +561,9 @@ def health():
 
 @app.get("/api/v1/app-config")
 def get_app_config(app_version: str = "1.0.0"):
-    cfg = app_store.get_all_config()
+    raw_cfg = app_store.get_all_config()
+    # Strictly expose only allowlisted public schema keys (never internal/secret DB entries)
+    cfg = {k: raw_cfg[k] for k in DEFAULT_REMOTE_CONFIG if k in raw_cfg}
     announcements = app_store.list_announcements(active_only=True, limit=10)
 
     def _ver_tuple(v: str) -> tuple:
@@ -585,7 +596,15 @@ def get_app_config(app_version: str = "1.0.0"):
 # ═══════════════════════════════════════
 
 @app.post("/api/v1/auth/email/send-code")
-def send_email_verification_code(body: SendEmailCodeIn):
+def send_email_verification_code(body: SendEmailCodeIn, request: Request):
+    ip = _client_ip(request)
+    allowed, retry_s = app_store.check_auth_rate_limit("email_otp", ip, max_attempts=8, window_sec=900)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"طلبات تحقق بريدية كثيرة؛ يرجى المحاولة بعد {retry_s} ثانية.",
+        )
+    app_store.record_auth_failure("email_otp", ip)
     purpose = body.purpose if body.purpose in ("register", "admin_setup", "verify_account") else "register"
     valid, clean_email, err = validate_real_email(body.email, check_mx=True)
     if not valid:
@@ -759,8 +778,48 @@ def login(body: LoginIn, request: Request):
         actor_email=user.get("email") or "",
         ip_addr=ip,
     )
-    token = create_access_token(user["user_id"], user["role"])
+    token = create_access_token(
+        user["user_id"], user["role"], token_version=user.get("token_version", 1)
+    )
     return {"access_token": token, "user": user}
+
+
+@app.post("/api/v1/auth/logout-all")
+def logout_all_sessions(request: Request, user: dict = Depends(get_current_user)):
+    """Immediately revoke all issued JWT tokens for the current user across all devices."""
+    updated = app_store.bump_token_version(user["user_id"])
+    app_store.record_audit_log(
+        "logout_all_sessions",
+        actor_id=user["user_id"],
+        actor_email=user.get("email") or "",
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "token_version": updated.get("token_version") if updated else None}
+
+
+@app.post("/api/v1/admin/change-password")
+def admin_change_password(
+    body: ChangePasswordIn,
+    request: Request,
+    admin_user: dict = Depends(require_admin),
+):
+    """Rotate admin password safely and revoke all previous admin sessions immediately."""
+    row = app_store.get_user_with_secret_by_email(admin_user.get("email") or "")
+    if not row or not verify_password(body.current_password, row.get("password_hash") or _DUMMY_HASH):
+        raise HTTPException(status_code=401, detail="كلمة المرور الحالية غير صحيحة.")
+    if body.current_password == body.new_password:
+        raise HTTPException(status_code=400, detail="يجب أن تختلف كلمة المرور الجديدة عن الحالية.")
+    updated = app_store.update_user_password(admin_user["user_id"], hash_password(body.new_password))
+    app_store.record_audit_log(
+        "admin_password_changed",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        ip_addr=_client_ip(request),
+    )
+    new_token = create_access_token(
+        updated["user_id"], updated["role"], token_version=updated.get("token_version", 1)
+    )
+    return {"ok": True, "access_token": new_token, "user": updated}
 
 
 @app.post("/api/v1/auth/device")
@@ -784,7 +843,9 @@ def device_session(body: DeviceAuthIn, request: Request):
         raise HTTPException(status_code=403, detail=err or "تعذر مصادقة الجهاز.")
     if issued_secret:
         app_store.record_auth_failure("device_reg", ip)
-    token = create_access_token(user["user_id"], user["role"])
+    token = create_access_token(
+        user["user_id"], user["role"], token_version=user.get("token_version", 1)
+    )
     return {"access_token": token, "user": user, "device_secret": issued_secret}
 
 
@@ -799,7 +860,9 @@ def guest_login(body: GuestIn, request: Request):
         raise HTTPException(status_code=429, detail=f"يرجى الانتظار {retry_s} ثانية قبل إنشاء جلسة جديدة.")
     app_store.record_auth_failure("guest_reg", ip)
     user = app_store.create_user(display_name=body.display_name, role="guest")
-    token = create_access_token(user["user_id"], user["role"])
+    token = create_access_token(
+        user["user_id"], user["role"], token_version=user.get("token_version", 1)
+    )
     return {"access_token": token, "user": user}
 
 
@@ -1103,6 +1166,30 @@ def update_my_settings(body: SettingsUpdateIn, user: dict = Depends(get_active_u
 #   AUDIO JOBS, STREAMING & FEEDBACK
 # ═══════════════════════════════════════
 
+_ALLOWED_UPLOAD_EXTS = {
+    ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac", ".wma", ".webm", ".mp4", ".mkv", ".mov",
+}
+
+
+def _safe_media_ext(filename: str) -> str:
+    raw_name = os.path.basename(filename or "audio.mp3")
+    ext = os.path.splitext(raw_name)[1].lower() or ".mp3"
+    if ext not in _ALLOWED_UPLOAD_EXTS:
+        raise HTTPException(status_code=400, detail="صيغة الملف غير مدعومة؛ يُسمح بملفات الصوت والفيديو فقط.")
+    return ext
+
+
+def _is_trusted_blob_url(raw_url: str) -> bool:
+    try:
+        parsed = urlparse((raw_url or "").strip())
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme == "https" and (
+            host == "blob.vercel-storage.com" or host.endswith(".blob.vercel-storage.com")
+        )
+    except Exception:
+        return False
+
+
 @app.post("/api/v1/jobs/upload")
 async def create_upload_job(
     background_tasks: BackgroundTasks,
@@ -1128,7 +1215,7 @@ async def create_upload_job(
     max_mb = int(cfg.get("max_upload_mb", 120))
 
     raw_name = os.path.basename(file.filename or "audio.mp3")
-    ext = os.path.splitext(raw_name)[1].lower() or ".mp3"
+    ext = _safe_media_ext(raw_name)
     job_id = uuid.uuid4().hex[:10]
     os.makedirs(DOWNLOADS_DIR, exist_ok=True)
     input_path = os.path.join(DOWNLOADS_DIR, f"app_{job_id}{ext}")
@@ -1197,6 +1284,7 @@ def init_chunked_upload(body: UploadInitIn, user: dict = Depends(get_active_user
         )
     upload_id = uuid.uuid4().hex[:14]
     raw_name = os.path.basename(body.filename or "audio.mp3")
+    _safe_media_ext(raw_name)
     eff_settings = dict(user["settings"])
     if body.remove_fatiha is not None:
         eff_settings["remove_fatiha"] = body.remove_fatiha
@@ -1241,8 +1329,9 @@ async def upload_chunk_part(
     if index < 0 or index >= total_chunks:
         raise HTTPException(status_code=400, detail="رقم الجزء غير صالح.")
 
-    data = await file.read()
-    if len(data) > 4 * 1024 * 1024:
+    max_chunk_bytes = 4 * 1024 * 1024
+    data = await file.read(max_chunk_bytes + 1)
+    if len(data) > max_chunk_bytes:
         raise HTTPException(status_code=413, detail="حجم الجزء يتجاوز الحد المسموح (4 MB).")
 
     chunk_dir = os.path.join(DOWNLOADS_DIR, "chunks", safe_uid)
@@ -1284,7 +1373,9 @@ def complete_chunked_upload(
     app_store.set_system_kv(f"upload:{safe_uid}", meta)
     _maybe_auto_purge_cloud_files()
     raw_name = meta.get("filename", "audio.mp3")
-    ext = os.path.splitext(raw_name)[1].lower() or ".mp3"
+    ext = _safe_media_ext(raw_name)
+    cfg = app_store.get_all_config()
+    max_total_bytes = int(cfg.get("max_upload_mb", 120)) * 1024 * 1024
     job_id = uuid.uuid4().hex[:10]
     os.makedirs(DOWNLOADS_DIR, exist_ok=True)
     input_path = os.path.join(DOWNLOADS_DIR, f"app_{job_id}{ext}")
@@ -1292,18 +1383,29 @@ def complete_chunked_upload(
     chunk_dir = os.path.join(DOWNLOADS_DIR, "chunks", safe_uid)
     total_chunks = int(meta.get("total_chunks", 1))
     blob_urls = meta.get("blob_urls") or {}
+    assembled_bytes = 0
 
     try:
         with open(input_path, "wb") as out_fh:
             for idx in range(total_chunks):
                 part_path = os.path.join(chunk_dir, f"{idx:05d}.part")
                 if os.path.isfile(part_path):
+                    part_sz = os.path.getsize(part_path)
+                    assembled_bytes += part_sz
+                    if assembled_bytes > max_total_bytes:
+                        raise HTTPException(status_code=413, detail="حجم الملف المجمّع يتجاوز الحد الأقصى المسموح.")
                     with open(part_path, "rb") as pf:
                         shutil.copyfileobj(pf, out_fh)
                 elif str(idx) in blob_urls:
-                    resp = requests.get(blob_urls[str(idx)], timeout=60)
+                    target_blob = str(blob_urls[str(idx)])
+                    if not _is_trusted_blob_url(target_blob):
+                        raise HTTPException(status_code=400, detail="مصدر الجزء السحابي غير موثوق.")
+                    resp = requests.get(target_blob, timeout=60, allow_redirects=False)
                     if not resp.ok:
                         raise HTTPException(status_code=400, detail=f"تعذر استعادة الجزء {idx + 1} من السحابة.")
+                    assembled_bytes += len(resp.content)
+                    if assembled_bytes > max_total_bytes:
+                        raise HTTPException(status_code=413, detail="حجم الملف المجمّع يتجاوز الحد الأقصى المسموح.")
                     out_fh.write(resp.content)
                 else:
                     raise HTTPException(status_code=400, detail=f"الجزء {idx + 1} مفقود؛ أعد رفع الملف.")
@@ -1805,6 +1907,9 @@ def admin_security_posture(_admin: dict = Depends(require_admin)):
             "ssrf_url_guard_enabled": True,
             "non_root_container": True,
             "signed_audio_urls": True,
+            "public_config_allowlist_enforced": True,
+            "token_version_session_revocation": True,
+            "chunk_upload_bounds_enforced": True,
             "admin_setup_token_configured": bool(os.getenv("ADMIN_SETUP_TOKEN", "").strip()),
             "billing_webhook_configured": bool(os.getenv("BILLING_WEBHOOK_SECRET", "").strip()),
             "apple_iap_configured": bool(os.getenv("APPLE_SHARED_SECRET", "").strip()),

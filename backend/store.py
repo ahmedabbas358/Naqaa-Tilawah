@@ -164,6 +164,7 @@ class AppControlStore:
                 custom_rate_sec INTEGER DEFAULT NULL,
                 daily_quota INTEGER DEFAULT NULL,
                 vip_expires_at DOUBLE PRECISION DEFAULT NULL,
+                token_version INTEGER DEFAULT 1,
                 settings_json TEXT NOT NULL,
                 jobs_count INTEGER DEFAULT 0,
                 total_audio_sec DOUBLE PRECISION DEFAULT 0.0,
@@ -292,6 +293,7 @@ class AppControlStore:
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS telegram_id TEXT DEFAULT NULL")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS telegram_username TEXT DEFAULT ''")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS platform TEXT DEFAULT 'app'")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS token_version INTEGER DEFAULT 1")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_device_id ON app_users(device_id)")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_telegram_id ON app_users(telegram_id)")
         else:
@@ -312,6 +314,8 @@ class AppControlStore:
                 self._exec("ALTER TABLE app_users ADD COLUMN telegram_username TEXT DEFAULT ''")
             if "platform" not in cols:
                 self._exec("ALTER TABLE app_users ADD COLUMN platform TEXT DEFAULT 'app'")
+            if "token_version" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN token_version INTEGER DEFAULT 1")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_device_id ON app_users(device_id)")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_telegram_id ON app_users(telegram_id)")
 
@@ -396,6 +400,7 @@ class AppControlStore:
         d["settings"] = {**DEFAULT_SETTINGS, **_safe_json_loads(d.pop("settings_json", "{}"), {})}
         d["is_banned"] = bool(d.get("is_banned", 0))
         d["email_verified"] = bool(d.get("email_verified", 0))
+        d["token_version"] = int(d.get("token_version") or 1)
         exp = d.get("vip_expires_at")
         role = d.get("role", "user")
         if role == "vip" and exp is not None and float(exp) <= time.time():
@@ -418,7 +423,19 @@ class AppControlStore:
 
     @staticmethod
     def _hash_device_secret(secret: str) -> str:
-        return hashlib.sha256((secret or "").encode("utf-8")).hexdigest()
+        key = hmac.new(get_jwt_secret_bytes(), b"naqaa:device_secret:v2", hashlib.sha256).digest()
+        mac = hmac.new(key, (secret or "").encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"hmac${mac}"
+
+    @classmethod
+    def _verify_device_secret(cls, provided: str, stored_hash: str) -> bool:
+        if not provided or not stored_hash:
+            return False
+        if stored_hash.startswith("hmac$"):
+            return hmac.compare_digest(cls._hash_device_secret(provided), stored_hash)
+        # Backward compatibility for legacy plain SHA-256 device secret hashes
+        legacy = hashlib.sha256(provided.encode("utf-8")).hexdigest()
+        return hmac.compare_digest(legacy, stored_hash)
 
     def get_or_create_device_user(
         self,
@@ -434,9 +451,13 @@ class AppControlStore:
         now = time.time()
         if row:
             stored_hash = row.get("device_secret_hash") or ""
-            provided_hash = self._hash_device_secret(device_secret) if device_secret else ""
-            if not stored_hash or not provided_hash or not hmac.compare_digest(provided_hash, stored_hash):
+            if not self._verify_device_secret(device_secret, stored_hash):
                 return None, "", "تعذر التحقق من جلسة هذا الجهاز."
+            if not stored_hash.startswith("hmac$"):
+                self._exec(
+                    "UPDATE app_users SET device_secret_hash=? WHERE user_id=?",
+                    (self._hash_device_secret(device_secret), row["user_id"]),
+                )
             self.touch_user(row["user_id"])
             return self._hydrate_user(row), "", ""
 
@@ -650,19 +671,48 @@ class AppControlStore:
 
     def update_user_admin(self, user_id: str, updates: dict) -> Optional[dict]:
         allowed = {"role", "is_banned", "ban_reason", "daily_quota", "custom_rate_sec", "display_name", "vip_expires_at"}
+        valid_roles = {"device", "guest", "user", "vip", "admin"}
         sets = []
         vals = []
+        revoke_sessions = False
         for k, v in updates.items():
             if k not in allowed:
                 continue
+            if k == "role":
+                if str(v) not in valid_roles:
+                    continue
+                revoke_sessions = True
             if k == "is_banned":
                 v = 1 if v else 0
+                if v == 1:
+                    revoke_sessions = True
             sets.append(f"{k}=?")
             vals.append(v)
         if not sets:
             return self.get_user(user_id)
+        if revoke_sessions:
+            sets.append("token_version = COALESCE(token_version, 1) + 1")
         vals.append(user_id)
         self._exec(f"UPDATE app_users SET {', '.join(sets)} WHERE user_id=?", tuple(vals))
+        return self.get_user(user_id)
+
+    def bump_token_version(self, user_id: str) -> Optional[dict]:
+        self._exec(
+            "UPDATE app_users SET token_version = COALESCE(token_version, 1) + 1 WHERE user_id=?",
+            (user_id,),
+        )
+        return self.get_user(user_id)
+
+    def update_user_password(self, user_id: str, new_password_hash: str) -> Optional[dict]:
+        """Atomically rotate password hash and invalidate all prior JWT sessions."""
+        self._exec(
+            """
+            UPDATE app_users
+            SET password_hash=?, token_version = COALESCE(token_version, 1) + 1
+            WHERE user_id=?
+            """,
+            (new_password_hash, user_id),
+        )
         return self.get_user(user_id)
 
     # ── Pro License Keys ──

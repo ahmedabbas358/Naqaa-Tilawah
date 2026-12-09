@@ -326,6 +326,21 @@ void main() {
     expect(state2.dailyGoalMin, 30);
   });
 
+  test('Security guards reject insecure server URLs and non-HTTP external schemes', () async {
+    expect(NaqaaAppState.isAllowedServerUrl('https://naqaa-tilawah.vercel.app'), isTrue);
+    expect(NaqaaAppState.isAllowedServerUrl('http://127.0.0.1:8000'), isTrue);
+    expect(NaqaaAppState.isAllowedServerUrl('http://localhost:8000'), isTrue);
+    expect(NaqaaAppState.isAllowedServerUrl('http://evil.example.com'), isFalse);
+    expect(NaqaaAppState.isAllowedServerUrl('javascript:alert(1)'), isFalse);
+    expect(NaqaaAppState.isAllowedServerUrl('https://user:pass@naqaa-tilawah.vercel.app'), isFalse);
+
+    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
+    final state = NaqaaAppState(disableAudioPlugin: true);
+    await state.init(skipRemoteFetch: true);
+    expect(await state.openExternalUrl('javascript:alert(1)'), isFalse);
+    expect(await state.openExternalUrl('file:///etc/passwd'), isFalse);
+  });
+
   test('saveJobOffline enforces freeOfflineLimit for non-Pro users when monetization is enabled', () async {
     SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
     final state = NaqaaAppState();

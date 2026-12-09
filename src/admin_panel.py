@@ -86,8 +86,11 @@ def _cleanup_local_bot_temp() -> int:
 
 
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE, active_jobs: int = 0):
-    """Show the single-portal link to verified admins; stay completely silent for everyone else."""
+    """Show the single-portal link to verified admins in private chat only; silent otherwise."""
     uid = update.effective_user.id if update.effective_user else 0
+    chat = update.effective_chat
+    if chat is not None and getattr(chat, "type", "private") not in ("private", ""):
+        return
     if not is_admin(uid):
         return
     await update.message.reply_text(
@@ -99,8 +102,11 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE, active_j
 
 
 async def handle_admin_callback(query, context: ContextTypes.DEFAULT_TYPE, active_jobs: int = 0):
-    """Handle portal refresh or local bot temp cleanup; silent for non-admins."""
+    """Handle portal refresh or local bot temp cleanup in private chat; silent otherwise."""
     uid = query.from_user.id if query.from_user else 0
+    msg_chat = getattr(getattr(query, "message", None), "chat", None)
+    if msg_chat is not None and getattr(msg_chat, "type", "private") not in ("private", ""):
+        return
     if not is_admin(uid):
         return
 

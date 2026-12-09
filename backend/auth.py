@@ -92,7 +92,12 @@ def _jwt_key_for_role(role: str) -> bytes:
     return _derive_domain_key("jwt:admin" if role == "admin" else "jwt:user")
 
 
-def create_access_token(user_id: str, role: str, ttl_sec: Optional[int] = None) -> str:
+def create_access_token(
+    user_id: str,
+    role: str,
+    ttl_sec: Optional[int] = None,
+    token_version: int = 1,
+) -> str:
     now = int(time.time())
     effective_ttl = ttl_sec if ttl_sec is not None else (ADMIN_TOKEN_TTL_SEC if role == "admin" else TOKEN_TTL_SEC)
     header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
@@ -102,6 +107,7 @@ def create_access_token(user_id: str, role: str, ttl_sec: Optional[int] = None) 
                 "iss": "naqaa-tilawah-api",
                 "sub": user_id,
                 "role": role,
+                "tv": int(token_version or 1),
                 "jti": secrets.token_hex(8),
                 "v": 2,
                 "iat": now,

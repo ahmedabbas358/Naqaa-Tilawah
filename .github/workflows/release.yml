@@ -133,7 +133,15 @@ jobs:
             --dart-define="NAQAA_API_BASE=$API" `
             --dart-define="NAQAA_APP_VERSION=$VER"
           try {
-            Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "build\windows\x64\runner\Release\yt-dlp.exe"
+            $binPath = "build\windows\x64\runner\Release\yt-dlp.exe"
+            $sumsTxt = (Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS" -UseBasicParsing).Content
+            $expected = ($sumsTxt -split "`n" | Where-Object { $_ -match "\syt-dlp\.exe\s*$" } | Select-Object -First 1) -replace "\s+.*", ""
+            Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile $binPath
+            $actual = (Get-FileHash -Path $binPath -Algorithm SHA256).Hash.ToLower()
+            if (-not $expected -or $actual -ne $expected.Trim().ToLower()) {
+              Remove-Item -Force $binPath -ErrorAction SilentlyContinue
+              throw "SHA-256 checksum mismatch for yt-dlp.exe"
+            }
           } catch {
             Write-Warning "yt-dlp.exe bundle skipped: $_"
           }
@@ -176,8 +184,17 @@ jobs:
             --build-name="$VER" --build-number="$BN" \
             --dart-define="NAQAA_API_BASE=$API" \
             --dart-define="NAQAA_APP_VERSION=$VER"
-          curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" -o build/linux/x64/release/bundle/yt-dlp || true
-          chmod +x build/linux/x64/release/bundle/yt-dlp || true
+          EXPECTED_SHA=$(curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS" | awk '$2 == "yt-dlp_linux" {print $1; exit}')
+          if [ -n "$EXPECTED_SHA" ]; then
+            curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" -o build/linux/x64/release/bundle/yt-dlp
+            ACTUAL_SHA=$(sha256sum build/linux/x64/release/bundle/yt-dlp | awk '{print $1}')
+            if [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ]; then
+              chmod 755 build/linux/x64/release/bundle/yt-dlp
+            else
+              echo "WARNING: yt-dlp_linux SHA-256 mismatch; removing unverified binary"
+              rm -f build/linux/x64/release/bundle/yt-dlp
+            fi
+          fi
           mkdir -p "${GITHUB_WORKSPACE}/dist"
           tar -czf "${GITHUB_WORKSPACE}/dist/naqaa-tilawah-v${VER}-linux-x64.tar.gz" -C build/linux/x64/release/bundle .
 

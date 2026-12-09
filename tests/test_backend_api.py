@@ -943,6 +943,81 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         self.assertEqual(r_posture.status_code, 200)
         self.assertTrue(r_posture.json()["posture"]["ssrf_url_guard_enabled"])
         self.assertTrue(r_posture.json()["posture"]["domain_separated_kdf"])
+        self.assertTrue(r_posture.json()["posture"]["public_config_allowlist_enforced"])
+        self.assertTrue(r_posture.json()["posture"]["token_version_session_revocation"])
+
+    def test_10_public_config_secret_filtering_upload_ext_and_session_revocation(self):
+        from store import app_store
+        import downloader
+
+        # 1. Public /app-config never leaks unexpected/secret DB keys in app_config
+        app_store._exec(
+            "INSERT OR REPLACE INTO app_config (key, value_json, updated_at) VALUES (?, ?, ?)",
+            ("groq_api_key", '"gsk_should_never_leak_publicly"', time.time()),
+        )
+        pub_cfg = self.client.get("/api/v1/app-config?app_version=1.5.0").json()["config"]
+        self.assertNotIn("groq_api_key", pub_cfg)
+
+        # 2. Downloader SSRF guard directly blocks private/loopback/metadata URLs (Bot + API)
+        for bad in (
+            "http://127.0.0.1/test.mp3",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/audio.mp3",
+            "http://localhost:8000/x.mp3",
+            "ftp://example.com/a.mp3",
+        ):
+            self.assertFalse(downloader._is_safe_public_url(bad), msg=f"Downloader failed to reject {bad}")
+            self.assertIsNone(downloader.download_audio_from_url(bad))
+
+        # 3. Upload rejects non-media executable extensions cleanly
+        dev = self.client.post("/api/v1/auth/device", json={"device_id": "dev_sec_upload_01", "display_name": "مختبر"})
+        self.assertEqual(dev.status_code, 200)
+        tok = dev.json()["access_token"]
+        h = {"Authorization": f"Bearer {tok}"}
+
+        r_bad_ext = self.client.post(
+            "/api/v1/jobs/upload",
+            headers=h,
+            files={"file": ("exploit.sh", b"#!/bin/sh\necho hi", "text/plain")},
+            data={"mode": "clean"},
+        )
+        self.assertEqual(r_bad_ext.status_code, 400)
+
+        r_bad_init = self.client.post(
+            "/api/v1/jobs/upload/init",
+            headers=h,
+            json={"filename": "payload.exe", "total_bytes": 1024, "total_chunks": 1, "mode": "clean"},
+        )
+        self.assertEqual(r_bad_init.status_code, 400)
+
+        # 4. Logout-all immediately revokes active JWT via token_version bump
+        self.assertEqual(self.client.get("/api/v1/auth/me", headers=h).status_code, 200)
+        r_lo = self.client.post("/api/v1/auth/logout-all", headers=h)
+        self.assertEqual(r_lo.status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/auth/me", headers=h).status_code, 401)
+
+        # 5. Admin password change rotates hash and revokes old admin JWT immediately
+        adm_h = {"Authorization": f"Bearer {self.admin_token}"}
+        r_cpw = self.client.post(
+            "/api/v1/admin/change-password",
+            headers=adm_h,
+            json={"current_password": "StrongTestPassword!1", "new_password": "NewStrongAdminPass!2026"},
+        )
+        self.assertEqual(r_cpw.status_code, 200)
+        new_adm_tok = r_cpw.json()["access_token"]
+        # Old admin token is now rejected with 401
+        self.assertEqual(self.client.get("/api/v1/admin/overview", headers=adm_h).status_code, 401)
+        # New admin token works cleanly
+        new_adm_h = {"Authorization": f"Bearer {new_adm_tok}"}
+        self.assertEqual(self.client.get("/api/v1/admin/overview", headers=new_adm_h).status_code, 200)
+        # Restore original class password/token so any subsequent tests remain consistent
+        r_rest = self.client.post(
+            "/api/v1/admin/change-password",
+            headers=new_adm_h,
+            json={"current_password": "NewStrongAdminPass!2026", "new_password": "StrongTestPassword!1"},
+        )
+        self.assertEqual(r_rest.status_code, 200)
+        self.__class__.admin_token = r_rest.json()["access_token"]
 
 
 if __name__ == "__main__":

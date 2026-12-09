@@ -1,8 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { CheckCircle2, Lock, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
-import { AuditLogEntry, SecurityPosture } from "@/lib/api";
+import { CheckCircle2, KeyRound, Lock, LogOut, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { adminApi, AuditLogEntry, SecurityPosture, setStoredToken } from "@/lib/api";
 
 interface Props {
   posture: SecurityPosture | null;
@@ -21,11 +21,17 @@ const ACTION_LABELS: Record<string, string> = {
   admin_license_release_seat: "تحرير مقعد جهاز",
   license_seat_released: "تحرير مقعد ذاتي من الجهاز",
   billing_webhook_revoke: "إلغاء ترخيص تلقائي (استرداد دفع)",
+  logout_all_sessions: "إبطال جميع الجلسات النشطة",
+  admin_password_changed: "تغيير كلمة مرور الإدارة",
 };
 
 export default function SecurityTab({ posture, logs, onReload }: Props) {
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
+  const [curPw, setCurPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [pwMsg, setPwMsg] = useState("");
+  const [pwErr, setPwErr] = useState("");
 
   const checks = posture
     ? [
@@ -35,6 +41,9 @@ export default function SecurityTab({ posture, logs, onReload }: Props) {
         { label: "حماية SSRF ضد العناوين الداخلية والبيانات الوصفية", ok: posture.ssrf_url_guard_enabled, critical: true },
         { label: "تشغيل حاوية الخادم بمستخدم غير جذري (Non-Root)", ok: posture.non_root_container, critical: true },
         { label: "روابط صوتية موقّعة زمنياً (HMAC Signed URLs)", ok: posture.signed_audio_urls, critical: true },
+        { label: "فلترة الإعدادات العامة لمنع تسرب الأسرار", ok: Boolean(posture.public_config_allowlist_enforced), critical: true },
+        { label: "إبطال الجلسات الفوري عبر token_version", ok: Boolean(posture.token_version_session_revocation), critical: true },
+        { label: "تحديد حجم الرفع المجزأ وفحص امتدادات الوسائط", ok: Boolean(posture.chunk_upload_bounds_enforced), critical: true },
         { label: "قاعدة بيانات PostgreSQL موحّدة", ok: posture.postgres_unified_db, critical: false },
         { label: "تخزين كائنات Vercel Blob", ok: posture.blob_storage_configured, critical: false },
         { label: "سر مزامنة إصدارات GitHub (RELEASE_SYNC_SECRET)", ok: posture.release_sync_secret_configured, critical: false },
@@ -119,6 +128,89 @@ export default function SecurityTab({ posture, logs, onReload }: Props) {
             </div>
           </div>
         ))}
+      </div>
+
+      <div className="card-glass rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-[#dfb953]" />
+            <h3 className="text-sm font-extrabold text-[#f7f4ec]">إدارة الجلسات وتدوير كلمة مرور الإدارة</h3>
+          </div>
+          <button
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              setPwErr("");
+              setPwMsg("");
+              try {
+                await adminApi.logoutAllSessions();
+                setStoredToken("");
+                window.dispatchEvent(new CustomEvent("naqaa-admin-unauthorized"));
+              } catch (e) {
+                setPwErr(e instanceof Error ? e.message : "تعذر إنهاء الجلسات.");
+              } finally {
+                setBusy(false);
+              }
+            }}
+            className="rounded-xl px-3 py-1.5 text-xs font-bold bg-red-500/15 text-red-300 border border-red-400/30 hover:bg-red-500/25 flex items-center gap-1.5"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            إبطال كافة الجلسات النشطة (Logout All)
+          </button>
+        </div>
+
+        <form
+          className="grid grid-cols-1 md:grid-cols-3 gap-3"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setPwErr("");
+            setPwMsg("");
+            if (newPw.length < 10) {
+              setPwErr("يجب ألا تقل كلمة المرور الجديدة عن 10 أحرف.");
+              return;
+            }
+            setBusy(true);
+            try {
+              const res = await adminApi.changeAdminPassword(curPw, newPw);
+              setStoredToken(res.access_token);
+              setCurPw("");
+              setNewPw("");
+              setPwMsg("تم تحديث كلمة المرور وإبطال كافة الجلسات السابقة بنجاح ✓");
+              await onReload();
+            } catch (err) {
+              setPwErr(err instanceof Error ? err.message : "تعذر تغيير كلمة المرور.");
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <input
+            type="password"
+            required
+            value={curPw}
+            onChange={(e) => setCurPw(e.target.value)}
+            placeholder="كلمة المرور الحالية"
+            className="bg-[#041811]/90 border border-[#dfb953]/25 rounded-xl px-3 py-2 text-xs text-[#f7f4ec]"
+          />
+          <input
+            type="password"
+            required
+            minLength={10}
+            value={newPw}
+            onChange={(e) => setNewPw(e.target.value)}
+            placeholder="كلمة المرور الجديدة (10 أحرف فأكثر)"
+            className="bg-[#041811]/90 border border-[#dfb953]/25 rounded-xl px-3 py-2 text-xs text-[#f7f4ec]"
+          />
+          <button
+            type="submit"
+            disabled={busy}
+            className="btn-emerald rounded-xl px-4 py-2 text-xs font-bold text-white"
+          >
+            تغيير كلمة المرور وإبطال الجلسات القديمة
+          </button>
+        </form>
+        {pwErr && <div className="text-xs text-red-300">{pwErr}</div>}
+        {pwMsg && <div className="text-xs text-[#4ce0a8] font-bold">{pwMsg}</div>}
       </div>
 
       <div className="card-glass rounded-2xl p-5 space-y-4">

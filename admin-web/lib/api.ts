@@ -90,6 +90,9 @@ export interface SecurityPosture {
   ssrf_url_guard_enabled: boolean;
   non_root_container: boolean;
   signed_audio_urls: boolean;
+  public_config_allowlist_enforced?: boolean;
+  token_version_session_revocation?: boolean;
+  chunk_upload_bounds_enforced?: boolean;
   admin_setup_token_configured: boolean;
   billing_webhook_configured: boolean;
   apple_iap_configured: boolean;
@@ -389,4 +392,15 @@ export const adminApi = {
 
   getSecurityPosture: () =>
     req<{ posture: SecurityPosture }>("/api/v1/admin/security-posture"),
+
+  logoutAllSessions: () =>
+    req<{ ok: boolean; token_version: number | null }>("/api/v1/auth/logout-all", {
+      method: "POST",
+    }),
+
+  changeAdminPassword: (current_password: string, new_password: string) =>
+    req<{ ok: boolean; access_token: string; user: AdminUser }>("/api/v1/admin/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password, new_password }),
+    }),
 };

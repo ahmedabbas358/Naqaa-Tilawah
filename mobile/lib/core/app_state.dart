@@ -280,10 +280,36 @@ class NaqaaAppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  static bool isAllowedServerUrl(String rawUrl) {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null || uri.host.isEmpty || uri.userInfo.isNotEmpty) return false;
+    final host = uri.host.toLowerCase();
+    if (uri.scheme == 'https') return true;
+    if (uri.scheme == 'http' &&
+        (host == 'localhost' || host == '127.0.0.1' || host == '10.0.2.2')) {
+      return true;
+    }
+    return false;
+  }
+
   Future<void> setServerUrl(String url) async {
-    api.baseUrl = url.trim();
+    final trimmed = url.trim().replaceAll(RegExp(r'/+$'), '');
+    if (!isAllowedServerUrl(trimmed)) {
+      lastError = 'يجب استخدام رابط HTTPS آمن للخادم (أو localhost للتطوير المحلي فقط).';
+      notifyListeners();
+      return;
+    }
+    final changed = trimmed != api.cleanBase;
+    api.baseUrl = trimmed;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kServer, api.baseUrl);
+    if (changed) {
+      // Never send previous origin's JWT or device secret to a different server
+      api.token = '';
+      _deviceSecret = '';
+      await prefs.remove(_kToken);
+      await prefs.remove(_kDeviceSecret);
+    }
     await syncRemoteAndSession();
     notifyListeners();
   }
@@ -483,7 +509,9 @@ class NaqaaAppState extends ChangeNotifier {
     final clean = url.trim();
     if (clean.isEmpty) return false;
     final uri = Uri.tryParse(clean);
-    if (uri == null) return false;
+    if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http') || uri.host.isEmpty) {
+      return false;
+    }
     try {
       final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
       if (ok) return true;
