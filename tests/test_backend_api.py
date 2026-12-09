@@ -1023,7 +1023,12 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
     def test_11_httponly_cookie_csrf_and_totp_mfa_lifecycle(self):
         from fastapi.testclient import TestClient
         from auth import totp_code
+        from store import app_store
         import main as backend_main
+
+        # Clear brute-force lockout seeded by earlier brute-force test_02
+        app_store.clear_auth_failures("login", f"testclient|{self.admin_email}")
+        app_store.clear_auth_failures("login", f"local|{self.admin_email}")
 
         # Isolated TestClient so cookie jar reflects browser HttpOnly cookie behavior accurately
         cookie_client = TestClient(backend_main.app)
