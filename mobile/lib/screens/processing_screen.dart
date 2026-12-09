@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
 import '../core/models.dart';
@@ -24,6 +25,28 @@ class ProcessingScreen extends StatefulWidget {
 
 class _ProcessingScreenState extends State<ProcessingScreen> {
   bool _didComplete = false;
+  int _elapsedSec = 0;
+  Timer? _elapsedTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() => _elapsedSec += 1);
+    });
+  }
+
+  @override
+  void dispose() {
+    _elapsedTimer?.cancel();
+    super.dispose();
+  }
+
+  String _fmtElapsed(int s) {
+    final m = (s ~/ 60).toString().padLeft(2, '0');
+    final r = (s % 60).toString().padLeft(2, '0');
+    return '$m:$r';
+  }
 
   static const _steps = [
     (key: 'preparing', label: 'استلام وتجهيز الملف الصوتي'),
@@ -84,7 +107,7 @@ class _ProcessingScreenState extends State<ProcessingScreen> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  job?.stageMsg ?? 'قد تستغرق العملية بضع لحظات حسب طول التسجيل',
+                  '${job?.stageMsg ?? 'قد تستغرق العملية بضع لحظات حسب طول التسجيل'} · ${_fmtElapsed(_elapsedSec)}',
                   textAlign: TextAlign.center,
                   style: const TextStyle(color: NaqaaColors.textMutedDark, fontSize: 13),
                 ),

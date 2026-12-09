@@ -380,6 +380,28 @@ class _ResultsScreenState extends State<ResultsScreen> {
                           ),
                         ),
                       ],
+                      if (widget.state.remoteConfig.monetizationEnabled &&
+                          widget.state.user?.isPro != true &&
+                          widget.state.remoteConfig.freeRetentionDays > 0) ...[
+                        const SizedBox(height: 8),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(10),
+                          onTap: () => showProPaywallSheet(context, widget.state),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(10),
+                              color: NaqaaColors.gold.withValues(alpha: 0.12),
+                              border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.32)),
+                            ),
+                            child: Text(
+                              'تُحفظ الملفات سحابياً ${widget.state.remoteConfig.freeRetentionDays} أيام مجاناً · احفظها أوفلاين أو ترقّ لـ VIP للأرشفة الدائمة ↗',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(fontSize: 11, color: NaqaaColors.goldSoft),
+                            ),
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 6),
                       TextButton.icon(
                         onPressed: widget.onOpenAnalysis,

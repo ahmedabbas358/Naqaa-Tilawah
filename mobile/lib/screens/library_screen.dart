@@ -26,9 +26,23 @@ class _LibraryScreenState extends State<LibraryScreen> {
   String _filter = 'all';
   String _sortBy = 'newest';
   String _query = '';
+  bool _surahView = false;
+  final _searchCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
+    if (widget.state.librarySearchPreset.isNotEmpty) {
+      _query = widget.state.librarySearchPreset;
+      _searchCtrl.text = _query;
+      _surahView = false;
+      widget.state.librarySearchPreset = '';
+    }
     final completed = widget.state.jobs.where((j) => j.status == 'completed').toList();
     final filtered = completed.where((j) {
       if (_filter == 'fav' && !widget.state.favoriteJobIds.contains(j.jobId)) {
@@ -133,32 +147,124 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   ),
                   const SizedBox(height: 10),
                   TextField(
+                    controller: _searchCtrl,
                     onChanged: (v) => setState(() => _query = v),
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       hintText: 'ابحث باسم التلاوة أو السورة...',
-                      prefixIcon: Icon(Icons.search),
+                      prefixIcon: const Icon(Icons.search),
+                      suffixIcon: _query.isNotEmpty
+                          ? IconButton(
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                setState(() => _query = '');
+                              },
+                              icon: const Icon(Icons.clear_rounded, size: 18),
+                            )
+                          : null,
                     ),
                   ),
                   const SizedBox(height: 10),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        _filterChip('all', 'الكل'),
-                        _filterChip('fav', 'المفضلة'),
-                        _filterChip('offline', 'بدون نت'),
-                        _filterChip('merged', 'مدمجة'),
-                        _filterChip('separate', 'منفصلة'),
-                        _filterChip('rakahs', 'ركعات كاملة'),
+                  Row(
+                    children: [
+                      ChoiceChip(
+                        avatar: const Icon(Icons.queue_music_rounded, size: 15),
+                        label: const Text('التلاوات', style: TextStyle(fontSize: 11.5)),
+                        selected: !_surahView,
+                        onSelected: (_) => setState(() => _surahView = false),
+                      ),
+                      const SizedBox(width: 6),
+                      ChoiceChip(
+                        avatar: const Icon(Icons.menu_book_rounded, size: 15),
+                        label: const Text('فهرس السور', style: TextStyle(fontSize: 11.5)),
+                        selected: _surahView,
+                        onSelected: (_) => setState(() => _surahView = true),
+                      ),
+                      const Spacer(),
+                      if (filtered.isNotEmpty && !_surahView) ...[
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            minimumSize: Size.zero,
+                          ),
+                          onPressed: () => widget.state.playQueueFromJobs(filtered),
+                          icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                          label: const Text('تشغيل الكل', style: TextStyle(fontSize: 11.5)),
+                        ),
+                        IconButton(
+                          tooltip: 'تشغيل عشوائي',
+                          onPressed: () => widget.state.playQueueFromJobs(filtered, shuffle: true),
+                          icon: const Icon(Icons.shuffle_rounded,
+                              size: 18, color: NaqaaColors.gold),
+                        ),
                       ],
-                    ),
+                    ],
                   ),
+                  if (!_surahView) ...[
+                    const SizedBox(height: 6),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          _filterChip('all', 'الكل'),
+                          _filterChip('fav', 'المفضلة'),
+                          _filterChip('offline', 'بدون نت'),
+                          _filterChip('merged', 'مدمجة'),
+                          _filterChip('separate', 'منفصلة'),
+                          _filterChip('rakahs', 'ركعات كاملة'),
+                        ],
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
           ),
           Expanded(
-            child: filtered.isEmpty
+            child: _surahView
+                ? Builder(builder: (ctx) {
+                    final surahMap = widget.state.surahIndex;
+                    if (surahMap.isEmpty) {
+                      return const Center(
+                        child: Text('ستظهر فهارس السور تلقائياً عند توفر تلاوات مكتشفة السور.'),
+                      );
+                    }
+                    final keys = surahMap.keys.toList()..sort();
+                    return ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(18, 6, 18, 110),
+                      itemCount: keys.length,
+                      itemBuilder: (_, idx) {
+                        final surah = keys[idx];
+                        final matching = surahMap[surah]!;
+                        return Card(
+                          margin: const EdgeInsets.only(bottom: 10),
+                          child: ListTile(
+                            leading: CircleAvatar(
+                              backgroundColor: NaqaaColors.emerald.withValues(alpha: 0.16),
+                              child: const Icon(Icons.menu_book_rounded, color: NaqaaColors.gold),
+                            ),
+                            title: Text(
+                              surah,
+                              style: const TextStyle(
+                                fontFamily: 'Amiri',
+                                fontSize: 16,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            subtitle: Text('${matching.length} تلاوات متوفرة'),
+                            trailing: const Icon(Icons.chevron_left_rounded, color: NaqaaColors.goldSoft),
+                            onTap: () {
+                              _searchCtrl.text = surah;
+                              setState(() {
+                                _query = surah;
+                                _surahView = false;
+                              });
+                            },
+                          ),
+                        );
+                      },
+                    );
+                  })
+                : filtered.isEmpty
                 ? const Center(child: Text('لا توجد ملفات مطابقة في المكتبة بعد.'))
                 : ListView.builder(
                     padding: const EdgeInsets.fromLTRB(18, 6, 18, 110),
@@ -238,16 +344,22 @@ class _LibraryScreenState extends State<LibraryScreen> {
                               children: [
                                 IconButton(
                                   tooltip: 'تشغيل',
+                                  visualDensity: VisualDensity.compact,
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                                   icon: const Icon(Icons.play_circle_filled_rounded,
-                                      color: NaqaaColors.emeraldBright),
+                                      size: 22, color: NaqaaColors.emeraldBright),
                                   onPressed: () => widget.onPlayJob(j),
                                 ),
                                 IconButton(
                                   tooltip: isCached ? 'محفوظ بدون نت' : 'حفظ أوفلاين',
+                                  visualDensity: VisualDensity.compact,
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                                   icon: dlProg != null
                                       ? SizedBox(
-                                          width: 18,
-                                          height: 18,
+                                          width: 16,
+                                          height: 16,
                                           child: CircularProgressIndicator(
                                             value: dlProg,
                                             strokeWidth: 2,
@@ -257,7 +369,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                           isCached
                                               ? Icons.offline_pin_rounded
                                               : Icons.download_for_offline_outlined,
-                                          size: 20,
+                                          size: 19,
                                           color: isCached ? NaqaaColors.emeraldMint : null,
                                         ),
                                   onPressed: dlProg != null
@@ -277,14 +389,21 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                         },
                                 ),
                                 IconButton(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(minWidth: 30, minHeight: 32),
                                   icon: Icon(
                                     isFav ? Icons.favorite : Icons.favorite_border,
+                                    size: 19,
                                     color: isFav ? NaqaaColors.gold : null,
                                   ),
                                   onPressed: () => widget.state.toggleFavorite(j.jobId),
                                 ),
                                 IconButton(
-                                  icon: const Icon(Icons.analytics_outlined),
+                                  visualDensity: VisualDensity.compact,
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(minWidth: 30, minHeight: 32),
+                                  icon: const Icon(Icons.analytics_outlined, size: 19),
                                   onPressed: () => widget.onOpenAnalysis(j),
                                 ),
                               ],

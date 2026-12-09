@@ -90,7 +90,7 @@ class MiniPlayerBar extends StatelessWidget {
                                 ),
                               ),
                               Text(
-                                '${job.rakahsDetected} ركعة · نقاء ${job.purityScore}%',
+                                '${job.rakahsDetected} ركعة · نقاء ${job.purityScore}%${state.playQueue.length > 1 && state.playQueueIndex >= 0 ? ' · ${state.playQueueIndex + 1}/${state.playQueue.length}' : ''}',
                                 style: const TextStyle(
                                   color: NaqaaColors.textMutedDark,
                                   fontSize: 11,
@@ -99,6 +99,22 @@ class MiniPlayerBar extends StatelessWidget {
                             ],
                           ),
                         ),
+                        if (state.playQueue.length > 1 || job.outputFiles.length > 1)
+                          IconButton(
+                            tooltip: 'التالي',
+                            onPressed: () {
+                              if (job.outputFiles.length > 1) {
+                                state.playNextInJob();
+                              } else {
+                                state.playNextQueued();
+                              }
+                            },
+                            icon: const Icon(
+                              Icons.skip_previous_rounded,
+                              color: Colors.white70,
+                              size: 24,
+                            ),
+                          ),
                         IconButton(
                           onPressed: () => state.togglePlayPause(),
                           icon: Icon(
@@ -107,6 +123,15 @@ class MiniPlayerBar extends StatelessWidget {
                                 : Icons.play_circle_filled,
                             color: NaqaaColors.goldSoft,
                             size: 36,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'إغلاق',
+                          onPressed: () => state.stopPlayback(),
+                          icon: const Icon(
+                            Icons.close_rounded,
+                            color: Colors.white54,
+                            size: 20,
                           ),
                         ),
                       ],

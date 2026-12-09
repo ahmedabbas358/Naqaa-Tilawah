@@ -31,6 +31,11 @@ class _SplashOnboardingScreenState extends State<SplashOnboardingScreen> {
       title: 'تنقية صوتية ومشغّل بالفواصل',
       body: 'إزالة ضجيج المكيف وموازنة مستوى الصوت مع مشغّل متقدّم للتنقل بين الركعات ومؤقت نوم.',
     ),
+    (
+      icon: Icons.bookmark_added_rounded,
+      title: 'حفظ ومراجعة بلا إنترنت (A-B)',
+      body: 'سحب يوتيوب من جهازك مباشرة، وحفظ التلاوات أوفلاين مع تكرار المقاطع وإشارات الحفظ.',
+    ),
   ];
 
   @override

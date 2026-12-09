@@ -402,6 +402,48 @@ class HomeScreen extends StatelessWidget {
                   const SizedBox(height: 12),
                 ],
 
+                  const SizedBox(height: 12),
+
+                if (state.resumableJob != null && state.currentPlayingJob == null) ...[
+                  StaggeredReveal(
+                    index: 3,
+                    child: Card(
+                      color: NaqaaColors.emerald.withValues(alpha: 0.14),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(18),
+                        side: BorderSide(color: NaqaaColors.gold.withValues(alpha: 0.45)),
+                      ),
+                      child: ListTile(
+                        leading: const CircleAvatar(
+                          backgroundColor: NaqaaColors.emerald,
+                          child: Icon(Icons.play_arrow_rounded, color: NaqaaColors.goldSoft),
+                        ),
+                        title: Text(
+                          s.continueListening,
+                          style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+                        ),
+                        subtitle: Text(
+                          state.resumableJob!.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12, color: NaqaaColors.goldSoft),
+                        ),
+                        trailing: FilledButton(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: NaqaaColors.gold,
+                            foregroundColor: Colors.black,
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                          ),
+                          onPressed: () => state.resumeLastPlayback(),
+                          child: Text(s.en ? 'Resume' : 'متابعة',
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+
                 StaggeredReveal(
                   index: 3,
                   child: Row(
@@ -438,21 +480,74 @@ class HomeScreen extends StatelessWidget {
                         value: '${state.analytics.totalRakahs}',
                         icon: Icons.auto_awesome,
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 8),
                       _StatChip(
                         label: s.en ? 'Avg Purity' : 'متوسط النقاء',
                         value: '${state.analytics.avgPurity}%',
                         icon: Icons.verified_outlined,
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 8),
                       _StatChip(
-                        label: s.en ? 'Trimmed' : 'دقائق مختصرة',
+                        label: s.en ? 'Trimmed' : 'مختصر',
                         value: '${state.analytics.removedNonRecitationMin}د',
                         icon: Icons.timer_outlined,
+                      ),
+                      const SizedBox(width: 8),
+                      _StatChip(
+                        label: s.listeningToday,
+                        value: '${(state.listeningSecToday / 60).floor()}د',
+                        icon: Icons.headphones_rounded,
                       ),
                     ],
                   ),
                 ),
+
+                if (state.surahIndex.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        s.surahBrowse,
+                        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+                      ),
+                      Text(
+                        '${state.surahIndex.length}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: NaqaaColors.goldSoft,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: state.surahIndex.entries.take(10).map((entry) {
+                        return Padding(
+                          padding: const EdgeInsets.only(left: 8),
+                          child: ActionChip(
+                            avatar: const Icon(Icons.menu_book_rounded,
+                                size: 15, color: NaqaaColors.goldSoft),
+                            label: Text(
+                              '${entry.key} (${entry.value.length})',
+                              style: const TextStyle(
+                                fontFamily: 'Amiri',
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            backgroundColor: NaqaaColors.emerald.withValues(alpha: 0.14),
+                            side: BorderSide(color: NaqaaColors.gold.withValues(alpha: 0.35)),
+                            onPressed: () => state.openLibraryWithQuery(entry.key),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ),
+                ],
 
                 const SizedBox(height: 18),
 

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../core/app_state.dart';
 import '../core/models.dart';
 import '../core/theme.dart';
@@ -58,6 +59,72 @@ class PlayerScreen extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  void _promptSaveBookmark(BuildContext context, OutputAudioFile activeFile) {
+    final ctrl = TextEditingController();
+    final isAb = state.loopStart != null && state.loopEnd != null;
+    final startDur = isAb ? state.loopStart! : state.playerPos;
+    final endDur = isAb ? state.loopEnd : null;
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(isAb ? 'حفظ مقطع الحفظ A-B' : 'حفظ علامة مرجعية'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              isAb
+                  ? 'المدى: ${_fmt(startDur)} ⟷ ${_fmt(endDur!)}'
+                  : 'الموضع: ${_fmt(startDur)}',
+              style: const TextStyle(fontSize: 12, color: NaqaaColors.gold),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: ctrl,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'تسمية العلامة (مثال: أواخر الكهف)',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('إلغاء'),
+          ),
+          FilledButton(
+            onPressed: () {
+              state.addBookmark(
+                job,
+                activeFile,
+                label: ctrl.text.trim(),
+                start: startDur,
+                end: endDur,
+              );
+              Navigator.pop(ctx);
+            },
+            child: const Text('حفظ'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _copyRecitationCard(BuildContext context) async {
+    final surahsTxt = job.surahs.isNotEmpty ? job.surahs.join(' · ') : 'تلاوة صافية';
+    final card = '🕌 ${job.title}\n'
+        '📖 السور: $surahsTxt\n'
+        '✨ درجة النقاء: ${job.purityScore}% · ${job.rakahsDetected} ركعة\n'
+        '🎧 نُقّيت عبر تطبيق نقاء التلاوة';
+    await Clipboard.setData(ClipboardData(text: card));
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('تم نسخ بطاقة التلاوة إلى الحافظة ✓')),
+      );
+    }
   }
 
   @override
@@ -410,6 +477,36 @@ class PlayerScreen extends StatelessWidget {
 
             const SizedBox(height: 14),
 
+            if (state.playQueue.length > 1 && files.length <= 1) ...[
+              Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  color: NaqaaColors.emerald.withValues(alpha: 0.2),
+                  border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.3)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      onPressed: state.playQueueIndex > 0 ? () => state.playPrevQueued() : null,
+                      icon: const Icon(Icons.skip_next_rounded, color: Colors.white, size: 22),
+                    ),
+                    Text(
+                      'قائمة التشغيل: ${state.playQueueIndex + 1} / ${state.playQueue.length}',
+                      style: const TextStyle(color: NaqaaColors.goldSoft, fontSize: 12, fontWeight: FontWeight.w700),
+                    ),
+                    IconButton(
+                      onPressed: state.playQueueIndex + 1 < state.playQueue.length
+                          ? () => state.playNextQueued()
+                          : null,
+                      icon: const Icon(Icons.skip_previous_rounded, color: Colors.white, size: 22),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             // A-B Hifz Loop Bar for students & memorizers
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -421,13 +518,36 @@ class PlayerScreen extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const Text(
-                    'وضع الحفظ والمراجعة (تكرار مقطع محدد A-B)',
-                    style: TextStyle(
-                      color: NaqaaColors.goldSoft,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w800,
-                    ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'وضع الحفظ والمراجعة (تكرار مقطع محدد A-B)',
+                        style: TextStyle(
+                          color: NaqaaColors.goldSoft,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      TextButton.icon(
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: () => _promptSaveBookmark(context, activeFile),
+                        icon: const Icon(Icons.bookmark_add_outlined,
+                            color: NaqaaColors.emeraldMint, size: 16),
+                        label: const Text(
+                          'حفظ علامة',
+                          style: TextStyle(
+                            color: NaqaaColors.emeraldMint,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 8),
                   Row(
@@ -483,6 +603,58 @@ class PlayerScreen extends StatelessWidget {
               ),
             ),
 
+            Builder(builder: (ctx) {
+              final jobBookmarks = state.bookmarksForJob(job.jobId);
+              if (jobBookmarks.isEmpty) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text(
+                      'إشارات ومقاطع الحفظ المحفوظة',
+                      style: TextStyle(
+                          color: NaqaaColors.goldSoft, fontWeight: FontWeight.w800, fontSize: 13),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: jobBookmarks.map((bm) {
+                        final rangeLabel = bm.isLoop
+                            ? '${_fmt(Duration(milliseconds: bm.startMs))} ⟷ ${_fmt(Duration(milliseconds: bm.endMs!))}'
+                            : _fmt(Duration(milliseconds: bm.startMs));
+                        return InputChip(
+                          avatar: Icon(
+                            bm.isLoop ? Icons.repeat_on_rounded : Icons.bookmark_rounded,
+                            size: 15,
+                            color: NaqaaColors.gold,
+                          ),
+                          backgroundColor: NaqaaColors.darkSurface,
+                          side: BorderSide(color: NaqaaColors.gold.withValues(alpha: 0.35)),
+                          label: Text(
+                            '${bm.label} ($rangeLabel)',
+                            style: const TextStyle(color: Colors.white, fontSize: 11.5),
+                          ),
+                          onPressed: () {
+                            final start = Duration(milliseconds: bm.startMs);
+                            if (bm.isLoop) {
+                              state.loopBetween(start, Duration(milliseconds: bm.endMs!));
+                            } else {
+                              state.clearABLoop();
+                              state.seekTo(start);
+                            }
+                          },
+                          onDeleted: () => state.removeBookmark(bm.id),
+                          deleteIconColor: Colors.white54,
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ),
+              );
+            }),
+
             if (files.length > 1) ...[
               const SizedBox(height: 14),
               Text(
@@ -523,8 +695,10 @@ class PlayerScreen extends StatelessWidget {
 
             const SizedBox(height: 16),
 
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 8,
+              runSpacing: 4,
               children: [
                 TextButton.icon(
                   onPressed: () => _pickSleepTimer(context),
@@ -536,7 +710,6 @@ class PlayerScreen extends StatelessWidget {
                     style: const TextStyle(color: NaqaaColors.textMutedDark, fontSize: 12),
                   ),
                 ),
-                const SizedBox(width: 14),
                 TextButton.icon(
                   onPressed: () => state.toggleFavorite(job.jobId),
                   icon: Icon(
@@ -547,6 +720,12 @@ class PlayerScreen extends StatelessWidget {
                     size: 18,
                   ),
                   label: const Text('المفضلة',
+                      style: TextStyle(color: NaqaaColors.textMutedDark, fontSize: 12)),
+                ),
+                TextButton.icon(
+                  onPressed: () => _copyRecitationCard(context),
+                  icon: const Icon(Icons.copy_all_rounded, color: NaqaaColors.emeraldMint, size: 18),
+                  label: const Text('نسخ الملخص',
                       style: TextStyle(color: NaqaaColors.textMutedDark, fontSize: 12)),
                 ),
               ],

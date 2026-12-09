@@ -289,6 +289,48 @@ class _ProcessScreenState extends State<ProcessScreen> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(18, 8, 18, 32),
         children: [
+          if (widget.state.remoteConfig.monetizationEnabled) ...[
+            GestureDetector(
+              onTap: widget.state.user?.isPro == true
+                  ? null
+                  : () => showProPaywallSheet(context, widget.state),
+              child: Container(
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(14),
+                  color: widget.state.user?.isPro == true
+                      ? NaqaaColors.gold.withValues(alpha: 0.14)
+                      : NaqaaColors.emerald.withValues(alpha: 0.14),
+                  border: Border.all(
+                    color: NaqaaColors.gold.withValues(alpha: 0.42),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      widget.state.user?.isPro == true
+                          ? Icons.workspace_premium_rounded
+                          : Icons.bolt_rounded,
+                      color: NaqaaColors.gold,
+                      size: 18,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        widget.state.user?.isPro == true
+                            ? 'استوديو نقاء برو VIP مفعّل · 320 kbps والذكاء الهجين'
+                            : 'الباقة المجانية (${widget.state.dailyLimit ?? widget.state.remoteConfig.freeDailyQuota} يومياً) · اضغط للترقية إلى 320 kbps وAI',
+                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    if (widget.state.user?.isPro != true)
+                      const Icon(Icons.chevron_left_rounded, color: NaqaaColors.goldSoft, size: 18),
+                  ],
+                ),
+              ),
+            ),
+          ],
           StaggeredReveal(
             index: 0,
             child: Container(
@@ -411,11 +453,40 @@ class _ProcessScreenState extends State<ProcessScreen> {
                             const SizedBox(height: 10),
                             TextField(
                               controller: _urlCtrl,
+                              onChanged: (_) => setState(() {}),
                               decoration: const InputDecoration(
                                 hintText: 'https://youtu.be/...',
                                 prefixIcon: Icon(Icons.link),
                               ),
                             ),
+                            if (_sourceTab == 2 &&
+                                YoutubeUrlHelper.extractVideoId(_urlCtrl.text.trim()) != null) ...[
+                              const SizedBox(height: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(10),
+                                  color: NaqaaColors.gold.withValues(alpha: 0.14),
+                                  border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.45)),
+                                ),
+                                child: Row(
+                                  children: [
+                                    const Icon(Icons.play_circle_filled, color: NaqaaColors.gold, size: 17),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        'تم رصد رابط يوتيوب جاهز (${YoutubeUrlHelper.extractVideoId(_urlCtrl.text.trim())})',
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: NaqaaColors.goldSoft,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
                             if (_sourceTab == 2) ...[
                               const SizedBox(height: 10),
                               Container(
@@ -688,7 +759,38 @@ class _ProcessScreenState extends State<ProcessScreen> {
             ),
           ],
 
-          const SizedBox(height: 18),
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              color: Theme.of(context).colorScheme.surface.withValues(alpha: 0.7),
+              border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.22)),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'الجودة: ${_quality == 'high' ? '320k' : (_quality == 'low' ? '128k' : '192k')}',
+                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                ),
+                Text(
+                  'السكون: ${_silenceGap.toStringAsFixed(1)} ث',
+                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                ),
+                Text(
+                  _removeFatiha ? 'حذف الفاتحة ✓' : 'إبقاء الفاتحة',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: NaqaaColors.emeraldMint,
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 14),
           StaggeredReveal(
             index: 4,
             child: CinematicTapScale(

@@ -434,3 +434,51 @@ class UserAnalytics {
     );
   }
 }
+
+class HifzBookmark {
+  final String id;
+  final String jobId;
+  final String filename;
+  final String title;
+  final String label;
+  final int startMs;
+  final int? endMs;
+  final double createdAt;
+
+  const HifzBookmark({
+    required this.id,
+    required this.jobId,
+    required this.filename,
+    required this.title,
+    required this.label,
+    required this.startMs,
+    this.endMs,
+    required this.createdAt,
+  });
+
+  bool get isLoop => endMs != null && endMs! > startMs;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'job_id': jobId,
+        'filename': filename,
+        'title': title,
+        'label': label,
+        'start_ms': startMs,
+        'end_ms': endMs,
+        'created_at': createdAt,
+      };
+
+  factory HifzBookmark.fromJson(Map<String, dynamic> json) {
+    return HifzBookmark(
+      id: (json['id'] ?? '').toString(),
+      jobId: (json['job_id'] ?? '').toString(),
+      filename: (json['filename'] ?? '').toString(),
+      title: (json['title'] ?? '').toString(),
+      label: (json['label'] ?? '').toString(),
+      startMs: (json['start_ms'] as num?)?.toInt() ?? 0,
+      endMs: (json['end_ms'] as num?)?.toInt(),
+      createdAt: (json['created_at'] as num?)?.toDouble() ?? 0,
+    );
+  }
+}

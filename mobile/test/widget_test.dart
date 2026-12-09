@@ -97,12 +97,15 @@ void main() {
     ];
     state.updateRemoteConfig(
       const RemoteAppConfig(
-        latestAppVersion: '1.4.0',
+        latestAppVersion: '1.5.0',
         forceUpdateUrl: 'https://github.com/ahmedabbas358/Naqaa-Tilawah/releases/latest',
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.textContaining('v1.4.0'), findsOneWidget);
+    expect(find.textContaining('v1.5.0'), findsOneWidget);
+    expect(find.text('استماع اليوم'), findsOneWidget);
+    expect(find.text('تصفح بالسور'), findsOneWidget);
+    expect(find.textContaining('الضحى'), findsWidgets);
 
     // Navigate to Process screen and check presets, local-first YouTube tab & 4 modes
     await tester.tap(find.text('ابدأ المعالجة الآن'));
@@ -142,18 +145,30 @@ void main() {
     expect(find.text('وضع الحفظ والمراجعة (تكرار مقطع محدد A-B)'), findsOneWidget);
     expect(find.text('تحديد أ'), findsOneWidget);
     expect(find.text('تحديد ب'), findsOneWidget);
+    await tester.drag(find.byType(ListView).first, const Offset(0, -320));
+    await tester.pumpAndSettle();
+    expect(find.text('نسخ الملخص'), findsOneWidget);
+    expect(find.text('حفظ علامة'), findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();
 
     await tester.pageBack();
     await tester.pumpAndSettle();
 
-    // Switch to Library & Settings tabs, verify offline filter, sort menu & cache tile
+    // Switch to Library & Settings tabs, verify offline filter, sort menu, surah index & queue bar
     await tester.tap(find.text('مكتبتي'));
     await tester.pumpAndSettle();
     expect(find.text('مكتبتي'), findsWidgets);
     expect(find.text('بدون نت'), findsOneWidget);
     expect(find.text('ترتيب'), findsOneWidget);
+    expect(find.text('فهرس السور'), findsOneWidget);
+    expect(find.text('تشغيل الكل'), findsOneWidget);
+
+    await tester.tap(find.text('فهرس السور'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('الضحى'), findsWidgets);
+    await tester.tap(find.text('التلاوات'));
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('الإعدادات'));
     await tester.pumpAndSettle();
@@ -323,5 +338,121 @@ void main() {
       () => state.saveJobOffline(secondJob),
       throwsA(isA<OfflineQuotaExceededException>()),
     );
+  });
+
+  test('v1.4.0 bookmarks persistence, surahIndex grouping & continuous play queue work',
+      () async {
+    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
+    final state = NaqaaAppState(disableAudioPlugin: true);
+    await state.init(skipRemoteFetch: true);
+
+    const job1 = JobRecord(
+      jobId: 'q1',
+      title: 'تلاوة الفجر',
+      mode: 'clean',
+      sourceType: 'file',
+      status: 'completed',
+      progress: 100,
+      stage: 'completed',
+      stageMsg: 'ok',
+      durationSec: 120,
+      rakahsDetected: 2,
+      surahs: ['الفاتحة', 'المزمل'],
+      purityScore: 96,
+      analysis: AnalysisReport(),
+      outputFiles: [
+        OutputAudioFile(
+          filename: 'q1.mp3',
+          sizeBytes: 10240,
+          durationSec: 120,
+          blobUrl: '',
+          streamPath: '/api/v1/files/s/sig/q1/q1.mp3',
+        ),
+      ],
+      feedback: '',
+      errorMsg: '',
+      createdAt: 20,
+    );
+    const job2 = JobRecord(
+      jobId: 'q2',
+      title: 'تلاوة المغرب',
+      mode: 'clean',
+      sourceType: 'file',
+      status: 'completed',
+      progress: 100,
+      stage: 'completed',
+      stageMsg: 'ok',
+      durationSec: 90,
+      rakahsDetected: 1,
+      surahs: ['الفاتحة'],
+      purityScore: 95,
+      analysis: AnalysisReport(),
+      outputFiles: [
+        OutputAudioFile(
+          filename: 'q2.mp3',
+          sizeBytes: 8192,
+          durationSec: 90,
+          blobUrl: '',
+          streamPath: '/api/v1/files/s/sig/q2/q2.mp3',
+        ),
+      ],
+      feedback: '',
+      errorMsg: '',
+      createdAt: 10,
+    );
+    state.jobs = [job1, job2];
+
+    final index = state.surahIndex;
+    expect(index['الفاتحة']?.length, 2);
+    expect(index['المزمل']?.length, 1);
+
+    await state.addBookmark(
+      job1,
+      job1.outputFiles.first,
+      label: 'بداية السورة',
+      start: const Duration(milliseconds: 5000),
+      end: const Duration(milliseconds: 25000),
+    );
+    expect(state.bookmarksForJob('q1').length, 1);
+    expect(state.bookmarksForJob('q1').first.isLoop, isTrue);
+
+    await state.removeBookmark(state.bookmarksForJob('q1').first.id);
+    expect(state.bookmarksForJob('q1'), isEmpty);
+
+    await state.playQueueFromJobs([job1, job2]);
+    expect(state.playQueue.length, 2);
+    expect(state.playQueueIndex, 0);
+    expect(state.currentPlayingJob?.jobId, 'q1');
+
+    final movedNext = await state.playNextQueued();
+    expect(movedNext, isTrue);
+    expect(state.playQueueIndex, 1);
+    expect(state.currentPlayingJob?.jobId, 'q2');
+
+    final movedPrev = await state.playPrevQueued();
+    expect(movedPrev, isTrue);
+    expect(state.playQueueIndex, 0);
+    expect(state.currentPlayingJob?.jobId, 'q1');
+
+    await state.stopPlayback();
+    expect(state.currentPlayingJob, isNull);
+    expect(state.playQueue, isEmpty);
+  });
+
+  testWidgets('Onboarding displays 4 slides including offline A-B review feature', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final state = NaqaaAppState();
+    await state.init(skipRemoteFetch: true);
+
+    await tester.pumpWidget(NaqaaTilawahApp(state: state));
+    await tester.pumpAndSettle();
+
+    expect(find.text('التالي'), findsOneWidget);
+    for (int i = 0; i < 3; i++) {
+      await tester.tap(find.text('التالي'));
+      await tester.pumpAndSettle();
+    }
+    expect(find.text('حفظ ومراجعة بلا إنترنت (A-B)'), findsOneWidget);
+    expect(find.text('ابدأ الآن ←'), findsOneWidget);
   });
 }

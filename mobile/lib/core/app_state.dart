@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:audioplayers/audioplayers.dart';
@@ -20,7 +21,7 @@ class OfflineQuotaExceededException implements Exception {
 class NaqaaAppState extends ChangeNotifier {
   static const String appVersion = String.fromEnvironment(
     'NAQAA_APP_VERSION',
-    defaultValue: '1.3.1',
+    defaultValue: '1.4.0',
   );
   static const String defaultApiBase = String.fromEnvironment(
     'NAQAA_API_BASE',
@@ -38,9 +39,16 @@ class NaqaaAppState extends ChangeNotifier {
   static const String _kFavs = 'naqaa_favs_v1';
   static const String _kLang = 'naqaa_lang_v1';
   static const String _kNotif = 'naqaa_notif_v1';
+  static const String _kBookmarks = 'naqaa_bookmarks_v1';
+  static const String _kResume = 'naqaa_resume_v1';
+  static const String _kListenDay = 'naqaa_listen_day_v1';
+  static const String _kListenSec = 'naqaa_listen_sec_v1';
 
   final NaqaaApiClient api;
-  final AudioPlayer _player = AudioPlayer();
+  final bool disableAudioPlugin;
+  AudioPlayer? _playerInstance;
+  AudioPlayer? get _player =>
+      disableAudioPlugin ? null : (_playerInstance ??= AudioPlayer());
 
   bool booting = true;
   bool seenOnboarding = false;
@@ -48,6 +56,13 @@ class NaqaaAppState extends ChangeNotifier {
   bool notificationsEnabled = true;
   String languageCode = 'ar';
   int navIndex = 0;
+  String librarySearchPreset = '';
+
+  void openLibraryWithQuery(String query) {
+    librarySearchPreset = query.trim();
+    navIndex = 1;
+    notifyListeners();
+  }
 
   RemoteAppConfig remoteConfig = const RemoteAppConfig();
   List<AppAnnouncement> announcements = const [];
@@ -62,10 +77,20 @@ class NaqaaAppState extends ChangeNotifier {
   Set<String> favoriteJobIds = <String>{};
   Set<String> cachedJobIds = <String>{};
   final Map<String, double> cacheDownloadProgress = <String, double>{};
+  List<HifzBookmark> bookmarks = const [];
+  String lastResumeJobId = '';
+  String lastResumeFilename = '';
+  int lastResumeMs = 0;
+  int listeningSecToday = 0;
+  String _listenDateStr = '';
+  DateTime? _lastPersistAt;
+  DateTime? _lastTickAt;
 
   JobRecord? activeJob;
   JobRecord? currentPlayingJob;
   OutputAudioFile? currentPlayingFile;
+  List<({JobRecord job, OutputAudioFile file})> playQueue = const [];
+  int playQueueIndex = -1;
   bool isPlaying = false;
   Duration playerPos = Duration.zero;
   Duration playerDur = Duration.zero;
@@ -82,31 +107,56 @@ class NaqaaAppState extends ChangeNotifier {
   String playerError = '';
   double uploadProgress = 0.0;
 
-  NaqaaAppState({NaqaaApiClient? apiClient}) : api = apiClient ?? NaqaaApiClient() {
-    _player.onPlayerStateChanged.listen((s) {
+  NaqaaAppState({NaqaaApiClient? apiClient, this.disableAudioPlugin = false})
+      : api = apiClient ?? NaqaaApiClient() {
+    final p = _player;
+    if (p == null) return;
+    p.onPlayerStateChanged.listen((s) {
       isPlaying = (s == PlayerState.playing);
+      if (isPlaying) {
+        _lastTickAt = DateTime.now();
+      } else {
+        _lastTickAt = null;
+        _persistPlaybackState();
+      }
       notifyListeners();
     });
-    _player.onPositionChanged.listen((p) {
-      playerPos = p;
+    p.onPositionChanged.listen((pos) {
+      playerPos = pos;
+      final now = DateTime.now();
+      if (isPlaying && _lastTickAt != null) {
+        final dt = now.difference(_lastTickAt!).inMilliseconds;
+        if (dt > 0 && dt < 5000) {
+          final today = _todayIso();
+          if (_listenDateStr != today) {
+            _listenDateStr = today;
+            listeningSecToday = 0;
+          }
+          listeningSecToday += (dt / 1000).round();
+        }
+      }
+      _lastTickAt = now;
+      if (_lastPersistAt == null || now.difference(_lastPersistAt!) > const Duration(seconds: 8)) {
+        _lastPersistAt = now;
+        _persistPlaybackState();
+      }
       final a = loopStart;
       final b = loopEnd;
-      if (a != null && b != null && b > a && p >= b) {
-        final now = DateTime.now();
+      if (a != null && b != null && b > a && pos >= b) {
         if (_lastAbSeekAt == null ||
             now.difference(_lastAbSeekAt!) > const Duration(milliseconds: 450)) {
           _lastAbSeekAt = now;
-          _player.seek(a);
+          p.seek(a);
           playerPos = a;
         }
       }
       notifyListeners();
     });
-    _player.onDurationChanged.listen((d) {
+    p.onDurationChanged.listen((d) {
       playerDur = d;
       notifyListeners();
     });
-    _player.onPlayerComplete.listen((_) async {
+    p.onPlayerComplete.listen((_) async {
       final job = currentPlayingJob;
       final file = currentPlayingFile;
       if (loopAudio && job != null && file != null) {
@@ -117,10 +167,12 @@ class NaqaaAppState extends ChangeNotifier {
           await playJobFile(job, job.outputFiles[idx + 1]);
           return;
         }
+        if (await playNextQueued()) return;
         isPlaying = false;
         playerPos = Duration.zero;
         notifyListeners();
       } else {
+        if (await playNextQueued()) return;
         isPlaying = false;
         playerPos = Duration.zero;
         notifyListeners();
@@ -150,6 +202,29 @@ class NaqaaAppState extends ChangeNotifier {
       silenceGap: prefs.getDouble(_kSilenceGap) ?? 0.8,
     );
     cachedJobIds = await OfflineAudioCache.listCachedJobIds();
+    final rawBms = prefs.getString(_kBookmarks) ?? '';
+    if (rawBms.isNotEmpty) {
+      try {
+        final decoded = (jsonDecode(rawBms) as List)
+            .whereType<Map<String, dynamic>>()
+            .map(HifzBookmark.fromJson)
+            .toList();
+        bookmarks = decoded;
+      } catch (_) {}
+    }
+    final rawRes = prefs.getString(_kResume) ?? '';
+    if (rawRes.isNotEmpty) {
+      try {
+        final m = jsonDecode(rawRes) as Map<String, dynamic>;
+        lastResumeJobId = (m['job_id'] ?? '').toString();
+        lastResumeFilename = (m['filename'] ?? '').toString();
+        lastResumeMs = (m['pos_ms'] as num?)?.toInt() ?? 0;
+      } catch (_) {}
+    }
+    final today = _todayIso();
+    _listenDateStr = prefs.getString(_kListenDay) ?? today;
+    listeningSecToday =
+        (_listenDateStr == today) ? (prefs.getInt(_kListenSec) ?? 0) : 0;
     _deviceId = prefs.getString(_kDeviceId) ?? '';
     if (_deviceId.isEmpty) {
       _deviceId = _generateDeviceId();
@@ -539,7 +614,9 @@ class NaqaaAppState extends ChangeNotifier {
     await api.deleteJob(jobId);
     jobs = jobs.where((j) => j.jobId != jobId).toList();
     if (currentPlayingJob?.jobId == jobId) {
-      await _player.stop();
+      try {
+        await _player?.stop();
+      } catch (_) {}
       currentPlayingJob = null;
       currentPlayingFile = null;
     }
@@ -617,17 +694,24 @@ class NaqaaAppState extends ChangeNotifier {
     currentPlayingJob = job;
     currentPlayingFile = file;
     final url = api.resolveAudioUrl(file);
-    try {
-      final localPath =
-          await OfflineAudioCache.findExistingLocalPath(job.jobId, file.filename);
-      if (localPath != null) {
-        await _player.play(DeviceFileSource(localPath));
-      } else {
-        await _player.play(UrlSource(url));
+    final player = _player;
+    if (player != null) {
+      try {
+        final localPath =
+            await OfflineAudioCache.findExistingLocalPath(job.jobId, file.filename);
+        if (localPath != null) {
+          await player
+              .play(DeviceFileSource(localPath))
+              .timeout(const Duration(seconds: 8));
+        } else {
+          await player
+              .play(UrlSource(url))
+              .timeout(const Duration(seconds: 8));
+        }
+        await player.setPlaybackRate(playbackSpeed);
+      } catch (e) {
+        playerError = 'تعذر تشغيل المقطع الصوتي: $e';
       }
-      await _player.setPlaybackRate(playbackSpeed);
-    } catch (e) {
-      playerError = 'تعذر تشغيل المقطع الصوتي: $e';
     }
     notifyListeners();
   }
@@ -688,12 +772,178 @@ class NaqaaAppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> togglePlayPause() async {
-    if (isPlaying) {
-      await _player.pause();
-    } else if (currentPlayingFile != null) {
-      await _player.resume();
+  static String _todayIso() {
+    final now = DateTime.now();
+    return '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _persistPlaybackState() async {
+    final job = currentPlayingJob;
+    final file = currentPlayingFile;
+    if (job != null && file != null) {
+      lastResumeJobId = job.jobId;
+      lastResumeFilename = file.filename;
+      lastResumeMs = playerPos.inMilliseconds;
     }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (lastResumeJobId.isNotEmpty) {
+        await prefs.setString(
+          _kResume,
+          jsonEncode({
+            'job_id': lastResumeJobId,
+            'filename': lastResumeFilename,
+            'pos_ms': lastResumeMs,
+          }),
+        );
+      }
+      await prefs.setString(_kListenDay, _listenDateStr.isEmpty ? _todayIso() : _listenDateStr);
+      await prefs.setInt(_kListenSec, listeningSecToday);
+    } catch (_) {}
+  }
+
+  JobRecord? get resumableJob {
+    if (lastResumeJobId.isEmpty) return null;
+    for (final j in jobs) {
+      if (j.jobId == lastResumeJobId && j.status == 'completed' && j.outputFiles.isNotEmpty) {
+        return j;
+      }
+    }
+    return null;
+  }
+
+  Future<void> resumeLastPlayback() async {
+    final j = resumableJob;
+    if (j == null) return;
+    final f = j.outputFiles.firstWhere(
+      (x) => x.filename == lastResumeFilename,
+      orElse: () => j.outputFiles.first,
+    );
+    await playJobFile(j, f);
+    if (lastResumeMs > 1000) {
+      await seekTo(Duration(milliseconds: lastResumeMs));
+    }
+  }
+
+  List<HifzBookmark> bookmarksForJob(String jobId) =>
+      bookmarks.where((b) => b.jobId == jobId).toList();
+
+  Future<void> addBookmark(
+    JobRecord job,
+    OutputAudioFile file, {
+    String label = '',
+    Duration? start,
+    Duration? end,
+  }) async {
+    final sMs = (start ?? playerPos).inMilliseconds.clamp(0, 86400000);
+    final eMs = end != null && end.inMilliseconds > sMs ? end.inMilliseconds : null;
+    final cleanLabel = label.trim().isNotEmpty
+        ? label.trim()
+        : (eMs != null ? 'مقطع حفظ A-B' : 'علامة تلاوة');
+    final bm = HifzBookmark(
+      id: 'bm_${DateTime.now().microsecondsSinceEpoch}',
+      jobId: job.jobId,
+      filename: file.filename,
+      title: job.title,
+      label: cleanLabel,
+      startMs: sMs,
+      endMs: eMs,
+      createdAt: DateTime.now().millisecondsSinceEpoch / 1000.0,
+    );
+    bookmarks = [bm, ...bookmarks];
+    await _saveBookmarks();
+    notifyListeners();
+  }
+
+  Future<void> removeBookmark(String bookmarkId) async {
+    bookmarks = bookmarks.where((b) => b.id != bookmarkId).toList();
+    await _saveBookmarks();
+    notifyListeners();
+  }
+
+  Future<void> _saveBookmarks() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _kBookmarks,
+        jsonEncode(bookmarks.map((b) => b.toJson()).toList()),
+      );
+    } catch (_) {}
+  }
+
+  Map<String, List<JobRecord>> get surahIndex {
+    final map = <String, List<JobRecord>>{};
+    for (final j in jobs) {
+      if (j.status != 'completed') continue;
+      for (final raw in j.surahs) {
+        final name = raw.trim();
+        if (name.isEmpty) continue;
+        map.putIfAbsent(name, () => <JobRecord>[]).add(j);
+      }
+    }
+    return map;
+  }
+
+  Future<void> playQueueFromJobs(List<JobRecord> list, {bool shuffle = false}) async {
+    final items = <({JobRecord job, OutputAudioFile file})>[];
+    for (final j in list) {
+      if (j.status == 'completed' && j.outputFiles.isNotEmpty) {
+        items.add((job: j, file: j.outputFiles.first));
+      }
+    }
+    if (items.isEmpty) return;
+    if (shuffle) {
+      items.shuffle(Random());
+    }
+    playQueue = items;
+    playQueueIndex = 0;
+    await playJobFile(items.first.job, items.first.file);
+  }
+
+  Future<bool> playNextQueued() async {
+    if (playQueue.isEmpty || playQueueIndex < 0 || playQueueIndex + 1 >= playQueue.length) {
+      return false;
+    }
+    playQueueIndex += 1;
+    final next = playQueue[playQueueIndex];
+    await playJobFile(next.job, next.file);
+    return true;
+  }
+
+  Future<bool> playPrevQueued() async {
+    if (playQueue.isEmpty || playQueueIndex <= 0) {
+      return false;
+    }
+    playQueueIndex -= 1;
+    final prev = playQueue[playQueueIndex];
+    await playJobFile(prev.job, prev.file);
+    return true;
+  }
+
+  Future<void> stopPlayback() async {
+    try {
+      await _player?.stop();
+    } catch (_) {}
+    await _persistPlaybackState();
+    currentPlayingJob = null;
+    currentPlayingFile = null;
+    playQueue = const [];
+    playQueueIndex = -1;
+    isPlaying = false;
+    playerPos = Duration.zero;
+    loopStart = null;
+    loopEnd = null;
+    notifyListeners();
+  }
+
+  Future<void> togglePlayPause() async {
+    try {
+      if (isPlaying) {
+        await _player?.pause();
+      } else if (currentPlayingFile != null) {
+        await _player?.resume();
+      }
+    } catch (_) {}
     notifyListeners();
   }
 
@@ -701,7 +951,9 @@ class NaqaaAppState extends ChangeNotifier {
     final clamped = target < Duration.zero
         ? Duration.zero
         : (playerDur > Duration.zero && target > playerDur ? playerDur : target);
-    await _player.seek(clamped);
+    try {
+      await _player?.seek(clamped);
+    } catch (_) {}
     playerPos = clamped;
     notifyListeners();
   }
@@ -713,7 +965,7 @@ class NaqaaAppState extends ChangeNotifier {
   Future<void> setSpeed(double rate) async {
     playbackSpeed = rate;
     try {
-      await _player.setPlaybackRate(rate);
+      await _player?.setPlaybackRate(rate);
     } catch (_) {}
     notifyListeners();
   }
@@ -734,7 +986,9 @@ class NaqaaAppState extends ChangeNotifier {
       sleepMinutesRemaining = (sleepMinutesRemaining - 1).clamp(0, 120);
       if (sleepMinutesRemaining <= 0) {
         t.cancel();
-        await _player.pause();
+        try {
+          await _player?.pause();
+        } catch (_) {}
       }
       notifyListeners();
     });
@@ -745,7 +999,7 @@ class NaqaaAppState extends ChangeNotifier {
   void dispose() {
     _pollTimer?.cancel();
     _sleepTimer?.cancel();
-    _player.dispose();
+    _playerInstance?.dispose();
     super.dispose();
   }
 }

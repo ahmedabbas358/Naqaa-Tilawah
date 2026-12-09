@@ -38,7 +38,7 @@ class AnalysisScreen extends StatelessWidget {
           child: TabBarView(
             children: [
               _JobAnalysisTab(job: job),
-              _GlobalAnalyticsTab(analytics: analytics),
+              _GlobalAnalyticsTab(analytics: analytics, state: state),
             ],
           ),
         ),
@@ -254,7 +254,8 @@ class _MetricBox extends StatelessWidget {
 
 class _GlobalAnalyticsTab extends StatelessWidget {
   final UserAnalytics analytics;
-  const _GlobalAnalyticsTab({required this.analytics});
+  final NaqaaAppState state;
+  const _GlobalAnalyticsTab({required this.analytics, required this.state});
 
   @override
   Widget build(BuildContext context) {
@@ -308,6 +309,53 @@ class _GlobalAnalyticsTab extends StatelessWidget {
               ),
             ],
           ),
+        ),
+
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('استماع اليوم', style: TextStyle(fontSize: 12)),
+                      Text(
+                        '${(state.listeningSecToday / 60).floor()} د',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w800,
+                          color: NaqaaColors.emeraldMint,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('إشارات الحفظ', style: TextStyle(fontSize: 12)),
+                      Text(
+                        '${state.bookmarks.length}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w800,
+                          color: NaqaaColors.goldSoft,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
         ),
 
         const SizedBox(height: 16),

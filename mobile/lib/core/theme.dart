@@ -40,6 +40,12 @@ class NaqaaColors {
     end: Alignment.bottomRight,
     colors: [goldSoft, gold, goldBronze],
   );
+
+  static const LinearGradient royalGlassGradient = LinearGradient(
+    begin: Alignment.topRight,
+    end: Alignment.bottomLeft,
+    colors: [Color(0xFF0E3A2B), Color(0xFF072219), Color(0xFF04140E)],
+  );
 }
 
 class NaqaaTheme {

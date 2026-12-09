@@ -19,6 +19,13 @@ class AppStrings {
   String get startNowBtn => en ? 'Start Processing Now' : 'ابدأ المعالجة الآن';
   String get recentFiles => en ? 'Recent Recitations' : 'آخر الملفات';
   String get viewAll => en ? 'View All ←' : 'عرض الكل ←';
+  String get continueListening => en ? 'Continue Listening' : 'استئناف الاستماع';
+  String get surahBrowse => en ? 'Browse by Surah' : 'تصفح بالسور';
+  String get listeningToday => en ? 'Today Listening' : 'استماع اليوم';
+  String get playAllBtn => en ? 'Play All' : 'تشغيل الكل';
+  String get shuffleBtn => en ? 'Shuffle' : 'تشغيل عشوائي';
+  String get surahIndexTab => en ? 'Surah Index' : 'فهرس السور';
+  String get listViewTab => en ? 'Recitations' : 'التلاوات';
 
   String get languageLabel => en ? 'Language' : 'اللغة';
   String get notificationsLabel => en ? 'Notifications' : 'الإشعارات';
