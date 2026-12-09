@@ -1332,7 +1332,9 @@ export default function SubscriptionsHubTab({
                 </div>
               </div>
               <div className="rounded-lg bg-[#041811] border border-[#1db983]/20 px-3 py-2 text-[11px] text-[#9ac3b0]" dir="ltr">
-                Webhook URL: https://naqaa-tilawah.vercel.app/api/v1/webhooks/payment
+                Webhook URL:{" "}
+                {(process.env.NEXT_PUBLIC_API_URL || (typeof window !== "undefined" ? window.location.origin : "https://naqaa-tilawah.vercel.app")).replace(/\/+$/, "")}
+                /api/v1/webhooks/payment
               </div>
             </div>
           </div>

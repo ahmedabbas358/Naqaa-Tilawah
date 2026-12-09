@@ -1,12 +1,19 @@
 """
-Dual File Storage Layer: Local workspace disk (default dev) + Vercel Blob REST API (production).
+Multi-Cloud File Storage Layer:
+  1. S3-Compatible Object Storage (Cloudflare R2 / AWS S3 / Backblaze B2 / MinIO / Supabase)
+     via zero-dependency AWS Signature Version 4 (`STORAGE_PROVIDER=s3` or S3 env vars)
+  2. Vercel Blob REST API (`BLOB_READ_WRITE_TOKEN`)
+  3. Local Workspace Disk fallback (`output/app_jobs/`)
 """
 
+import datetime
+import hashlib
+import hmac
 import logging
 import os
 import shutil
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 import uuid
 
 import requests
@@ -19,14 +26,184 @@ APP_JOBS_DIR = os.path.join(OUTPUT_DIR, "app_jobs")
 os.makedirs(APP_JOBS_DIR, exist_ok=True)
 
 
+def _s3_config() -> Optional[dict]:
+    endpoint = os.getenv("S3_ENDPOINT", "").strip().rstrip("/")
+    bucket = os.getenv("S3_BUCKET", "").strip()
+    access_key = os.getenv("S3_ACCESS_KEY_ID", "").strip()
+    secret_key = os.getenv("S3_SECRET_ACCESS_KEY", "").strip()
+    if not (endpoint and bucket and access_key and secret_key):
+        return None
+    region = (os.getenv("S3_REGION", "auto") or "auto").strip()
+    public_base = os.getenv("S3_PUBLIC_BASE_URL", "").strip().rstrip("/")
+    return {
+        "endpoint": endpoint,
+        "bucket": bucket,
+        "access_key": access_key,
+        "secret_key": secret_key,
+        "region": region,
+        "public_base": public_base or f"{endpoint}/{bucket}",
+    }
+
+
+def get_storage_status() -> dict:
+    s3 = _s3_config()
+    pref = os.getenv("STORAGE_PROVIDER", "").strip().lower()
+    has_blob = bool(os.getenv("BLOB_READ_WRITE_TOKEN", "").strip())
+    if pref == "s3" and s3:
+        provider = "s3"
+    elif pref == "vercel_blob" and has_blob:
+        provider = "vercel_blob"
+    elif s3 and not has_blob:
+        provider = "s3"
+    elif has_blob:
+        provider = "vercel_blob"
+    elif s3:
+        provider = "s3"
+    else:
+        provider = "local"
+    return {
+        "provider": provider,
+        "vercel_blob_configured": has_blob,
+        "s3_configured": s3 is not None,
+    }
+
+
 def has_vercel_blob() -> bool:
-    return bool(os.getenv("BLOB_READ_WRITE_TOKEN", "").strip())
+    return bool(os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()) or (_s3_config() is not None)
+
+
+def is_trusted_storage_url(raw_url: str) -> bool:
+    """Validate that an external storage URL belongs strictly to Vercel Blob or configured S3/CDN hosts."""
+    try:
+        parsed = urlparse((raw_url or "").strip())
+        if parsed.scheme != "https" or not parsed.hostname:
+            return False
+        host = parsed.hostname.lower()
+        if host == "blob.vercel-storage.com" or host.endswith(".blob.vercel-storage.com"):
+            return True
+        s3 = _s3_config()
+        if s3:
+            for base in (s3["public_base"], s3["endpoint"]):
+                b_host = (urlparse(base).hostname or "").lower()
+                if b_host and (host == b_host or host.endswith("." + b_host)):
+                    return True
+        extra = [
+            h.strip().lower()
+            for h in os.getenv("TRUSTED_STORAGE_HOSTS", "").split(",")
+            if h.strip()
+        ]
+        for allowed in extra:
+            if host == allowed or host.endswith("." + allowed):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _sign_s3_v4_headers(
+    method: str,
+    url: str,
+    s3: dict,
+    payload_bytes: bytes,
+    content_type: str = "",
+) -> dict:
+    parsed = urlparse(url)
+    host = parsed.netloc
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(payload_bytes).hexdigest()
+
+    canonical_uri = "/".join(quote(seg, safe="-_.~") for seg in (parsed.path or "/").split("/"))
+    if not canonical_uri.startswith("/"):
+        canonical_uri = "/" + canonical_uri
+
+    hdr_map = {
+        "host": host,
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+    }
+    if content_type:
+        hdr_map["content-type"] = content_type
+
+    signed_keys = sorted(hdr_map.keys())
+    canonical_headers = "".join(f"{k}:{hdr_map[k]}\n" for k in signed_keys)
+    signed_headers = ";".join(signed_keys)
+    canonical_request = "\n".join(
+        [method.upper(), canonical_uri, parsed.query or "", canonical_headers, signed_headers, payload_hash]
+    )
+
+    credential_scope = f"{date_stamp}/{s3['region']}/s3/aws4_request"
+    string_to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            credential_scope,
+            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+        ]
+    )
+
+    def _hmac(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+    k_date = _hmac(("AWS4" + s3["secret_key"]).encode("utf-8"), date_stamp)
+    k_region = _hmac(k_date, s3["region"])
+    k_service = _hmac(k_region, "s3")
+    k_signing = _hmac(k_service, "aws4_request")
+    sig = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    out = {
+        "x-amz-date": amz_date,
+        "x-amz-content-sha256": payload_hash,
+        "Authorization": (
+            f"AWS4-HMAC-SHA256 Credential={s3['access_key']}/{credential_scope}, "
+            f"SignedHeaders={signed_headers}, Signature={sig}"
+        ),
+    }
+    if content_type:
+        out["content-type"] = content_type
+    return out
+
+
+def _s3_put_bytes(pathname: str, data: bytes, content_type: str, s3: dict) -> str:
+    clean_key = pathname.strip("/")
+    put_url = f"{s3['endpoint']}/{s3['bucket']}/{clean_key}"
+    headers = _sign_s3_v4_headers("PUT", put_url, s3, data, content_type=content_type)
+    resp = requests.put(put_url, headers=headers, data=data, timeout=180)
+    if resp.ok:
+        return f"{s3['public_base']}/{clean_key}"
+    logger.warning(f"S3 PUT failed ({resp.status_code}): {resp.text[:200]}")
+    return ""
+
+
+def _s3_delete_url(object_url: str, s3: dict):
+    clean = (object_url or "").strip()
+    if not clean:
+        return
+    base_prefix = s3["public_base"].rstrip("/") + "/"
+    key = clean[len(base_prefix):] if clean.startswith(base_prefix) else urlparse(clean).path.lstrip("/")
+    if not key:
+        return
+    del_url = f"{s3['endpoint']}/{s3['bucket']}/{key}"
+    headers = _sign_s3_v4_headers("DELETE", del_url, s3, b"")
+    requests.delete(del_url, headers=headers, timeout=30)
 
 
 def upload_bytes_blob(pathname: str, data: bytes, content_type: str = "application/octet-stream") -> str:
-    """Upload raw bytes to Vercel Blob when configured; returns CDN URL or empty string."""
+    """Upload raw bytes to configured Cloud Storage (Vercel Blob or S3/R2); returns CDN URL or empty string."""
+    if not data:
+        return ""
+    status = get_storage_status()
+    if status["provider"] == "s3":
+        s3 = _s3_config()
+        if s3:
+            try:
+                return _s3_put_bytes(pathname, data, content_type, s3)
+            except Exception as e:
+                logger.warning(f"S3 upload error: {e}")
+
     blob_token = os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()
-    if not blob_token or not data:
+    if not blob_token:
         return ""
     safe_path = "/".join(quote(part, safe="-._~()") for part in pathname.strip("/").split("/"))
     try:
@@ -49,65 +226,62 @@ def upload_bytes_blob(pathname: str, data: bytes, content_type: str = "applicati
 
 
 def delete_blob_urls(urls: list):
-    """Best-effort cleanup of Vercel Blob objects by URL."""
-    blob_token = os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()
+    """Best-effort cleanup of cloud storage objects (Vercel Blob / S3)."""
     clean_urls = [str(u) for u in (urls or []) if u]
-    if not blob_token or not clean_urls:
+    if not clean_urls:
         return
-    try:
-        requests.post(
-            "https://blob.vercel-storage.com/delete",
-            headers={
-                "Authorization": f"Bearer {blob_token}",
-                "x-api-version": "7",
-                "content-type": "application/json",
-            },
-            json={"urls": clean_urls},
-            timeout=30,
-        )
-    except Exception:
-        pass
+
+    s3 = _s3_config()
+    blob_urls = []
+    for u in clean_urls:
+        host = (urlparse(u).hostname or "").lower()
+        if host == "blob.vercel-storage.com" or host.endswith(".blob.vercel-storage.com"):
+            blob_urls.append(u)
+        elif s3:
+            try:
+                _s3_delete_url(u, s3)
+            except Exception:
+                pass
+
+    blob_token = os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()
+    if blob_token and blob_urls:
+        try:
+            requests.post(
+                "https://blob.vercel-storage.com/delete",
+                headers={
+                    "Authorization": f"Bearer {blob_token}",
+                    "x-api-version": "7",
+                    "content-type": "application/json",
+                },
+                json={"urls": blob_urls},
+                timeout=30,
+            )
+        except Exception:
+            pass
 
 
 def upload_job_file(job_id: str, local_path: str, filename: str) -> dict:
     """
-    Persist a processed audio file either to Vercel Blob (when configured)
+    Persist a processed audio file to Cloud Storage (Vercel Blob / S3/R2 when configured)
     or inside local `output/app_jobs/<job_id>/<filename>`.
-    Returns metadata including relative streaming route and optional blob_url.
     """
     size_bytes = os.path.getsize(local_path) if os.path.exists(local_path) else 0
-    blob_token = os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()
-
-    if blob_token and os.path.exists(local_path):
+    if has_vercel_blob() and os.path.exists(local_path):
         try:
             ext = os.path.splitext(filename)[1].lower() or ".mp3"
-            # Always use ASCII Blob key so CDN URLs work universally while preserving Arabic display filename
             pathname = f"naqaa-jobs/{job_id}/audio_{uuid.uuid4().hex[:8]}{ext}"
             with open(local_path, "rb") as fh:
-                resp = requests.put(
-                    f"https://blob.vercel-storage.com/{pathname}",
-                    headers={
-                        "Authorization": f"Bearer {blob_token}",
-                        "x-api-version": "7",
-                        "content-type": "audio/mpeg",
-                    },
-                    data=fh,
-                    timeout=180,
-                )
-            if resp.ok:
-                data = resp.json()
-                blob_url = data.get("url", "")
-                if blob_url:
-                    return {
-                        "filename": filename,
-                        "size_bytes": size_bytes,
-                        "blob_url": blob_url,
-                        "stream_path": f"/api/v1/files/{job_id}/{quote(filename, safe='')}",
-                    }
-            else:
-                logger.warning(f"Vercel Blob upload failed ({resp.status_code}): {resp.text[:200]}")
+                data_bytes = fh.read()
+            blob_url = upload_bytes_blob(pathname, data_bytes, content_type="audio/mpeg")
+            if blob_url:
+                return {
+                    "filename": filename,
+                    "size_bytes": size_bytes,
+                    "blob_url": blob_url,
+                    "stream_path": f"/api/v1/files/{job_id}/{quote(filename, safe='')}",
+                }
         except Exception as e:
-            logger.warning(f"Vercel Blob upload error, falling back to local path: {e}")
+            logger.warning(f"Cloud storage upload error, falling back to local path: {e}")
 
     job_dir = os.path.join(APP_JOBS_DIR, job_id)
     os.makedirs(job_dir, exist_ok=True)

@@ -203,6 +203,9 @@ export interface SecurityPosture {
   apple_iap_configured: boolean;
   release_sync_secret_configured: boolean;
   blob_storage_configured: boolean;
+  storage_provider?: "vercel_blob" | "s3" | "local";
+  s3_compatible_configured?: boolean;
+  hosting_platform?: string;
   postgres_unified_db: boolean;
   email_delivery: EmailDeliveryStatus;
   admin_count: number;

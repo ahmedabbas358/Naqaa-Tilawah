@@ -1,0 +1,70 @@
+# Portable Multi-Platform Stack for VPS / Railway / Render / Coolify / Self-Hosted Docker
+# (Current production runs on Vercel Services via vercel.json using the exact same backend & admin-web code.)
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: naqaa_tilawah
+      POSTGRES_USER: naqaa
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_this_strong_pg_password}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U naqaa -d naqaa_tilawah"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.vercel
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: "8000"
+      DATABASE_URL: postgresql://naqaa:${POSTGRES_PASSWORD:-change_this_strong_pg_password}@postgres:5432/naqaa_tilawah
+      JWT_SECRET: ${JWT_SECRET}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
+      BLOB_READ_WRITE_TOKEN: ${BLOB_READ_WRITE_TOKEN:-}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:-}
+      BILLING_WEBHOOK_SECRET: ${BILLING_WEBHOOK_SECRET:-}
+      GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${GOOGLE_PLAY_SERVICE_ACCOUNT_JSON:-}
+      APPLE_SHARED_SECRET: ${APPLE_SHARED_SECRET:-}
+      RELEASE_SYNC_SECRET: ${RELEASE_SYNC_SECRET:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+    ports:
+      - "8000:8000"
+    volumes:
+      - app_media:/app/output
+
+  admin-web:
+    image: node:20-alpine
+    working_dir: /app
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      NODE_ENV: production
+      BACKEND_INTERNAL_URL: http://backend:8000
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-}
+    command: sh -c "npm ci --omit=dev && npm run build && npm run start"
+    volumes:
+      - ./admin-web:/app
+    ports:
+      - "3000:3000"
+
+volumes:
+  pg_data:
+  app_media:

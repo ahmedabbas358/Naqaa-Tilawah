@@ -73,7 +73,7 @@ from config import DOWNLOADS_DIR
 from emailer import get_email_delivery_status, send_verification_email, validate_real_email
 from ml_benchmark import run_ml_benchmark
 from ml_engine import ml_engine
-from storage import delete_blob_urls, delete_job_files, resolve_local_job_file, upload_bytes_blob
+from storage import delete_blob_urls, delete_job_files, get_storage_status, is_trusted_storage_url, resolve_local_job_file, upload_bytes_blob
 from store import DEFAULT_REMOTE_CONFIG, app_store
 from worker import record_app_feedback, restore_ml_from_store, run_audio_job, sync_ml_to_store
 
@@ -253,7 +253,7 @@ def _is_https_request(request: Optional[Request]) -> bool:
     return proto == "https"
 
 
-def _is_allowed_origin(origin: str) -> bool:
+def _is_allowed_origin(origin: str, request: Optional[Request] = None) -> bool:
     clean = (origin or "").strip().rstrip("/")
     if not clean:
         return True
@@ -261,6 +261,11 @@ def _is_allowed_origin(origin: str) -> bool:
         return True
     if clean.startswith("https://naqaa-tilawah") and clean.endswith(".vercel.app"):
         return True
+    if request is not None:
+        req_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip().lower()
+        orig_netloc = (urlparse(clean).netloc or "").strip().lower()
+        if req_host and orig_netloc == req_host:
+            return True
     return False
 
 
@@ -305,7 +310,7 @@ def get_current_user(request: Request, authorization: Optional[str] = Header(def
                 if request.headers.get("x-naqaa-csrf") != "1":
                     raise HTTPException(status_code=403, detail="فشل التحقق من حماية CSRF.")
                 origin = request.headers.get("origin") or ""
-                if origin and not _is_allowed_origin(origin):
+                if origin and not _is_allowed_origin(origin, request):
                     raise HTTPException(status_code=403, detail="مصدر الطلب غير مصرح به.")
             payload = decode_access_token(cookie_tok)
     if not payload:
@@ -1609,14 +1614,7 @@ def _safe_media_ext(filename: str) -> str:
 
 
 def _is_trusted_blob_url(raw_url: str) -> bool:
-    try:
-        parsed = urlparse((raw_url or "").strip())
-        host = (parsed.hostname or "").lower()
-        return parsed.scheme == "https" and (
-            host == "blob.vercel-storage.com" or host.endswith(".blob.vercel-storage.com")
-        )
-    except Exception:
-        return False
+    return is_trusted_storage_url(raw_url)
 
 
 @app.post("/api/v1/jobs/upload")
@@ -2585,9 +2583,24 @@ def admin_audit_logs(limit: int = 80, _admin: dict = Depends(require_admin)):
     return {"logs": app_store.list_audit_logs(limit=limit)}
 
 
+def _detect_hosting_platform() -> str:
+    if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
+        return "vercel"
+    if os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_PROJECT_ID"):
+        return "railway"
+    if os.getenv("RENDER") or os.getenv("RENDER_SERVICE_ID"):
+        return "render"
+    if os.getenv("FLY_APP_NAME"):
+        return "fly.io"
+    if os.path.exists("/.dockerenv"):
+        return "docker"
+    return "local"
+
+
 @app.get("/api/v1/admin/security-posture")
 def admin_security_posture(admin_user: dict = Depends(require_admin)):
     """Read-only live security posture checklist (never exposes secret values)."""
+    st_info = get_storage_status()
     return {
         "posture": {
             "jwt_secret_env_configured": bool(os.getenv("JWT_SECRET", "").strip()),
@@ -2607,7 +2620,10 @@ def admin_security_posture(admin_user: dict = Depends(require_admin)):
             "google_play_configured": is_google_play_credentials_configured(),
             "apple_iap_configured": bool(os.getenv("APPLE_SHARED_SECRET", "").strip()),
             "release_sync_secret_configured": bool(os.getenv("RELEASE_SYNC_SECRET", "").strip()),
-            "blob_storage_configured": bool(os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()),
+            "blob_storage_configured": bool(st_info["vercel_blob_configured"] or st_info["s3_configured"]),
+            "storage_provider": st_info["provider"],
+            "s3_compatible_configured": st_info["s3_configured"],
+            "hosting_platform": _detect_hosting_platform(),
             "postgres_unified_db": app_store.is_postgres,
             "email_delivery": get_email_delivery_status(),
             "admin_count": app_store.count_admins(),

@@ -1338,6 +1338,66 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
                 json={"payments_frozen": False, "monetization_enabled": False, "google_play_enabled": False, "apple_iap_enabled": False},
             )
 
+    def test_13_multi_cloud_portability_s3_sigv4_same_origin_and_posture(self):
+        import storage
+
+        # 1. S3-compatible (R2 / AWS / MinIO) storage detection, SigV4 signing, and trusted host guard
+        s3_env = {
+            "STORAGE_PROVIDER": "s3",
+            "S3_ENDPOINT": "https://r2.cloudflarestorage.com",
+            "S3_BUCKET": "naqaa-audio",
+            "S3_REGION": "auto",
+            "S3_ACCESS_KEY_ID": "AKIA_TEST_KEY",
+            "S3_SECRET_ACCESS_KEY": "secret_test_key_value",
+            "S3_PUBLIC_BASE_URL": "https://cdn.naqaa-custom.example",
+            "BLOB_READ_WRITE_TOKEN": "",
+        }
+        with patch.dict(os.environ, s3_env):
+            st = storage.get_storage_status()
+            self.assertEqual(st["provider"], "s3")
+            self.assertTrue(st["s3_configured"])
+            self.assertTrue(storage.is_trusted_storage_url("https://cdn.naqaa-custom.example/audio.mp3"))
+            self.assertTrue(storage.is_trusted_storage_url("https://my.public.blob.vercel-storage.com/a.mp3"))
+            self.assertFalse(storage.is_trusted_storage_url("https://evil-untrusted.example/a.mp3"))
+
+            hdrs = storage._sign_s3_v4_headers(
+                "PUT",
+                "https://r2.cloudflarestorage.com/naqaa-audio/test.mp3",
+                storage._s3_config(),
+                b"ID3",
+                content_type="audio/mpeg",
+            )
+            self.assertTrue(hdrs["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=AKIA_TEST_KEY/"))
+            self.assertIn("x-amz-date", hdrs)
+
+        # 2. Custom-domain same-origin CSRF allowance (Railway / Render / Fly.io / VPS domain portability)
+        from fastapi.testclient import TestClient
+        import main as backend_main
+        from store import app_store
+
+        app_store.clear_auth_failures("login", f"testclient|{self.admin_email}")
+        app_store.clear_auth_failures("login", f"local|{self.admin_email}")
+        c_custom = TestClient(backend_main.app)
+        self.assertEqual(
+            c_custom.post("/api/v1/auth/login", json={"email": self.admin_email, "password": "StrongTestPassword!1"}).status_code,
+            200,
+        )
+        r_same_host = c_custom.patch(
+            "/api/v1/admin/config",
+            headers={
+                "Host": "naqaa.custom-cloud.example",
+                "Origin": "https://naqaa.custom-cloud.example",
+                "X-Naqaa-CSRF": "1",
+            },
+            json={"rate_limit_sec": 10},
+        )
+        self.assertEqual(r_same_host.status_code, 200, msg=r_same_host.text)
+
+        # 3. Security posture exposes active hosting_platform & storage_provider accurately
+        pos = c_custom.get("/api/v1/admin/security-posture").json()["posture"]
+        self.assertIn(pos["hosting_platform"], ("vercel", "railway", "render", "fly.io", "docker", "local"))
+        self.assertIn(pos["storage_provider"], ("vercel_blob", "s3", "local"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -65,7 +65,7 @@ export default function SecurityTab({ posture, logs, onReload }: Props) {
         { label: "جلسة الإدارة عبر HttpOnly Cookie + حماية CSRF", ok: Boolean(posture.httponly_cookie_csrf_guard), critical: true },
         { label: "المصادقة الثنائية (TOTP MFA) مفعّلة لحسابك", ok: Boolean(posture.admin_mfa_enabled), critical: false },
         { label: "قاعدة بيانات PostgreSQL موحّدة", ok: posture.postgres_unified_db, critical: false },
-        { label: "تخزين كائنات Vercel Blob", ok: posture.blob_storage_configured, critical: false },
+        { label: "تخزين كائنات Vercel Blob / S3-R2", ok: posture.blob_storage_configured, critical: false },
         { label: "سر مزامنة إصدارات GitHub (RELEASE_SYNC_SECRET)", ok: posture.release_sync_secret_configured, critical: false },
         { label: "توقيع بوابة الدفع (BILLING_WEBHOOK_SECRET)", ok: posture.billing_webhook_configured, critical: false },
         { label: "ربط Google Play Service Account", ok: Boolean(posture.google_play_configured), critical: false },
@@ -96,7 +96,18 @@ export default function SecurityTab({ posture, logs, onReload }: Props) {
           <div>
             <h2 className="text-base font-extrabold text-[#f7f4ec]">درع الأمان والمراقبة الحية</h2>
             <p className="text-xs text-[#9ac3b0]">
-              تقييم مباشر لإعدادات التحصين وسجل التدقيق الإداري غير القابل للتلاعب (دون تسجيل أي أسرار أو كلمات مرور).
+              تقييم مباشر لإعدادات التحصين وسجل التدقيق الإداري · الاستضافة الحالية:{" "}
+              <span className="font-mono text-[#f4df9b]">
+                {(posture?.hosting_platform || "vercel").toUpperCase()}
+              </span>{" "}
+              · قاعدة:{" "}
+              <span className="font-mono text-[#4ce0a8]">
+                {posture?.postgres_unified_db ? "PostgreSQL" : "SQLite"}
+              </span>{" "}
+              · التخزين:{" "}
+              <span className="font-mono text-sky-300">
+                {(posture?.storage_provider || "vercel_blob").toUpperCase()}
+              </span>
             </p>
           </div>
         </div>
