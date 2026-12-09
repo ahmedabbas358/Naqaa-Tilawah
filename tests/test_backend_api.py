@@ -1499,6 +1499,7 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
 
     def test_15_platform_controls_panic_lock_error_sanitization_and_formats(self):
         from errors import sanitize_public_error
+        from store import app_store
 
         # 1. Error sanitization blocks sensitive secrets, SQL errors, paths, and tokens
         self.assertNotIn("psycopg", sanitize_public_error("psycopg.OperationalError: password auth failed"))
