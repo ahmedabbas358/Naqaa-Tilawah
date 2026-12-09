@@ -8,12 +8,14 @@ export default function RemoteControlTab({
   config,
   announcements,
   emailDelivery,
+  telegramBotConfigured = false,
   onConfigSaved,
   onAnnouncementsChanged,
 }: {
   config: RemoteConfig;
   announcements: AnnouncementItem[];
   emailDelivery?: EmailDeliveryStatus | null;
+  telegramBotConfigured?: boolean;
   onConfigSaved: (cfg: RemoteConfig) => void;
   onAnnouncementsChanged: () => void;
 }) {
@@ -24,6 +26,7 @@ export default function RemoteControlTab({
   const [forceSyncMin, setForceSyncMin] = useState(false);
   const [savedBanner, setSavedBanner] = useState("");
   const [errorBanner, setErrorBanner] = useState("");
+  const [alsoBroadcastTg, setAlsoBroadcastTg] = useState(false);
 
   useEffect(() => {
     setDraft(config);
@@ -91,8 +94,18 @@ export default function RemoteControlTab({
     setErrorBanner("");
     try {
       await adminApi.createAnnouncement({ title: annTitle, body: annBody, level: annLevel });
+      let extraMsg = "";
+      if (alsoBroadcastTg) {
+        try {
+          const tgRes = await adminApi.sendTelegramBroadcast({ title: annTitle, body: annBody });
+          extraMsg = ` وإرسال البث لتيليجرام (نجح ${tgRes.sent} / فشل ${tgRes.failed}).`;
+        } catch (tgErr) {
+          setErrorBanner(tgErr instanceof Error ? tgErr.message : "تم نشر إعلان التطبيق لكن تعذر بث تيليجرام.");
+        }
+      }
       setAnnTitle("");
       setAnnBody("");
+      if (extraMsg) setSavedBanner(`تم نشر الإعلان داخل التطبيق${extraMsg}`);
       onAnnouncementsChanged();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "تعذر نشر الإعلان.");
@@ -108,10 +121,10 @@ export default function RemoteControlTab({
           <div>
             <h2 className="text-lg font-bold text-[#f6f3ea] flex items-center gap-2">
               <Smartphone className="w-5 h-5 text-[#d4af37]" />
-              التحكم الحي عن بُعد في تطبيق الموبايل
+              لوحة التحكم الموحدة (التطبيق وبوت تيليجرام)
             </h2>
             <p className="text-xs text-[#8fb8a4] mt-1">
-              أي تعديل هنا يُطبّق مباشرة على التطبيق عند المستخدمين دون الحاجة لتحديث المتاجر.
+              مصدر تحكم واحد للتطبيق وبوت تيليجرام دون تكرار اللوحات، مع مراعاة الفروق التقنية لكل منصة.
             </p>
           </div>
           <button
@@ -422,14 +435,89 @@ export default function RemoteControlTab({
             </div>
           </div>
         </div>
+
+        {/* Telegram Bot Companion Differences Panel */}
+        <div className="rounded-xl bg-[#072017] p-4 border border-sky-400/25 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-bold text-[#f6f3ea]">
+                إعدادات بوت تيليجرام المرافق (مراعاة الفروقات عن التطبيق)
+              </div>
+              <div className="text-[11px] text-[#8fb8a4] mt-0.5">
+                التطبيق يرفع حتى {draft.max_upload_mb} MB ويسحب يوتيوب محلياً، بينما البوت مقيد بحدود تيليجرام (20 MB تنزيل / 50 MB رفع).
+              </div>
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-[#e6f0eb]">
+              <span>تفعيل البوت</span>
+              <input
+                type="checkbox"
+                checked={draft.bot_enabled !== false}
+                onChange={(e) => setDraft({ ...draft, bot_enabled: e.target.checked })}
+                className="w-4 h-4 accent-[#1ca675]"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div className="md:col-span-1">
+              <label className="block text-[#8fb8a4] mb-1">التزامن الأقصى للبوت (مهام متوازية)</label>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={draft.bot_max_concurrent ?? 3}
+                onChange={(e) => setDraft({ ...draft, bot_max_concurrent: Number(e.target.value) })}
+                className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
+              />
+            </div>
+            <div className="md:col-span-1">
+              <label className="block text-[#8fb8a4] mb-1">تدريب ML تلقائي كل (N تقييمات)</label>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={draft.bot_auto_retrain_every ?? 5}
+                onChange={(e) => setDraft({ ...draft, bot_auto_retrain_every: Number(e.target.value) })}
+                className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
+              />
+            </div>
+            <div className="md:col-span-1">
+              <label className="block text-[#8fb8a4] mb-1">حالة البث المباشر لتيليجرام</label>
+              <div className="rounded-lg bg-[#051811] border border-[#1ca675]/20 px-3 py-1.5 text-[#9ec4b2]">
+                {telegramBotConfigured ? "متصل (TELEGRAM_BOT_TOKEN ✓)" : "أضف TELEGRAM_BOT_TOKEN للبث من هنا"}
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs text-[#8fb8a4] mb-1">رسالة توقف البوت المستقل (عند تعطيل البوت فقط)</label>
+            <input
+              value={draft.bot_maintenance_msg || ""}
+              onChange={(e) => setDraft({ ...draft, bot_maintenance_msg: e.target.value })}
+              placeholder="رسالة تظهر لمستخدمي البوت عند إيقافه دون التأثير على تطبيق الهاتف..."
+              className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-xs text-[#f6f3ea]"
+            />
+          </div>
+        </div>
       </div>
 
       {/* Announcements Broadcast Panel */}
       <div className="card-glass rounded-2xl p-6 space-y-4">
-        <h3 className="text-base font-bold text-[#f6f3ea] flex items-center gap-2">
-          <Megaphone className="w-5 h-5 text-[#1ca675]" />
-          إشعارات وإعلانات التطبيق الحية
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="text-base font-bold text-[#f6f3ea] flex items-center gap-2">
+            <Megaphone className="w-5 h-5 text-[#1ca675]" />
+            إشعارات التطبيق وإذاعة تيليجرام الموحدة
+          </h3>
+          <label className="flex items-center gap-2 text-xs text-[#9ec4b2] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={alsoBroadcastTg}
+              onChange={(e) => setAlsoBroadcastTg(e.target.checked)}
+              className="w-4 h-4 accent-[#d4af37]"
+            />
+            بث رسالة الإعلان مباشرة عبر بوت تيليجرام أيضاً
+          </label>
+        </div>
         <form onSubmit={publishAnnouncement} className="grid grid-cols-1 md:grid-cols-4 gap-3">
           <input
             value={annTitle}

@@ -35,6 +35,7 @@ export default function AdminDashboardPage() {
   const [overview, setOverview] = useState<OverviewStats | null>(null);
   const [config, setConfig] = useState<RemoteConfig | null>(null);
   const [emailDelivery, setEmailDelivery] = useState<EmailDeliveryStatus | null>(null);
+  const [telegramBotConfigured, setTelegramBotConfigured] = useState(false);
   const [ml, setMl] = useState<Record<string, unknown>>({});
   const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([]);
   const [users, setUsers] = useState<AdminUser[]>([]);
@@ -55,6 +56,7 @@ export default function AdminDashboardPage() {
     setOverview(ov.overview);
     setConfig(ov.config);
     setEmailDelivery(ov.email_delivery || null);
+    setTelegramBotConfigured(Boolean(ov.telegram_bot_configured));
     setMl(ov.ml);
     setAnnouncements(anns.announcements);
     setUsers(us.users);
@@ -124,8 +126,8 @@ export default function AdminDashboardPage() {
 
   const navItems: Array<{ id: TabId; label: string; icon: typeof LayoutDashboard }> = [
     { id: "overview", label: "نظرة عامة", icon: LayoutDashboard },
-    { id: "remote", label: "التحكم بالتطبيق", icon: Sliders },
-    { id: "users", label: "الأجهزة والإدارة", icon: Users },
+    { id: "remote", label: "التحكم الموحّد", icon: Sliders },
+    { id: "users", label: "المستخدمون والأجهزة", icon: Users },
     { id: "licenses", label: "تراخيص برو", icon: KeyRound },
     { id: "jobs", label: "المعالجات", icon: ListMusic },
     { id: "ml", label: "التعلم الآلي", icon: Brain },
@@ -228,6 +230,7 @@ export default function AdminDashboardPage() {
             config={config}
             announcements={announcements}
             emailDelivery={emailDelivery}
+            telegramBotConfigured={telegramBotConfigured}
             onConfigSaved={(c) => setConfig(c)}
             onAnnouncementsChanged={loadAll}
           />

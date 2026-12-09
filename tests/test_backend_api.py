@@ -653,6 +653,57 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
                 json={"monetization_enabled": False, "free_daily_quota": 5},
             )
 
+    def test_08_unified_telegram_users_config_and_broadcast(self):
+        adm_h = {"Authorization": f"Bearer {self.__class__.admin_token}"}
+        from store import app_store
+
+        # Seed a Telegram bot user in the unified app_users table
+        now = time.time()
+        app_store._exec(
+            """
+            INSERT OR REPLACE INTO app_users
+            (user_id, telegram_id, telegram_username, platform, display_name, role, settings_json, created_at, last_seen)
+            VALUES ('tg_990011', '990011', 'qari_tg', 'telegram', 'قارئ تيليجرام', 'user', '{}', ?, ?)
+            """,
+            (now, now),
+        )
+
+        r_tg = self.client.get("/api/v1/admin/users?filter_type=telegram", headers=adm_h)
+        self.assertEqual(r_tg.status_code, 200, msg=r_tg.text)
+        tg_users = r_tg.json()["users"]
+        self.assertTrue(any(u["user_id"] == "tg_990011" and u["platform"] == "telegram" for u in tg_users))
+
+        # Admin toggles independent bot settings via unified config API
+        r_bot_cfg = self.client.patch(
+            "/api/v1/admin/config",
+            headers=adm_h,
+            json={"bot_enabled": False, "bot_max_concurrent": 4},
+        )
+        self.assertEqual(r_bot_cfg.status_code, 200)
+        self.assertFalse(r_bot_cfg.json()["config"]["bot_enabled"])
+        self.assertEqual(r_bot_cfg.json()["config"]["bot_max_concurrent"], 4)
+
+        # Broadcast to Telegram directly from the unified web control panel
+        class _FakeResp:
+            status_code = 200
+            @staticmethod
+            def json():
+                return {"ok": True}
+
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123456:fake-test-token"}), \
+             patch("main.requests.post", return_value=_FakeResp()) as m_post:
+            r_bcast = self.client.post(
+                "/api/v1/admin/telegram/broadcast",
+                headers=adm_h,
+                json={"title": "إشعار موحد", "body": "تم تحديث النظام"},
+            )
+        self.assertEqual(r_bcast.status_code, 200, msg=r_bcast.text)
+        self.assertGreaterEqual(r_bcast.json()["sent"], 1)
+        m_post.assert_called()
+
+        # Restore bot_enabled
+        self.client.patch("/api/v1/admin/config", headers=adm_h, json={"bot_enabled": True, "bot_max_concurrent": 3})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

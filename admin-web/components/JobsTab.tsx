@@ -12,6 +12,16 @@ const STATUS_STYLE: Record<string, string> = {
   canceled: "bg-zinc-500/20 text-zinc-300 border border-zinc-400/25",
 };
 
+const SOURCE_LABELS: Record<string, string> = {
+  youtube_local: "يوتيوب محلي (تطبيق)",
+  youtube: "يوتيوب (خادم)",
+  url: "رابط مباشر (تطبيق)",
+  file: "ملف صوتي (تطبيق)",
+  telegram_file: "بوت تيليجرام (ملف)",
+  telegram_youtube: "بوت تيليجرام (يوتيوب)",
+  telegram_url: "بوت تيليجرام (رابط)",
+};
+
 interface JobSegment {
   rakah?: number;
   surah?: string;
@@ -116,7 +126,9 @@ export default function JobsTab({
                     </td>
                     <td className="p-3.5 text-xs text-[#b5d6c6]">
                       <div>{j.mode}</div>
-                      <div className="text-[11px] text-[#8cb6a3]">{j.source_type}</div>
+                      <div className="text-[11px] text-[#8cb6a3]">
+                        {SOURCE_LABELS[j.source_type] || j.source_type}
+                      </div>
                     </td>
                     <td className="p-3.5 text-xs">
                       <div className="font-bold text-[#f4df9b] tabular-nums">{j.rakahs_detected} ركعة</div>

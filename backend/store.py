@@ -47,6 +47,10 @@ DEFAULT_REMOTE_CONFIG = {
     "pro_price_lifetime_label": "$34.99 / مدى الحياة",
     "pro_checkout_url": "",
     "pro_contact_url": "",
+    "bot_enabled": True,
+    "bot_maintenance_msg": "🤖 بوت تيليجرام في صيانة مجدولة قصيرة؛ يمكنك استخدام تطبيق نقاء التلاوة أو المحاولة لاحقاً.",
+    "bot_max_concurrent": 3,
+    "bot_auto_retrain_every": 5,
     "guest_enabled": True,
     "user_accounts_enabled": False,
     "email_verification_required": True,
@@ -136,6 +140,7 @@ class AppControlStore:
         return self._run_with_retry(_do)
 
     def _init_schema(self):
+        exp_id_col = "SERIAL PRIMARY KEY" if self.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
         ddl_statements = [
             """
             CREATE TABLE IF NOT EXISTS app_users (
@@ -146,6 +151,9 @@ class AppControlStore:
                 password_hash TEXT DEFAULT '',
                 device_id TEXT UNIQUE DEFAULT NULL,
                 device_secret_hash TEXT DEFAULT '',
+                telegram_id TEXT UNIQUE DEFAULT NULL,
+                telegram_username TEXT DEFAULT '',
+                platform TEXT DEFAULT 'app',
                 display_name TEXT DEFAULT '',
                 role TEXT DEFAULT 'user',
                 is_banned INTEGER DEFAULT 0,
@@ -237,6 +245,19 @@ class AppControlStore:
                 created_at DOUBLE PRECISION NOT NULL
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS ml_experiences (
+                id {exp_id_col},
+                task TEXT NOT NULL,
+                label INTEGER NOT NULL,
+                features_json TEXT NOT NULL,
+                source TEXT DEFAULT 'user_feedback',
+                weight DOUBLE PRECISION DEFAULT 1.0,
+                job_id TEXT DEFAULT '',
+                created_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_ml_task ON ml_experiences(task)",
             "CREATE INDEX IF NOT EXISTS idx_app_jobs_user ON app_jobs(user_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_app_jobs_created ON app_jobs(created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_email_verif_lookup ON app_email_verifications(email, purpose, created_at DESC)",
@@ -252,7 +273,11 @@ class AppControlStore:
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS device_id TEXT DEFAULT NULL")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS device_secret_hash TEXT DEFAULT ''")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS vip_expires_at DOUBLE PRECISION DEFAULT NULL")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS telegram_id TEXT DEFAULT NULL")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS telegram_username TEXT DEFAULT ''")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS platform TEXT DEFAULT 'app'")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_device_id ON app_users(device_id)")
+            self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_telegram_id ON app_users(telegram_id)")
         else:
             cols = {r["name"] for r in self._fetchall("PRAGMA table_info(app_users)")}
             if "email_verified" not in cols:
@@ -265,7 +290,14 @@ class AppControlStore:
                 self._exec("ALTER TABLE app_users ADD COLUMN device_secret_hash TEXT DEFAULT ''")
             if "vip_expires_at" not in cols:
                 self._exec("ALTER TABLE app_users ADD COLUMN vip_expires_at DOUBLE PRECISION DEFAULT NULL")
+            if "telegram_id" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN telegram_id TEXT DEFAULT NULL")
+            if "telegram_username" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN telegram_username TEXT DEFAULT ''")
+            if "platform" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN platform TEXT DEFAULT 'app'")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_device_id ON app_users(device_id)")
+            self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_telegram_id ON app_users(telegram_id)")
 
     def _seed_defaults(self):
         if not os.getenv("JWT_SECRET", "").strip():
@@ -357,6 +389,14 @@ class AppControlStore:
             d["vip_expires_at"] = None
             role = "device"
         d["is_pro"] = bool(role == "admin" or (role == "vip" and (d.get("vip_expires_at") is None or float(d["vip_expires_at"]) > time.time())))
+        uid_str = str(d.get("user_id", ""))
+        if not d.get("platform"):
+            if uid_str.startswith("tg_") or d.get("telegram_id"):
+                d["platform"] = "telegram"
+            elif role == "admin":
+                d["platform"] = "admin"
+            else:
+                d["platform"] = "app"
         return d
 
     @staticmethod
@@ -701,6 +741,19 @@ class AppControlStore:
             )
         return self.get_user(user_id), ""
 
+    def list_telegram_active_ids(self) -> list:
+        rows = self._fetchall(
+            "SELECT telegram_id, user_id FROM app_users WHERE is_banned=0 AND (platform='telegram' OR user_id LIKE 'tg_%' OR (telegram_id IS NOT NULL AND telegram_id!=''))"
+        )
+        out = []
+        for r in rows:
+            raw = str(r.get("telegram_id") or "").strip()
+            if not raw and str(r.get("user_id", "")).startswith("tg_"):
+                raw = str(r["user_id"])[3:]
+            if raw.lstrip("-").isdigit():
+                out.append(int(raw))
+        return out
+
     def list_users(self, search: str = "", filter_type: str = "all",
                    limit: int = 50, offset: int = 0) -> tuple:
         clauses = []
@@ -709,13 +762,17 @@ class AppControlStore:
             clauses.append("is_banned=1")
         elif filter_type == "guest":
             clauses.append("role IN ('guest', 'device')")
+        elif filter_type == "app":
+            clauses.append("(platform='app' OR (device_id IS NOT NULL AND user_id NOT LIKE 'tg_%'))")
+        elif filter_type == "telegram":
+            clauses.append("(platform='telegram' OR user_id LIKE 'tg_%' OR (telegram_id IS NOT NULL AND telegram_id!=''))")
         elif filter_type in ("vip", "admin", "user", "device"):
             clauses.append("role=?")
             params.append(filter_type)
         if search.strip():
             q = f"%{search.strip()}%"
-            clauses.append("(display_name LIKE ? OR email LIKE ? OR user_id LIKE ?)")
-            params.extend([q, q, q])
+            clauses.append("(display_name LIKE ? OR email LIKE ? OR user_id LIKE ? OR telegram_username LIKE ? OR telegram_id LIKE ?)")
+            params.extend([q, q, q, q, q])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         total_row = self._fetchone(f"SELECT COUNT(*) AS c FROM app_users {where}", tuple(params))
         rows = self._fetchall(
@@ -918,11 +975,14 @@ class AppControlStore:
         u_24h = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE last_seen>=?", (day_ago,))["c"])
         u_vip = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE role='vip'")["c"])
         u_banned = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE is_banned=1")["c"])
+        u_telegram = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE platform='telegram' OR user_id LIKE 'tg_%'")["c"])
+        u_app = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE (platform='app' OR device_id IS NOT NULL) AND user_id NOT LIKE 'tg_%' AND role!='admin'")["c"])
 
         j_total = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs")["c"])
         j_ok = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE status='completed'")["c"])
         j_fail = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE status='failed'")["c"])
         j_active = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE status IN ('queued','processing')")["c"])
+        j_tg = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE source_type LIKE 'telegram%' OR user_id LIKE 'tg_%'")["c"])
         dur_row = self._fetchone("SELECT COALESCE(SUM(duration_sec), 0.0) AS s FROM app_jobs WHERE status='completed'")
         pur_row = self._fetchone("SELECT COALESCE(AVG(purity_score), 0.0) AS p FROM app_jobs WHERE status='completed' AND purity_score>0")
 
@@ -935,10 +995,13 @@ class AppControlStore:
             "users_24h": u_24h,
             "users_vip": u_vip,
             "users_banned": u_banned,
+            "users_app": u_app,
+            "users_telegram": u_telegram,
             "jobs_total": j_total,
             "jobs_completed": j_ok,
             "jobs_failed": j_fail,
             "jobs_active": j_active,
+            "jobs_telegram": j_tg,
             "total_audio_min": round(float(dur_row["s"] if dur_row else 0.0) / 60.0, 1),
             "avg_purity": round(float(pur_row["p"] if pur_row else 0.0), 1),
             "modes": modes,

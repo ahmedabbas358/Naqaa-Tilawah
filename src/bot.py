@@ -41,6 +41,7 @@ from admin_panel import (
 )
 from config import (
     ADMIN_IDS,
+    ADMIN_PANEL_URL,
     DOWNLOADS_DIR,
     OUTPUT_DIR,
     TELEGRAM_BOT_TOKEN,
@@ -81,20 +82,38 @@ def _check_access(user_rec: dict) -> tuple:
     """Return (allowed, error_message)."""
     uid = user_rec["user_id"]
     if user_rec.get("is_banned"):
-        return False, "🚫 عذراً، حسابك موقوف عن استخدام البوت."
+        return False, "🚫 عذراً، حسابك موقوف عن استخدام المنصة."
 
     user_is_admin = is_admin(uid)
-    if db.get_config("maintenance_mode", False) and not (user_is_admin or user_rec.get("role") == "vip"):
-        msg = db.get_config(
+    is_pro = user_is_admin or bool(user_rec.get("is_pro")) or user_rec.get("role") == "vip"
+    cfg = db.get_all_config()
+
+    if cfg.get("maintenance_mode", False) and not is_pro:
+        msg = cfg.get(
             "maintenance_msg",
-            "🛠️ البوت في وضع الصيانة المؤقتة. حاول لاحقاً.",
+            "🛠️ المنصة في وضع الصيانة المؤقتة. حاول لاحقاً.",
         )
         return False, str(msg)
 
+    if not cfg.get("bot_enabled", True) and not user_is_admin:
+        msg = cfg.get(
+            "bot_maintenance_msg",
+            "🤖 بوت تيليجرام متوقف مؤقتاً للصيانة؛ يمكنك استخدام تطبيق نقاء التلاوة أو المحاولة لاحقاً.",
+        )
+        return False, str(msg)
+
+    monetized = bool(cfg.get("monetization_enabled", False))
     quota = user_rec.get("daily_quota")
-    if quota is not None and not user_is_admin:
+    if quota is None and monetized and not is_pro:
+        quota = int(cfg.get("free_daily_quota", 5))
+    if quota is not None and not is_pro:
         used = db.count_user_jobs_today(uid)
         if used >= int(quota):
+            if monetized:
+                return False, (
+                    f"⏳ استنفدت الحصة المجانية اليومية ({quota} تلاوات).\n"
+                    "💎 لتفعيل باقة نقاء برو VIP أرسل: /vip NQ-PRO-XXXX"
+                )
             return False, f"⏳ بلغت الحد اليومي المسموح لك ({quota} عملية يومياً)."
 
     return True, ""
@@ -106,7 +125,7 @@ def _ok_rate(user_rec: dict) -> tuple:
         return True, 0
     if user_rec.get("custom_rate_sec") is not None:
         rate_sec = int(user_rec["custom_rate_sec"])
-    elif user_rec.get("role") == "vip":
+    elif user_rec.get("is_pro") or user_rec.get("role") == "vip":
         rate_sec = 0
     else:
         rate_sec = int(db.get_config("rate_limit_sec", 15))
@@ -223,11 +242,37 @@ async def cmd_start(u: Update, c: ContextTypes.DEFAULT_TYPE):
         await u.message.reply_text(msg)
         return
     markup = (
-        InlineKeyboardMarkup([[InlineKeyboardButton("🛡️ لوحة الإدارة الداخلية", callback_data="adm:home")]])
+        InlineKeyboardMarkup([
+            [InlineKeyboardButton("🌐 لوحة الإدارة الموحدة", url=ADMIN_PANEL_URL)],
+            [InlineKeyboardButton("📊 ملخص حالة البوت", callback_data="adm:home")],
+        ])
         if is_admin(u.effective_user.id)
         else None
     )
-    await u.message.reply_text(WELCOME, parse_mode="HTML", reply_markup=markup)
+    await u.message.reply_text(WELCOME, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+
+
+async def cmd_vip(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    """Redeem a unified NQ-PRO-... license key inside Telegram."""
+    _sync_user(u)
+    key = " ".join(c.args).strip() if c.args else ""
+    if not key:
+        await u.message.reply_text(
+            "💎 <b>تفعيل باقة نقاء برو VIP</b>\n\n"
+            "أرسل الأمر متبوعاً برمز الترخيص الموحّد:\n"
+            "<code>/vip NQ-PRO-XXXX-XXXX-XXXX</code>",
+            parse_mode="HTML",
+        )
+        return
+    updated, err = db.redeem_license_key(key, u.effective_user.id)
+    if not updated:
+        await u.message.reply_text(f"❌ {html.escape(err)}")
+        return
+    await u.message.reply_text(
+        "✅ <b>تم تفعيل باقة نقاء برو VIP على حسابك بنجاح!</b>\n"
+        "استمتع بجودة الاستوديو 320 kbps والذكاء الهجين والمعالجات المفتوحة.",
+        parse_mode="HTML",
+    )
 
 
 async def cmd_help(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -393,7 +438,19 @@ async def on_cb(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return
 
     if d.startswith("q:"):
-        user_settings.set(uid, "quality", d[2:])
+        chosen_q = d[2:]
+        monetized = bool(db.get_config("monetization_enabled", False))
+        is_pro = is_admin(uid) or bool(user_rec.get("is_pro")) or user_rec.get("role") == "vip"
+        if chosen_q == "high" and monetized and not is_pro:
+            await q.edit_message_text(
+                "💎 <b>جودة الاستوديو 320 kbps مخصصة لمشتركي نقاء برو VIP.</b>\n"
+                "يمكنك استخدام 192 kbps مجاناً، أو التفعيل عبر:\n"
+                "<code>/vip NQ-PRO-XXXX-XXXX-XXXX</code>",
+                parse_mode="HTML",
+                reply_markup=kb_quality(),
+            )
+            return
+        user_settings.set(uid, "quality", chosen_q)
         s = user_settings.get(uid)
         await q.edit_message_text(
             "⚙️ <b>الإعدادات</b>\n━━━━━━━━━━━━",
@@ -594,8 +651,18 @@ async def _process(query, ctx, filepath, mode, uid, title,
         "clean": "🔇 تنظيف الصوت",
     }
     chat_id = query.message.chat_id
-    settings = user_settings.get(uid)
-    max_conc = int(db.get_config("max_concurrent", 3))
+    settings = dict(user_settings.get(uid))
+    cfg = db.get_all_config()
+    u_rec = db.get_user(uid) or {}
+    is_pro = is_admin(uid) or bool(u_rec.get("is_pro")) or u_rec.get("role") == "vip"
+    monetized = bool(cfg.get("monetization_enabled", False))
+    if monetized and not is_pro:
+        if settings.get("quality") == "high":
+            settings["quality"] = "medium"
+        settings["allow_ai"] = False
+    else:
+        settings["allow_ai"] = bool(cfg.get("allow_ai", True))
+    max_conc = int(cfg.get("bot_max_concurrent", cfg.get("max_concurrent", 3)))
 
     if _jobs >= max_conc:
         await query.edit_message_text(
@@ -844,6 +911,7 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("settings", cmd_settings))
+    app.add_handler(CommandHandler("vip", cmd_vip))
     app.add_handler(CommandHandler("admin", cmd_admin_route))
     app.add_handler(CallbackQueryHandler(on_cb))
     app.add_handler(

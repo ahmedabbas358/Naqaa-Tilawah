@@ -10,6 +10,7 @@ Powers:
 from contextlib import asynccontextmanager
 import hashlib
 import hmac
+import html
 import os
 import shutil
 import sys
@@ -374,6 +375,15 @@ class AnnouncementIn(BaseModel):
 
 class AnnouncementToggleIn(BaseModel):
     active: bool
+
+
+class TelegramBroadcastIn(BaseModel):
+    title: str = Field(default="إشعار من الإدارة", max_length=100)
+    body: str = Field(min_length=2, max_length=2000)
+
+
+class TelegramDmIn(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
 
 
 # ═══════════════════════════════════════
@@ -1054,6 +1064,7 @@ def admin_overview(_admin: dict = Depends(require_admin)):
         "ml": ml_engine.get_summary(),
         "config": app_store.get_all_config(),
         "email_delivery": get_email_delivery_status(),
+        "telegram_bot_configured": bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip()),
     }
 
 
@@ -1111,6 +1122,67 @@ def admin_toggle_announcement(ann_id: str, body: AnnouncementToggleIn, _admin: d
 @app.delete("/api/v1/admin/announcements/{ann_id}")
 def admin_delete_announcement(ann_id: str, _admin: dict = Depends(require_admin)):
     app_store.delete_announcement(ann_id)
+    return {"ok": True}
+
+
+def _send_telegram_bot_message(chat_id: int, html_text: str) -> tuple[bool, str]:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        return False, "لم يتم ضبط TELEGRAM_BOT_TOKEN في متغيرات البيئة."
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": int(chat_id), "text": html_text, "parse_mode": "HTML"},
+            timeout=6,
+        )
+        if resp.status_code == 200 and resp.json().get("ok"):
+            return True, ""
+        return False, f"Telegram API HTTP {resp.status_code}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+@app.post("/api/v1/admin/telegram/broadcast")
+def admin_telegram_broadcast(body: TelegramBroadcastIn, _admin: dict = Depends(require_admin)):
+    if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
+        raise HTTPException(
+            status_code=503,
+            detail="لإرسال إذاعة تيليجرام من اللوحة الموحدة، أضف TELEGRAM_BOT_TOKEN في إعدادات بيئة Vercel.",
+        )
+    tg_ids = app_store.list_telegram_active_ids()
+    msg_html = f"📢 <b>{html.escape(body.title.strip())}</b>\n\n{html.escape(body.body.strip())}"
+    sent = 0
+    failed = 0
+    for cid in tg_ids:
+        ok, _ = _send_telegram_bot_message(cid, msg_html)
+        if ok:
+            sent += 1
+        else:
+            failed += 1
+    return {"ok": True, "total": len(tg_ids), "sent": sent, "failed": failed}
+
+
+@app.post("/api/v1/admin/telegram/dm/{user_id}")
+def admin_telegram_dm(user_id: str, body: TelegramDmIn, _admin: dict = Depends(require_admin)):
+    if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
+        raise HTTPException(
+            status_code=503,
+            detail="لم يتم ضبط TELEGRAM_BOT_TOKEN في متغيرات البيئة.",
+        )
+    user = app_store.get_user(user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="المستخدم غير موجود.")
+    raw_tg = str(user.get("telegram_id") or "").strip()
+    if not raw_tg and str(user_id).startswith("tg_"):
+        raw_tg = str(user_id)[3:]
+    if not raw_tg.lstrip("-").isdigit():
+        raise HTTPException(status_code=400, detail="هذا الحساب ليس مستخدم بوت تيليجرام.")
+    ok, err = _send_telegram_bot_message(
+        int(raw_tg),
+        f"📩 <b>رسالة من إدارة نقاء التلاوة:</b>\n\n{html.escape(body.message.strip())}",
+    )
+    if not ok:
+        raise HTTPException(status_code=502, detail=err or "تعذر إرسال الرسالة عبر تيليجرام.")
     return {"ok": True}
 
 

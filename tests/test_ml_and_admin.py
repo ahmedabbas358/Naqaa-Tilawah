@@ -81,6 +81,39 @@ class TestAdminAndDatabase(unittest.TestCase):
         db.set_config("maintenance_mode", False)
         self.assertFalse(db.get_config("maintenance_mode"))
 
+    def test_owner_admin_redirects_to_unified_web_portal(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+        from config import ADMIN_PANEL_URL
+
+        upd = MagicMock()
+        upd.effective_user.id = 1339627053
+        upd.message.reply_text = AsyncMock()
+        ctx = MagicMock()
+        ctx.user_data = {}
+        asyncio.run(cmd_admin(upd, ctx))
+
+        upd.message.reply_text.assert_awaited_once()
+        args, kwargs = upd.message.reply_text.await_args
+        self.assertIn("بوابة الإدارة الموحدة", args[0])
+        markup = kwargs["reply_markup"]
+        urls = [btn.url for row in markup.inline_keyboard for btn in row if btn.url]
+        self.assertIn(ADMIN_PANEL_URL, urls)
+
+    def test_telegram_user_redeems_unified_pro_license(self):
+        db.upsert_user(777888, username="pro_qari", first_name="Salim")
+        db._exec(
+            """
+            INSERT INTO license_keys (key_code, plan_name, duration_days, max_devices, redeemed_count, redeemed_users_json, note, active, created_at)
+            VALUES ('NQ-PRO-TEST-BOT1', 'Pro', 30, 2, 0, '[]', 'bot test', 1, 1000.0)
+            """
+        )
+        updated, err = db.redeem_license_key("nq-pro-test-bot1", 777888)
+        self.assertEqual(err, "")
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated["role"], "vip")
+        self.assertTrue(updated["is_pro"])
+
 
 class TestMLEngineAndTraining(unittest.TestCase):
     def test_mlp_fits_nonlinear_boundary(self):

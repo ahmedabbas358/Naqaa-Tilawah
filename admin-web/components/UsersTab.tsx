@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Ban, CheckCircle, Crown, PlusCircle, Search, Shield, Sliders } from "lucide-react";
+import { Ban, CheckCircle, Crown, MessageSquare, PlusCircle, Search, Shield, Sliders } from "lucide-react";
 import { adminApi, AdminUser } from "@/lib/api";
 
 const ROLE_LABELS: Record<string, string> = {
@@ -35,6 +35,8 @@ export default function UsersTab({
   const [newAdminName, setNewAdminName] = useState("");
   const [newAdminEmail, setNewAdminEmail] = useState("");
   const [newAdminPass, setNewAdminPass] = useState("");
+  const [dmTarget, setDmTarget] = useState<AdminUser | null>(null);
+  const [dmMessage, setDmMessage] = useState("");
 
   async function patchUser(userId: string, body: Record<string, unknown>) {
     setBusy(true);
@@ -64,7 +66,8 @@ export default function UsersTab({
         <div className="flex flex-wrap gap-2">
           {[
             { id: "all", label: "الكل" },
-            { id: "guest", label: "الأجهزة" },
+            { id: "app", label: "التطبيق" },
+            { id: "telegram", label: "بوت تيليجرام" },
             { id: "vip", label: "VIP" },
             { id: "admin", label: "الإدارة" },
             { id: "banned", label: "المحظورون" },
@@ -117,9 +120,20 @@ export default function UsersTab({
             {users.map((u) => (
               <tr key={u.user_id} className="hover:bg-[#103629]/35">
                 <td className="p-3.5">
-                  <div className="font-bold text-[#f6f3ea]">{u.display_name}</div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-[#f6f3ea]">{u.display_name}</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                        u.platform === "telegram" || u.user_id.startsWith("tg_")
+                          ? "bg-sky-500/20 text-sky-300"
+                          : "bg-emerald-500/15 text-[#9ec4b2]"
+                      }`}
+                    >
+                      {u.platform === "telegram" || u.user_id.startsWith("tg_") ? "تيليجرام" : u.role === "admin" ? "إدارة" : "تطبيق"}
+                    </span>
+                  </div>
                   <div className="text-[11px] text-[#7da793] flex items-center gap-1.5" dir="ltr">
-                    <span>{u.email || u.user_id}</span>
+                    <span>{u.email || (u.telegram_username ? `@${u.telegram_username} · ${u.user_id}` : u.user_id)}</span>
                     {u.email && (
                       <span
                         className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
@@ -200,6 +214,19 @@ export default function UsersTab({
                       {u.is_banned ? <CheckCircle className="w-3 h-3" /> : <Ban className="w-3 h-3" />}
                       {u.is_banned ? "فك الحظر" : "حظر"}
                     </button>
+                    {(u.platform === "telegram" || u.user_id.startsWith("tg_")) && (
+                      <button
+                        disabled={busy}
+                        onClick={() => {
+                          setDmTarget(u);
+                          setDmMessage("");
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-sky-500/20 text-sky-300 hover:bg-sky-500/30 inline-flex items-center gap-1"
+                      >
+                        <MessageSquare className="w-3 h-3" />
+                        مراسلة
+                      </button>
+                    )}
                   </div>
                 </td>
               </tr>
@@ -362,6 +389,55 @@ export default function UsersTab({
                 className="px-4 py-2 rounded-xl bg-[#1ca675] text-xs font-bold text-white disabled:opacity-50"
               >
                 {busy ? "جاري الإنشاء..." : "إنشاء المدير"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {dmTarget && (
+        <div className="fixed inset-0 bg-black/65 flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!dmMessage.trim()) return;
+              setBusy(true);
+              setErrorMsg("");
+              try {
+                await adminApi.sendTelegramDm(dmTarget.user_id, dmMessage);
+                setDmTarget(null);
+                setDmMessage("");
+              } catch (err) {
+                setErrorMsg(err instanceof Error ? err.message : "تعذر إرسال الرسالة.");
+              } finally {
+                setBusy(false);
+              }
+            }}
+            className="card-glass gold-border rounded-2xl max-w-md w-full p-6 space-y-4"
+          >
+            <h3 className="text-base font-bold text-[#f6f3ea]">مراسلة مستخدم تيليجرام: {dmTarget.display_name}</h3>
+            <textarea
+              required
+              rows={3}
+              value={dmMessage}
+              onChange={(e) => setDmMessage(e.target.value)}
+              placeholder="اكتب نص الرسالة المرسلة من البوت..."
+              className="w-full rounded-xl bg-[#072017] border border-[#1ca675]/30 p-3 text-xs text-[#f6f3ea]"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDmTarget(null)}
+                className="px-4 py-2 rounded-xl bg-[#072017] text-xs text-[#9ec4b2]"
+              >
+                إلغاء
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-2 rounded-xl bg-[#1ca675] text-xs font-bold text-white disabled:opacity-50"
+              >
+                {busy ? "جاري الإرسال..." : "إرسال عبر البوت"}
               </button>
             </div>
           </form>

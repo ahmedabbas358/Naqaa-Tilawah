@@ -5,6 +5,7 @@ load_dotenv()
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+ADMIN_PANEL_URL = os.getenv("ADMIN_PANEL_URL", "https://naqaa-tilawah.vercel.app").rstrip("/")
 
 # Default owner/admin Telegram ID + optional comma-separated ADMIN_IDS env var
 _DEFAULT_ADMINS = {1339627053}
@@ -19,7 +20,8 @@ DOWNLOADS_DIR = os.getenv("DOWNLOADS_DIR", "downloads")
 OUTPUT_DIR = os.getenv("OUTPUT_DIR", "output")
 SETTINGS_DIR = os.getenv("SETTINGS_DIR", "user_data")
 MODELS_DIR = os.getenv("MODELS_DIR", "models")
-DB_PATH = os.getenv("DB_PATH", os.path.join(SETTINGS_DIR, "bot_data.db"))
+_UNIFIED_LOCAL_DB = os.path.join(SETTINGS_DIR, "app_backend.db")
+DB_PATH = os.getenv("DB_PATH") or os.getenv("BACKEND_DB_PATH") or _UNIFIED_LOCAL_DB
 ML_WEIGHTS_PATH = os.getenv("ML_WEIGHTS_PATH", os.path.join(MODELS_DIR, "prayer_ml_weights.json"))
 
 MAX_FILE_SIZE_MB = 50  # Telegram Bot API upload limit

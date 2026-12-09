@@ -28,7 +28,7 @@ export default function OverviewTab({
     {
       label: "إجمالي المستخدمين",
       value: overview.users_total,
-      sub: `نشط اليوم: ${overview.users_24h} · VIP: ${overview.users_vip}`,
+      sub: `تطبيق: ${overview.users_app ?? overview.users_total} · تيليجرام: ${overview.users_telegram ?? 0} · VIP: ${overview.users_vip}`,
       icon: Users,
       accent: "from-[#1db983] to-[#0f7751]",
     },
@@ -179,8 +179,10 @@ export default function OverviewTab({
               </div>
             </div>
             <div className="rounded-xl bg-[#051a13] p-3.5 border border-[#1db983]/20">
-              <div className="text-xs text-[#8cb6a3]">جلب يوتيوب</div>
-              <div className="font-bold mt-1 text-[#f7f4ec] text-xs">{config.allow_youtube ? "مسموح" : "متوقف"}</div>
+              <div className="text-xs text-[#8cb6a3]">بوت تيليجرام وجلب يوتيوب</div>
+              <div className="font-bold mt-1 text-[#f7f4ec] text-xs">
+                {config.bot_enabled !== false ? "البوت نشط" : "البوت متوقف"} · {config.allow_youtube ? "يوتيوب ✓" : "يوتيوب ✗"}
+              </div>
             </div>
             <div className="rounded-xl bg-[#051a13] p-3.5 border border-[#1db983]/20">
               <div className="text-xs text-[#8cb6a3]">المحظورون حالياً</div>

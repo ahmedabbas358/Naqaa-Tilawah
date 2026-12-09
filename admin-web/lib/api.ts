@@ -2,6 +2,11 @@ export interface AdminUser {
   user_id: string;
   email: string | null;
   email_verified?: boolean;
+  platform?: "app" | "telegram" | "admin";
+  telegram_id?: string | null;
+  telegram_username?: string;
+  is_pro?: boolean;
+  vip_expires_at?: number | null;
   display_name: string;
   role: "device" | "guest" | "user" | "vip" | "admin";
   is_banned: boolean;
@@ -43,6 +48,10 @@ export interface RemoteConfig {
   pro_price_lifetime_label?: string;
   pro_checkout_url?: string;
   pro_contact_url?: string;
+  bot_enabled?: boolean;
+  bot_maintenance_msg?: string;
+  bot_max_concurrent?: number;
+  bot_auto_retrain_every?: number;
   guest_enabled: boolean;
   user_accounts_enabled?: boolean;
   email_verification_required?: boolean;
@@ -105,10 +114,13 @@ export interface OverviewStats {
   users_24h: number;
   users_vip: number;
   users_banned: number;
+  users_app?: number;
+  users_telegram?: number;
   jobs_total: number;
   jobs_completed: number;
   jobs_failed: number;
   jobs_active: number;
+  jobs_telegram?: number;
   total_audio_min: number;
   avg_purity: number;
   modes: Record<string, number>;
@@ -214,6 +226,7 @@ export const adminApi = {
       ml: Record<string, unknown>;
       config: RemoteConfig;
       email_delivery?: EmailDeliveryStatus;
+      telegram_bot_configured?: boolean;
     }>("/api/v1/admin/overview"),
 
   testAdminEmail: (to_email = "") =>
@@ -310,5 +323,17 @@ export const adminApi = {
   deleteLicense: (keyCode: string) =>
     req<{ ok: boolean }>(`/api/v1/admin/licenses/${encodeURIComponent(keyCode)}`, {
       method: "DELETE",
+    }),
+
+  sendTelegramBroadcast: (body: { title: string; body: string }) =>
+    req<{ ok: boolean; total: number; sent: number; failed: number }>("/api/v1/admin/telegram/broadcast", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  sendTelegramDm: (userId: string, message: string) =>
+    req<{ ok: boolean }>(`/api/v1/admin/telegram/dm/${encodeURIComponent(userId)}`, {
+      method: "POST",
+      body: JSON.stringify({ message }),
     }),
 };
