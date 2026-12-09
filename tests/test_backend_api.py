@@ -1424,16 +1424,15 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
                 "filename": "qa_chunk.wav",
                 "title": "QA Chunk Cleanup",
                 "mode": "clean",
-                "total_size": len(wav_bytes),
+                "total_bytes": len(wav_bytes),
                 "total_chunks": 1,
             },
         )
         self.assertEqual(r_init.status_code, 200, msg=r_init.text)
         upload_id = r_init.json()["upload_id"]
         r_part = c_dev.post(
-            f"/api/v1/jobs/upload/{upload_id}/chunk",
+            f"/api/v1/jobs/upload/{upload_id}/chunk?index=0",
             headers={"Authorization": f"Bearer {dev_tok}"},
-            data={"index": "0"},
             files={"file": ("part_0.bin", wav_bytes, "application/octet-stream")},
         )
         self.assertEqual(r_part.status_code, 200, msg=r_part.text)
