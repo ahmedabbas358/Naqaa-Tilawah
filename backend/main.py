@@ -154,8 +154,24 @@ def require_admin(user: dict = Depends(get_active_user)) -> dict:
     return user
 
 
-def _enforce_job_gates(user: dict, is_youtube: bool = False, commit_rate: bool = True):
+def _is_pro_user(user: dict) -> bool:
+    if user.get("role") == "admin":
+        return True
+    if user.get("role") == "vip":
+        exp = user.get("vip_expires_at")
+        return exp is None or float(exp) > time.time()
+    return False
+
+
+def _enforce_job_gates(
+    user: dict,
+    is_youtube: bool = False,
+    commit_rate: bool = True,
+    requested_quality: Optional[str] = None,
+):
     cfg = app_store.get_all_config()
+    is_pro = _is_pro_user(user)
+    monetized = bool(cfg.get("monetization_enabled", False))
     if cfg.get("maintenance_mode") and user.get("role") != "admin":
         raise HTTPException(
             status_code=503,
@@ -164,11 +180,33 @@ def _enforce_job_gates(user: dict, is_youtube: bool = False, commit_rate: bool =
     if is_youtube and not cfg.get("allow_youtube", True) and user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="التحميل من الروابط متوقف مؤقتاً من الإدارة.")
 
+    if monetized and not is_pro and requested_quality == "high":
+        raise HTTPException(
+            status_code=402,
+            detail="جودة الاستوديو (320 kbps) متاحة لباقة نقاء برو VIP. يمكنك المعالجة بجودة 192 kbps مجاناً أو الترقية الآن.",
+        )
+
     if user.get("role") != "admin":
+        # Daily quota check first so free users hitting their limit see 402 Paywall immediately
+        quota = user.get("daily_quota")
+        if quota is None and not is_pro:
+            quota = int(cfg.get("free_daily_quota", 5) if monetized else cfg.get("default_daily_quota", 50))
+        if quota is not None:
+            used_today = app_store.count_user_jobs_today(user["user_id"])
+            if used_today >= int(quota):
+                raise HTTPException(
+                    status_code=402 if monetized and not is_pro else 429,
+                    detail=(
+                        f"استنفدت الحصة المجانية اليومية ({quota} تلاوات). رقِّ لباقة نقاء برو لمعالجة غير محدودة."
+                        if monetized and not is_pro
+                        else f"استنفدت الحد اليومي للمعالجات ({quota} عملية)."
+                    ),
+                )
+
         # Rate limiting
         custom_rate = user.get("custom_rate_sec")
         rate_sec = int(custom_rate) if custom_rate is not None else int(cfg.get("rate_limit_sec", 10))
-        if user.get("role") == "vip" and custom_rate is None:
+        if is_pro and custom_rate is None:
             rate_sec = min(rate_sec, 3)
         now = time.time()
         with _rate_lock:
@@ -178,15 +216,6 @@ def _enforce_job_gates(user: dict, is_youtube: bool = False, commit_rate: bool =
                 raise HTTPException(status_code=429, detail=f"يرجى الانتظار {wait_s} ثانية قبل إرسال معالجة جديدة.")
             if commit_rate:
                 _rate_map[user["user_id"]] = now
-
-        # Daily quota check
-        quota = user.get("daily_quota")
-        if quota is None and user.get("role") != "vip":
-            quota = int(cfg.get("default_daily_quota", 50))
-        if quota is not None:
-            used_today = app_store.count_user_jobs_today(user["user_id"])
-            if used_today >= int(quota):
-                raise HTTPException(status_code=429, detail=f"استنفدت الحد اليومي للمعالجات ({quota} عملية).")
 
 
 def _commit_rate_hit(user: dict):
@@ -252,6 +281,23 @@ class AdminCreateAdminIn(BaseModel):
     display_name: str = Field(min_length=2, max_length=60)
     email: str = Field(min_length=4, max_length=120)
     password: str = Field(min_length=10, max_length=128)
+
+
+class RedeemLicenseIn(BaseModel):
+    license_key: str = Field(min_length=6, max_length=64)
+
+
+class CreateLicenseIn(BaseModel):
+    plan_name: str = "pro"
+    duration_days: int = Field(ge=0, le=36500, default=365)
+    max_devices: int = Field(ge=1, le=500, default=3)
+    count: int = Field(ge=1, le=25, default=1)
+    note: str = ""
+    custom_code: str = ""
+
+
+class LicenseToggleIn(BaseModel):
+    active: bool
 
 
 class AdminSetupIn(BaseModel):
@@ -579,14 +625,28 @@ def guest_login(body: GuestIn):
 def get_me(user: dict = Depends(get_current_user)):
     used_today = app_store.count_user_jobs_today(user["user_id"])
     cfg = app_store.get_all_config()
+    is_pro = _is_pro_user(user)
+    monetized = bool(cfg.get("monetization_enabled", False))
     effective_quota = (
-        None if user.get("role") == "admin"
+        None if is_pro
         else user.get("daily_quota") if user.get("daily_quota") is not None
-        else (None if user.get("role") == "vip" else cfg.get("default_daily_quota", 50))
+        else (cfg.get("free_daily_quota", 5) if monetized else cfg.get("default_daily_quota", 50))
     )
     return {
         "user": user,
         "quota": {"used_today": used_today, "daily_limit": effective_quota},
+    }
+
+
+@app.post("/api/v1/billing/redeem-license")
+def redeem_license_key(body: RedeemLicenseIn, user: dict = Depends(get_active_user)):
+    updated, err = app_store.redeem_license_key(body.license_key, user["user_id"])
+    if not updated:
+        raise HTTPException(status_code=400, detail=err or "تعذر تفعيل رمز الترخيص.")
+    return {
+        "ok": True,
+        "user": updated,
+        "message": "تم تفعيل باقة نقاء برو (VIP) بنجاح!",
     }
 
 
@@ -616,7 +676,12 @@ async def create_upload_job(
     user: dict = Depends(get_active_user),
 ):
     clean_src = source_type if source_type in ("file", "youtube_local", "url_local") else "file"
-    _enforce_job_gates(user, is_youtube=(clean_src in ("youtube_local", "url_local")), commit_rate=False)
+    _enforce_job_gates(
+        user,
+        is_youtube=(clean_src in ("youtube_local", "url_local")),
+        commit_rate=False,
+        requested_quality=quality or user["settings"].get("quality"),
+    )
     cfg = app_store.get_all_config()
     max_mb = int(cfg.get("max_upload_mb", 120))
 
@@ -675,7 +740,12 @@ async def create_upload_job(
 def init_chunked_upload(body: UploadInitIn, user: dict = Depends(get_active_user)):
     """Initialize a chunked upload so large audio files bypass Vercel's 4.5MB per-request limit."""
     clean_src = body.source_type if body.source_type in ("file", "youtube_local", "url_local") else "file"
-    _enforce_job_gates(user, is_youtube=(clean_src in ("youtube_local", "url_local")), commit_rate=False)
+    _enforce_job_gates(
+        user,
+        is_youtube=(clean_src in ("youtube_local", "url_local")),
+        commit_rate=False,
+        requested_quality=body.quality or user["settings"].get("quality"),
+    )
     cfg = app_store.get_all_config()
     max_mb = int(cfg.get("max_upload_mb", 120))
     if body.total_bytes > max_mb * 1024 * 1024:
@@ -760,7 +830,12 @@ def complete_chunked_upload(
         raise HTTPException(status_code=404, detail="جلسة الرفع غير موجودة.")
 
     clean_src = meta.get("source_type") if meta.get("source_type") in ("file", "youtube_local", "url_local") else "file"
-    _enforce_job_gates(user, is_youtube=(clean_src in ("youtube_local", "url_local")), commit_rate=True)
+    _enforce_job_gates(
+        user,
+        is_youtube=(clean_src in ("youtube_local", "url_local")),
+        commit_rate=True,
+        requested_quality=(meta.get("settings") or {}).get("quality"),
+    )
     raw_name = meta.get("filename", "audio.mp3")
     ext = os.path.splitext(raw_name)[1].lower() or ".mp3"
     job_id = uuid.uuid4().hex[:10]
@@ -827,7 +902,12 @@ def create_url_job(
     background_tasks: BackgroundTasks,
     user: dict = Depends(get_active_user),
 ):
-    _enforce_job_gates(user, is_youtube=True, commit_rate=False)
+    _enforce_job_gates(
+        user,
+        is_youtube=True,
+        commit_rate=False,
+        requested_quality=body.quality or user["settings"].get("quality"),
+    )
     url = body.url.strip()
     if not url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="يرجى إدخال رابط صحيح يبدأ بـ http أو https.")
@@ -1068,6 +1148,40 @@ def admin_create_colleague(body: AdminCreateAdminIn, _admin: dict = Depends(requ
         email_verified=True,
     )
     return {"user": created}
+
+
+@app.get("/api/v1/admin/licenses")
+def admin_list_licenses(_admin: dict = Depends(require_admin)):
+    return {"licenses": app_store.list_license_keys()}
+
+
+@app.post("/api/v1/admin/licenses")
+def admin_create_licenses(body: CreateLicenseIn, _admin: dict = Depends(require_admin)):
+    created = []
+    qty = 1 if body.custom_code.strip() else body.count
+    for _ in range(qty):
+        created.append(
+            app_store.create_license_key(
+                plan_name=body.plan_name,
+                duration_days=body.duration_days,
+                max_devices=body.max_devices,
+                note=body.note,
+                custom_code=body.custom_code,
+            )
+        )
+    return {"licenses": created}
+
+
+@app.patch("/api/v1/admin/licenses/{key_code}")
+def admin_toggle_license(key_code: str, body: LicenseToggleIn, _admin: dict = Depends(require_admin)):
+    app_store.toggle_license_key(key_code, body.active)
+    return {"ok": True}
+
+
+@app.delete("/api/v1/admin/licenses/{key_code}")
+def admin_delete_license(key_code: str, _admin: dict = Depends(require_admin)):
+    app_store.delete_license_key(key_code)
+    return {"ok": True}
 
 
 @app.get("/api/v1/admin/jobs")

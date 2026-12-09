@@ -135,8 +135,12 @@ def run_audio_job(job_id: str, input_path: str, title: str, mode: str,
         app_store.update_job_progress(job_id, 38, "analyzing", "جاري تحليل الخريطة الصوتية ونموذج التعلم الآلي...")
 
         cfg = app_store.get_all_config()
-        # Sync runtime ML + AI settings cleanly so admin updates apply immediately
+        # Sync runtime ML + AI settings cleanly (gating Hybrid AI to Pro/Admin when monetization_enabled=True)
         allow_ai = bool(cfg.get("allow_ai", True))
+        if cfg.get("monetization_enabled", False):
+            job_owner = app_store.get_user(job_now["user_id"])
+            if not job_owner or not job_owner.get("is_pro"):
+                allow_ai = False
         core_db.set_config("ml_enabled", bool(cfg.get("ml_enabled", True)))
         core_db.set_config("ml_blend_weight", float(cfg.get("ml_blend_weight", 0.45)))
         core_db.set_config("allow_ai", allow_ai)

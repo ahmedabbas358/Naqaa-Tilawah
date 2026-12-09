@@ -40,6 +40,13 @@ DEFAULT_REMOTE_CONFIG = {
     "max_upload_mb": 120,
     "rate_limit_sec": 10,
     "default_daily_quota": 50,
+    "free_daily_quota": 5,
+    "monetization_enabled": False,
+    "pro_price_monthly_label": "$2.99 / شهر",
+    "pro_price_yearly_label": "$19.99 / سنة",
+    "pro_price_lifetime_label": "$34.99 / مدى الحياة",
+    "pro_checkout_url": "",
+    "pro_contact_url": "",
     "guest_enabled": True,
     "user_accounts_enabled": False,
     "email_verification_required": True,
@@ -145,6 +152,7 @@ class AppControlStore:
                 ban_reason TEXT DEFAULT '',
                 custom_rate_sec INTEGER DEFAULT NULL,
                 daily_quota INTEGER DEFAULT NULL,
+                vip_expires_at DOUBLE PRECISION DEFAULT NULL,
                 settings_json TEXT NOT NULL,
                 jobs_count INTEGER DEFAULT 0,
                 total_audio_sec DOUBLE PRECISION DEFAULT 0.0,
@@ -216,6 +224,19 @@ class AppControlStore:
                 updated_at DOUBLE PRECISION NOT NULL
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS license_keys (
+                key_code TEXT PRIMARY KEY,
+                plan_name TEXT DEFAULT 'pro',
+                duration_days INTEGER DEFAULT 365,
+                max_devices INTEGER DEFAULT 3,
+                redeemed_count INTEGER DEFAULT 0,
+                redeemed_users_json TEXT DEFAULT '[]',
+                note TEXT DEFAULT '',
+                active INTEGER DEFAULT 1,
+                created_at DOUBLE PRECISION NOT NULL
+            )
+            """,
             "CREATE INDEX IF NOT EXISTS idx_app_jobs_user ON app_jobs(user_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_app_jobs_created ON app_jobs(created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_email_verif_lookup ON app_email_verifications(email, purpose, created_at DESC)",
@@ -230,6 +251,7 @@ class AppControlStore:
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS email_verified_at DOUBLE PRECISION DEFAULT NULL")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS device_id TEXT DEFAULT NULL")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS device_secret_hash TEXT DEFAULT ''")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS vip_expires_at DOUBLE PRECISION DEFAULT NULL")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_device_id ON app_users(device_id)")
         else:
             cols = {r["name"] for r in self._fetchall("PRAGMA table_info(app_users)")}
@@ -241,6 +263,8 @@ class AppControlStore:
                 self._exec("ALTER TABLE app_users ADD COLUMN device_id TEXT DEFAULT NULL")
             if "device_secret_hash" not in cols:
                 self._exec("ALTER TABLE app_users ADD COLUMN device_secret_hash TEXT DEFAULT ''")
+            if "vip_expires_at" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN vip_expires_at DOUBLE PRECISION DEFAULT NULL")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_device_id ON app_users(device_id)")
 
     def _seed_defaults(self):
@@ -324,6 +348,15 @@ class AppControlStore:
         d["settings"] = {**DEFAULT_SETTINGS, **_safe_json_loads(d.pop("settings_json", "{}"), {})}
         d["is_banned"] = bool(d.get("is_banned", 0))
         d["email_verified"] = bool(d.get("email_verified", 0))
+        exp = d.get("vip_expires_at")
+        role = d.get("role", "user")
+        if role == "vip" and exp is not None and float(exp) <= time.time():
+            # Auto-revert expired timed VIP subscription back to free tier
+            self._exec("UPDATE app_users SET role='device', vip_expires_at=NULL WHERE user_id=?", (d["user_id"],))
+            d["role"] = "device"
+            d["vip_expires_at"] = None
+            role = "device"
+        d["is_pro"] = bool(role == "admin" or (role == "vip" and (d.get("vip_expires_at") is None or float(d["vip_expires_at"]) > time.time())))
         return d
 
     @staticmethod
@@ -559,7 +592,7 @@ class AppControlStore:
         return self.get_user(user_id)
 
     def update_user_admin(self, user_id: str, updates: dict) -> Optional[dict]:
-        allowed = {"role", "is_banned", "ban_reason", "daily_quota", "custom_rate_sec", "display_name"}
+        allowed = {"role", "is_banned", "ban_reason", "daily_quota", "custom_rate_sec", "display_name", "vip_expires_at"}
         sets = []
         vals = []
         for k, v in updates.items():
@@ -574,6 +607,99 @@ class AppControlStore:
         vals.append(user_id)
         self._exec(f"UPDATE app_users SET {', '.join(sets)} WHERE user_id=?", tuple(vals))
         return self.get_user(user_id)
+
+    # ── Pro License Keys ──
+
+    @staticmethod
+    def _format_license_code() -> str:
+        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        parts = ["".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(3)]
+        return f"NQ-PRO-{'-'.join(parts)}"
+
+    def create_license_key(
+        self,
+        plan_name: str = "pro",
+        duration_days: int = 365,
+        max_devices: int = 3,
+        note: str = "",
+        custom_code: str = "",
+    ) -> dict:
+        code = (custom_code or "").strip().upper() or self._format_license_code()
+        now = time.time()
+        self._exec(
+            """
+            INSERT INTO license_keys
+            (key_code, plan_name, duration_days, max_devices, redeemed_count, redeemed_users_json, note, active, created_at)
+            VALUES (?, ?, ?, ?, 0, '[]', ?, 1, ?)
+            """,
+            (code, plan_name.strip() or "pro", int(duration_days), max(1, int(max_devices)), (note or "").strip()[:120], now),
+        )
+        return self.get_license_key(code)
+
+    def get_license_key(self, key_code: str) -> Optional[dict]:
+        row = self._fetchone("SELECT * FROM license_keys WHERE key_code=?", (key_code.strip().upper(),))
+        if not row:
+            return None
+        d = dict(row)
+        d["active"] = bool(d.get("active", 1))
+        d["redeemed_users"] = _safe_json_loads(d.pop("redeemed_users_json", "[]"), [])
+        return d
+
+    def list_license_keys(self, limit: int = 100) -> list:
+        rows = self._fetchall("SELECT * FROM license_keys ORDER BY created_at DESC LIMIT ?", (limit,))
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["active"] = bool(d.get("active", 1))
+            d["redeemed_users"] = _safe_json_loads(d.pop("redeemed_users_json", "[]"), [])
+            out.append(d)
+        return out
+
+    def toggle_license_key(self, key_code: str, active: bool):
+        self._exec("UPDATE license_keys SET active=? WHERE key_code=?", (1 if active else 0, key_code.strip().upper()))
+
+    def delete_license_key(self, key_code: str):
+        self._exec("DELETE FROM license_keys WHERE key_code=?", (key_code.strip().upper(),))
+
+    def redeem_license_key(self, key_code: str, user_id: str) -> tuple[Optional[dict], str]:
+        clean_code = (key_code or "").strip().upper()
+        if not clean_code or len(clean_code) < 6:
+            return None, "يرجى إدخال رمز ترخيص صحيح."
+        lic = self.get_license_key(clean_code)
+        if not lic:
+            return None, "رمز الترخيص غير موجود."
+        if not lic.get("active", False):
+            return None, "رمز الترخيص هذا تم تعطيله من الإدارة."
+
+        user = self.get_user(user_id)
+        if not user:
+            return None, "تعذر العثور على جلسة الجهاز."
+
+        redeemed = list(lic.get("redeemed_users") or [])
+        if user_id not in redeemed:
+            if len(redeemed) >= int(lic.get("max_devices", 1)):
+                return None, "تم استهلاك الحد الأقصى للأجهزة المسموح بها لهذا المفتاح."
+            redeemed.append(user_id)
+            self._exec(
+                "UPDATE license_keys SET redeemed_count=?, redeemed_users_json=? WHERE key_code=?",
+                (len(redeemed), json.dumps(redeemed), clean_code),
+            )
+
+        dur_days = int(lic.get("duration_days", 365))
+        if dur_days <= 0:
+            new_exp = None
+        else:
+            now = time.time()
+            cur_exp = user.get("vip_expires_at")
+            base = max(now, float(cur_exp)) if (cur_exp is not None and float(cur_exp) > now) else now
+            new_exp = base + dur_days * 86400
+
+        if user.get("role") != "admin":
+            self._exec(
+                "UPDATE app_users SET role='vip', vip_expires_at=? WHERE user_id=?",
+                (new_exp, user_id),
+            )
+        return self.get_user(user_id), ""
 
     def list_users(self, search: str = "", filter_type: str = "all",
                    limit: int = 50, offset: int = 0) -> tuple:

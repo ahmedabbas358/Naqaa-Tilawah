@@ -9,6 +9,8 @@ class InteractiveWaveform extends StatelessWidget {
   final int seed;
   final bool darkSurface;
   final bool showPlayhead;
+  final double? loopStartFraction;
+  final double? loopEndFraction;
 
   const InteractiveWaveform({
     super.key,
@@ -18,6 +20,8 @@ class InteractiveWaveform extends StatelessWidget {
     this.seed = 1447,
     this.darkSurface = true,
     this.showPlayhead = true,
+    this.loopStartFraction,
+    this.loopEndFraction,
   });
 
   void _emitSeek(BuildContext context, double dx) {
@@ -42,6 +46,8 @@ class InteractiveWaveform extends StatelessWidget {
             seed: seed,
             darkSurface: darkSurface,
             showPlayhead: showPlayhead && onSeekFraction != null,
+            loopStartFraction: loopStartFraction?.clamp(0.0, 1.0),
+            loopEndFraction: loopEndFraction?.clamp(0.0, 1.0),
           ),
         ),
       ),
@@ -54,16 +60,49 @@ class _WaveformPainter extends CustomPainter {
   final int seed;
   final bool darkSurface;
   final bool showPlayhead;
+  final double? loopStartFraction;
+  final double? loopEndFraction;
 
   _WaveformPainter({
     required this.progress,
     required this.seed,
     required this.darkSurface,
     required this.showPlayhead,
+    this.loopStartFraction,
+    this.loopEndFraction,
   });
 
   @override
   void paint(Canvas canvas, Size size) {
+    // Draw golden A-B loop region behind bars when configured
+    if (loopStartFraction != null &&
+        loopEndFraction != null &&
+        loopEndFraction! > loopStartFraction!) {
+      final lx1 = loopStartFraction! * size.width;
+      final lx2 = loopEndFraction! * size.width;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTRB(lx1, 2, lx2, size.height - 2),
+          const Radius.circular(8),
+        ),
+        Paint()..color = NaqaaColors.gold.withValues(alpha: 0.16),
+      );
+      final markerPaint = Paint()
+        ..color = NaqaaColors.goldSoft.withValues(alpha: 0.8)
+        ..strokeWidth = 1.6;
+      canvas.drawLine(Offset(lx1, 2), Offset(lx1, size.height - 2), markerPaint);
+      canvas.drawLine(Offset(lx2, 2), Offset(lx2, size.height - 2), markerPaint);
+    } else if (loopStartFraction != null) {
+      final lx1 = loopStartFraction! * size.width;
+      canvas.drawLine(
+        Offset(lx1, 2),
+        Offset(lx1, size.height - 2),
+        Paint()
+          ..color = NaqaaColors.goldSoft
+          ..strokeWidth = 1.6,
+      );
+    }
+
     const barCount = 54;
     final rng = math.Random(seed);
     final barSlot = size.width / barCount;
@@ -116,5 +155,8 @@ class _WaveformPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _WaveformPainter oldDelegate) =>
-      oldDelegate.progress != progress || oldDelegate.seed != seed;
+      oldDelegate.progress != progress ||
+      oldDelegate.seed != seed ||
+      oldDelegate.loopStartFraction != loopStartFraction ||
+      oldDelegate.loopEndFraction != loopEndFraction;
 }

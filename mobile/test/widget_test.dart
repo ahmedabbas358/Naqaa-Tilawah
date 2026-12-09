@@ -97,15 +97,19 @@ void main() {
     ];
     state.updateRemoteConfig(
       const RemoteAppConfig(
-        latestAppVersion: '1.3.0',
+        latestAppVersion: '1.4.0',
         forceUpdateUrl: 'https://github.com/ahmedabbas358/Naqaa-Tilawah/releases/latest',
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.textContaining('v1.3.0'), findsOneWidget);
+    expect(find.textContaining('v1.4.0'), findsOneWidget);
 
-    // Navigate to Process screen and check local-first YouTube tab info & 4 modes
+    // Navigate to Process screen and check presets, local-first YouTube tab & 4 modes
     await tester.tap(find.text('ابدأ المعالجة الآن'));
+    await tester.pumpAndSettle();
+    expect(find.text('مصحف مرتل متصل'), findsOneWidget);
+    expect(find.text('قيام وتراويح'), findsOneWidget);
+    await tester.tap(find.text('قيام وتراويح'));
     await tester.pumpAndSettle();
     expect(find.text('ملف من الجهاز'), findsOneWidget);
     expect(find.text('رابط مباشر'), findsOneWidget);
@@ -123,23 +127,38 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
 
-    // Open Result -> Verify no duplicate Hero tag exception occurs inside IndexedStack
+    // Open Result -> Verify before/after summary + offline save + open Player A-B Hifz loop
     await tester.ensureVisible(find.text('صلاة الفجر').first);
     await tester.pumpAndSettle();
     await tester.tap(find.text('صلاة الفجر').first);
     await tester.pumpAndSettle();
     expect(find.text('تمت المعالجة بنجاح!'), findsOneWidget);
+    expect(find.text('حفظ للاستماع بدون إنترنت'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('استماع الآن'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('استماع الآن'));
+    await tester.pumpAndSettle();
+    expect(find.text('وضع الحفظ والمراجعة (تكرار مقطع محدد A-B)'), findsOneWidget);
+    expect(find.text('تحديد أ'), findsOneWidget);
+    expect(find.text('تحديد ب'), findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();
 
-    // Switch to Library & Settings tabs, verify accountless card & no login/logout buttons
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    // Switch to Library & Settings tabs, verify offline filter, sort menu & cache tile
     await tester.tap(find.text('مكتبتي'));
     await tester.pumpAndSettle();
     expect(find.text('مكتبتي'), findsWidgets);
+    expect(find.text('بدون نت'), findsOneWidget);
+    expect(find.text('ترتيب'), findsOneWidget);
 
     await tester.tap(find.text('الإعدادات'));
     await tester.pumpAndSettle();
     expect(find.text('وصول مباشر بلا حساب'), findsOneWidget);
+    expect(find.text('التلاوات المحفوظة بدون إنترنت'), findsOneWidget);
     expect(find.text('تسجيل الخروج'), findsNothing);
     expect(find.text('الوضع الليلي الزمردي'), findsOneWidget);
 
@@ -226,5 +245,36 @@ void main() {
       YoutubeUrlHelper.extractVideoId('https://www.youtube.com/live/abcdefghijk?feature=share'),
       'abcdefghijk',
     );
+  });
+
+  testWidgets('Settings Pro VIP tile opens paywall sheet when monetization is enabled',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
+    final state = NaqaaAppState();
+    await state.init(skipRemoteFetch: true);
+    state.updateRemoteConfig(
+      const RemoteAppConfig(
+        monetizationEnabled: true,
+        freeDailyQuota: 5,
+        proPriceMonthlyLabel: '3.99 \$ / شهر',
+        proPriceYearlyLabel: '29 \$ / سنة',
+        proPriceLifetimeLabel: '59 \$ مدى الحياة',
+      ),
+    );
+
+    await tester.pumpWidget(NaqaaTilawahApp(state: state));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('الإعدادات'));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('باقة نقاء برو VIP · التراخيص'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('باقة نقاء برو VIP · التراخيص'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('نقاء برو · VIP Studio'), findsOneWidget);
+    expect(find.text('تفعيل مفتاح الترخيص'), findsOneWidget);
+    expect(find.text('29 \$ / سنة'), findsOneWidget);
   });
 }

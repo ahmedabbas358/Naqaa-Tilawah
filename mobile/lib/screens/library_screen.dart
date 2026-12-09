@@ -23,6 +23,7 @@ class LibraryScreen extends StatefulWidget {
 
 class _LibraryScreenState extends State<LibraryScreen> {
   String _filter = 'all';
+  String _sortBy = 'newest';
   String _query = '';
 
   @override
@@ -32,14 +33,30 @@ class _LibraryScreenState extends State<LibraryScreen> {
       if (_filter == 'fav' && !widget.state.favoriteJobIds.contains(j.jobId)) {
         return false;
       }
+      if (_filter == 'offline' && !widget.state.cachedJobIds.contains(j.jobId)) {
+        return false;
+      }
       if (_filter == 'merged' && j.mode != 'merged') return false;
       if (_filter == 'separate' && j.mode != 'separate') return false;
       if (_filter == 'rakahs' && j.mode != 'rakahs') return false;
-      if (_query.isNotEmpty && !j.title.toLowerCase().contains(_query.toLowerCase())) {
-        return false;
+      if (_query.isNotEmpty) {
+        final q = _query.toLowerCase();
+        final matchTitle = j.title.toLowerCase().contains(q);
+        final matchSurah = j.surahs.any((s) => s.toLowerCase().contains(q));
+        if (!matchTitle && !matchSurah) return false;
       }
       return true;
-    }).toList();
+    }).toList()
+      ..sort((a, b) {
+        switch (_sortBy) {
+          case 'purity':
+            return b.purityScore.compareTo(a.purityScore);
+          case 'rakahs':
+            return b.rakahsDetected.compareTo(a.rakahsDetected);
+          default:
+            return b.createdAt.compareTo(a.createdAt);
+        }
+      });
 
     return SafeArea(
       child: Column(
@@ -56,23 +73,60 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     children: [
                       const Text('مكتبتي',
                           style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(999),
-                          color: NaqaaColors.emerald.withValues(alpha: 0.16),
-                          border: Border.all(
-                            color: NaqaaColors.gold.withValues(alpha: 0.35),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          PopupMenuButton<String>(
+                            initialValue: _sortBy,
+                            onSelected: (v) => setState(() => _sortBy = v),
+                            itemBuilder: (_) => const [
+                              PopupMenuItem(value: 'newest', child: Text('الأحدث أولاً')),
+                              PopupMenuItem(value: 'purity', child: Text('الأعلى نقاءً')),
+                              PopupMenuItem(value: 'rakahs', child: Text('الأكثر ركعات')),
+                            ],
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(999),
+                                color: NaqaaColors.emerald.withValues(alpha: 0.14),
+                                border: Border.all(
+                                  color: NaqaaColors.emeraldBright.withValues(alpha: 0.35),
+                                ),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.sort_rounded,
+                                      size: 14, color: NaqaaColors.emeraldMint),
+                                  SizedBox(width: 4),
+                                  Text(
+                                    'ترتيب',
+                                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
-                        ),
-                        child: Text(
-                          '${completed.length} تلاوة منقاة',
-                          style: const TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
-                            color: NaqaaColors.goldSoft,
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              color: NaqaaColors.emerald.withValues(alpha: 0.16),
+                              border: Border.all(
+                                color: NaqaaColors.gold.withValues(alpha: 0.35),
+                              ),
+                            ),
+                            child: Text(
+                              '${completed.length} تلاوة منقاة',
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: NaqaaColors.goldSoft,
+                              ),
+                            ),
                           ),
-                        ),
+                        ],
                       ),
                     ],
                   ),
@@ -80,7 +134,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   TextField(
                     onChanged: (v) => setState(() => _query = v),
                     decoration: const InputDecoration(
-                      hintText: 'ابحث في التلاوات والسور...',
+                      hintText: 'ابحث باسم التلاوة أو السورة...',
                       prefixIcon: Icon(Icons.search),
                     ),
                   ),
@@ -91,6 +145,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       children: [
                         _filterChip('all', 'الكل'),
                         _filterChip('fav', 'المفضلة'),
+                        _filterChip('offline', 'بدون نت'),
                         _filterChip('merged', 'مدمجة'),
                         _filterChip('separate', 'منفصلة'),
                         _filterChip('rakahs', 'ركعات كاملة'),
@@ -110,6 +165,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     itemBuilder: (_, idx) {
                       final j = filtered[idx];
                       final isFav = widget.state.favoriteJobIds.contains(j.jobId);
+                      final isCached = widget.state.cachedJobIds.contains(j.jobId);
+                      final dlProg = widget.state.cacheDownloadProgress[j.jobId];
                       return StaggeredReveal(
                         index: idx.clamp(0, 6),
                         child: Card(
@@ -123,8 +180,36 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 overlayIcon: Icons.music_note_rounded,
                               ),
                             ),
-                            title: Text(j.title,
-                                style: const TextStyle(fontWeight: FontWeight.w700)),
+                            title: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    j.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontWeight: FontWeight.w700),
+                                  ),
+                                ),
+                                if (isCached)
+                                  Container(
+                                    margin: const EdgeInsets.only(right: 6),
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(6),
+                                      color: NaqaaColors.emeraldBright.withValues(alpha: 0.18),
+                                    ),
+                                    child: const Text(
+                                      'أوفلاين',
+                                      style: TextStyle(
+                                        fontSize: 9.5,
+                                        fontWeight: FontWeight.w800,
+                                        color: NaqaaColors.emeraldMint,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
                             subtitle: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               mainAxisSize: MainAxisSize.min,
@@ -155,6 +240,34 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                   icon: const Icon(Icons.play_circle_filled_rounded,
                                       color: NaqaaColors.emeraldBright),
                                   onPressed: () => widget.onPlayJob(j),
+                                ),
+                                IconButton(
+                                  tooltip: isCached ? 'محفوظ بدون نت' : 'حفظ أوفلاين',
+                                  icon: dlProg != null
+                                      ? SizedBox(
+                                          width: 18,
+                                          height: 18,
+                                          child: CircularProgressIndicator(
+                                            value: dlProg,
+                                            strokeWidth: 2,
+                                          ),
+                                        )
+                                      : Icon(
+                                          isCached
+                                              ? Icons.offline_pin_rounded
+                                              : Icons.download_for_offline_outlined,
+                                          size: 20,
+                                          color: isCached ? NaqaaColors.emeraldMint : null,
+                                        ),
+                                  onPressed: dlProg != null
+                                      ? null
+                                      : () {
+                                          if (isCached) {
+                                            widget.state.removeJobOffline(j.jobId);
+                                          } else {
+                                            widget.state.saveJobOffline(j);
+                                          }
+                                        },
                                 ),
                                 IconButton(
                                   icon: Icon(

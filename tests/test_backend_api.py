@@ -3,6 +3,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from array import array
 import math
 import shutil
@@ -540,6 +541,117 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         yt_job = self.client.get(f"/api/v1/jobs/{yt_job_id}", headers=usr_h).json()["job"]
         self.assertEqual(yt_job["source_type"], "youtube_local")
         self.assertEqual(yt_job["status"], "completed", msg=yt_job.get("error_msg"))
+
+    def test_07_freemium_pro_licenses_and_quality_quota_gating(self):
+        adm_h = {"Authorization": f"Bearer {self.__class__.admin_token}"}
+        r_dev = self.client.post(
+            "/api/v1/auth/device",
+            json={"device_id": "pro-test-device-001", "display_name": "قارئ اختبار برو"},
+        )
+        self.assertEqual(r_dev.status_code, 200, msg=r_dev.text)
+        usr_h = {"Authorization": f"Bearer {r_dev.json()['access_token']}"}
+
+        # Admin creates a license key
+        r_lic = self.client.post(
+            "/api/v1/admin/licenses",
+            headers=adm_h,
+            json={"plan_name": "Pro Yearly", "duration_days": 365, "max_devices": 2, "note": "VIP Tester"},
+        )
+        self.assertEqual(r_lic.status_code, 200, msg=r_lic.text)
+        key_code = r_lic.json()["licenses"][0]["key_code"]
+        self.assertTrue(key_code.startswith("NQ-PRO-"))
+
+        r_list = self.client.get("/api/v1/admin/licenses", headers=adm_h)
+        self.assertEqual(r_list.status_code, 200)
+        self.assertTrue(any(k["key_code"] == key_code for k in r_list.json()["licenses"]))
+
+        # Enable monetization mode with strict free quota = 1
+        r_cfg = self.client.patch(
+            "/api/v1/admin/config",
+            headers=adm_h,
+            json={"monetization_enabled": True, "free_daily_quota": 1},
+        )
+        self.assertEqual(r_cfg.status_code, 200, msg=r_cfg.text)
+
+        wav_bytes = _make_wav_bytes()
+        ar = os.path.join(_TMP, "output", "pro_clean.mp3")
+        os.makedirs(os.path.dirname(ar), exist_ok=True)
+        with open(ar, "wb") as fh:
+            fh.write(b"ID3" + b"\x00" * 1024)
+
+        try:
+            # Free user requesting 320kbps ("high") hits 402 Payment Required
+            r_high_free = self.client.post(
+                "/api/v1/jobs/upload",
+                headers=usr_h,
+                files={"file": ("free_high.wav", wav_bytes, "audio/wav")},
+                data={"mode": "clean", "quality": "high"},
+            )
+            self.assertEqual(r_high_free.status_code, 402, msg=r_high_free.text)
+
+            # Free user submitting medium quality succeeds (uses quota 1/1)
+            with patch("worker.PrayerProcessor.process_clean", return_value=[ar]), \
+                 patch("worker.PrayerProcessor._get_duration_ms", return_value=10000.0):
+                r_ok1 = self.client.post(
+                    "/api/v1/jobs/upload",
+                    headers=usr_h,
+                    files={"file": ("free_med.wav", wav_bytes, "audio/wav")},
+                    data={"mode": "clean", "quality": "medium"},
+                )
+            self.assertEqual(r_ok1.status_code, 200, msg=r_ok1.text)
+
+            # Second free job exceeds free_daily_quota=1 -> 402 Payment Required
+            r_quota_hit = self.client.post(
+                "/api/v1/jobs/upload",
+                headers=usr_h,
+                files={"file": ("free_med2.wav", wav_bytes, "audio/wav")},
+                data={"mode": "clean", "quality": "medium"},
+            )
+            self.assertEqual(r_quota_hit.status_code, 402, msg=r_quota_hit.text)
+
+            # Redeem Pro license key -> upgrades user to Pro VIP
+            r_redeem = self.client.post(
+                "/api/v1/billing/redeem-license",
+                headers=usr_h,
+                json={"license_key": key_code},
+            )
+            self.assertEqual(r_redeem.status_code, 200, msg=r_redeem.text)
+            self.assertTrue(r_redeem.json()["user"]["is_pro"])
+
+            # Pro user now passes quota and 320kbps gate
+            import main as backend_main
+            with backend_main._rate_lock:
+                backend_main._rate_map.pop(r_dev.json()["user"]["user_id"], None)
+            with patch("worker.PrayerProcessor.process_clean", return_value=[ar]), \
+                 patch("worker.PrayerProcessor._get_duration_ms", return_value=10000.0):
+                r_pro_high = self.client.post(
+                    "/api/v1/jobs/upload",
+                    headers=usr_h,
+                    files={"file": ("pro_high.wav", wav_bytes, "audio/wav")},
+                    data={"mode": "clean", "quality": "high"},
+                )
+            self.assertEqual(r_pro_high.status_code, 200, msg=r_pro_high.text)
+
+            # Admin can toggle & delete license key
+            self.assertEqual(
+                self.client.patch(
+                    f"/api/v1/admin/licenses/{key_code}",
+                    headers=adm_h,
+                    json={"active": False},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.delete(f"/api/v1/admin/licenses/{key_code}", headers=adm_h).status_code,
+                200,
+            )
+        finally:
+            # Always restore default open-access config for clean state
+            self.client.patch(
+                "/api/v1/admin/config",
+                headers=adm_h,
+                json={"monetization_enabled": False, "free_daily_quota": 5},
+            )
 
 
 if __name__ == "__main__":

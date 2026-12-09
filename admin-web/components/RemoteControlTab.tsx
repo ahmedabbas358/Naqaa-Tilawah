@@ -343,6 +343,85 @@ export default function RemoteControlTab({
             />
           </div>
         </div>
+
+        {/* Freemium & Pro VIP Monetization Control Panel */}
+        <div className="rounded-xl bg-[#072017] p-4 border border-[#dfb953]/35 space-y-4">
+          <label className="flex items-center justify-between cursor-pointer gap-3">
+            <div>
+              <div className="text-sm font-bold text-[#f4df9b]">
+                نظام الباقات والربح (نقاء برو VIP / Freemium)
+              </div>
+              <div className="text-[11px] text-[#8fb8a4] mt-0.5">
+                عند التفعيل: تُحصر جودة 320k والذكاء الهجين AI لمشتركي VIP، ويُطبّق الحد اليومي للباقة المجانية.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(draft.monetization_enabled)}
+              onChange={(e) => setDraft({ ...draft, monetization_enabled: e.target.checked })}
+              className="w-5 h-5 accent-[#d4af37]"
+            />
+          </label>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <div>
+              <label className="block text-[#8fb8a4] mb-1">الحصة اليومية للمجاني</label>
+              <input
+                type="number"
+                value={draft.free_daily_quota ?? 5}
+                onChange={(e) => setDraft({ ...draft, free_daily_quota: Number(e.target.value) })}
+                className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
+              />
+            </div>
+            <div>
+              <label className="block text-[#8fb8a4] mb-1">سعر الباقة الشهرية</label>
+              <input
+                value={draft.pro_price_monthly_label || "$2.99 / شهر"}
+                onChange={(e) => setDraft({ ...draft, pro_price_monthly_label: e.target.value })}
+                className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
+              />
+            </div>
+            <div>
+              <label className="block text-[#8fb8a4] mb-1">سعر الباقة السنوية</label>
+              <input
+                value={draft.pro_price_yearly_label || "$19.99 / سنة"}
+                onChange={(e) => setDraft({ ...draft, pro_price_yearly_label: e.target.value })}
+                className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
+              />
+            </div>
+            <div>
+              <label className="block text-[#8fb8a4] mb-1">سعر رخصة مدى الحياة</label>
+              <input
+                value={draft.pro_price_lifetime_label || "$34.99 / مدى الحياة"}
+                onChange={(e) => setDraft({ ...draft, pro_price_lifetime_label: e.target.value })}
+                className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <div>
+              <label className="block text-[#8fb8a4] mb-1">رابط صفحة الدفع (LemonSqueezy / Paymob / متجر)</label>
+              <input
+                dir="ltr"
+                value={draft.pro_checkout_url || ""}
+                onChange={(e) => setDraft({ ...draft, pro_checkout_url: e.target.value })}
+                placeholder="https://checkout.yourdomain.com/naqaa-pro"
+                className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
+              />
+            </div>
+            <div>
+              <label className="block text-[#8fb8a4] mb-1">رابط التواصل لطلب ترخيص (واتساب / تيليجرام)</label>
+              <input
+                dir="ltr"
+                value={draft.pro_contact_url || ""}
+                onChange={(e) => setDraft({ ...draft, pro_contact_url: e.target.value })}
+                placeholder="https://t.me/yourhandle"
+                className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
+              />
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* Announcements Broadcast Panel */}

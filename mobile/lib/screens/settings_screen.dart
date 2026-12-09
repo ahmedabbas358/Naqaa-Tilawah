@@ -4,6 +4,7 @@ import '../core/l10n.dart';
 import '../core/theme.dart';
 import '../widgets/cinematic_effects.dart';
 import '../widgets/islamic_patterns.dart';
+import '../widgets/pro_paywall_sheet.dart';
 
 class SettingsScreen extends StatefulWidget {
   final NaqaaAppState state;
@@ -213,13 +214,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     Chip(
                       label: Text(
-                        u?.role == 'vip'
-                            ? 'VIP'
+                        u?.isPro == true
+                            ? 'VIP PRO'
                             : (connected ? (str.en ? 'SYNCED' : 'متصل') : (str.en ? 'LOCAL' : 'تلقائي')),
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w800,
-                          color: NaqaaColors.emeraldMint,
+                          color: u?.isPro == true ? NaqaaColors.gold : NaqaaColors.emeraldMint,
                         ),
                       ),
                     ),
@@ -237,7 +238,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: RadioGroup<String>(
                 groupValue: quality,
                 onChanged: (val) {
-                  if (val != null) widget.state.updateUserSettings(quality: val);
+                  if (val == null) return;
+                  final proLocked = widget.state.remoteConfig.monetizationEnabled &&
+                      widget.state.user?.isPro != true;
+                  if (val == 'high' && proLocked) {
+                    showProPaywallSheet(context, widget.state);
+                    return;
+                  }
+                  widget.state.updateUserSettings(quality: val);
                 },
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -257,9 +265,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       title: Text('192 kbps · متوازنة وموصى بها'),
                       dense: true,
                     ),
-                    const RadioListTile<String>(
+                    RadioListTile<String>(
                       value: 'high',
-                      title: Text('320 kbps · جودة استوديو عالية'),
+                      title: Text(
+                        widget.state.remoteConfig.monetizationEnabled &&
+                                widget.state.user?.isPro != true
+                            ? '320 kbps · جودة استوديو عالية (VIP)'
+                            : '320 kbps · جودة استوديو عالية',
+                      ),
                       dense: true,
                     ),
                   ],
@@ -313,11 +326,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   const Divider(height: 1),
                   ListTile(
+                    leading: const Icon(Icons.workspace_premium_rounded,
+                        color: NaqaaColors.gold),
+                    title: Text(str.en ? 'Naqaa Pro VIP & License' : 'باقة نقاء برو VIP · التراخيص'),
+                    subtitle: Text(
+                      u?.isPro == true
+                          ? (str.en ? 'Pro Studio active ✓' : 'مفعّلة بالكامل على هذا الجهاز ✓')
+                          : widget.state.remoteConfig.monetizationEnabled
+                              ? (str.en
+                                  ? 'Unlock 320 kbps, Hybrid AI & unlimited quota'
+                                  : 'ترقية إلى 320 kbps والذكاء الهجين أو إدخال مفتاح ترخيص')
+                              : (str.en
+                                  ? 'Currently open · Tap to redeem a VIP key'
+                                  : 'مفتوح حالياً · يمكنك تفعيل رمز ترخيص VIP هنا'),
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => showProPaywallSheet(context, widget.state),
+                  ),
+                  const Divider(height: 1),
+                  ListTile(
                     leading: const Icon(Icons.bar_chart_rounded,
                         color: NaqaaColors.emeraldBright),
                     title: Text(str.analyticsLabel),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: widget.onOpenAnalytics,
+                  ),
+                  const Divider(height: 1),
+                  ListTile(
+                    leading: const Icon(Icons.offline_pin_outlined,
+                        color: NaqaaColors.emeraldMint),
+                    title: Text(str.en ? 'Offline Saved Audio' : 'التلاوات المحفوظة بدون إنترنت'),
+                    subtitle: Text(
+                      str.en
+                          ? '${widget.state.cachedJobIds.length} recitations stored locally'
+                          : '${widget.state.cachedJobIds.length} تلاوات جاهزة للتشغيل دون اتصال',
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    trailing: widget.state.cachedJobIds.isNotEmpty
+                        ? TextButton(
+                            onPressed: () => widget.state.clearAllOfflineCache(),
+                            child: Text(str.en ? 'Clear' : 'مسح'),
+                          )
+                        : null,
                   ),
                   const Divider(height: 1),
                   ListTile(

@@ -1,11 +1,13 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../core/models.dart';
 import '../core/theme.dart';
 import '../core/youtube_local_puller.dart';
 import '../widgets/cinematic_effects.dart';
+import '../widgets/pro_paywall_sheet.dart';
 
 class ProcessScreen extends StatefulWidget {
   final NaqaaAppState state;
@@ -28,7 +30,9 @@ class _ProcessScreenState extends State<ProcessScreen> {
   late String _selectedMode;
   late bool _removeFatiha;
   late String _quality;
+  late double _silenceGap;
   String _sensitivity = 'normal';
+  String _activePreset = '';
   bool _showAdvanced = false;
   bool _submitting = false;
   double _uploadFraction = 0.0;
@@ -60,6 +64,43 @@ class _ProcessScreenState extends State<ProcessScreen> {
     _selectedMode = widget.initialMode ?? 'merged';
     _removeFatiha = s.removeFatiha;
     _quality = s.quality;
+    _silenceGap = s.silenceGap.clamp(0.2, 2.0);
+  }
+
+  void _applyPreset(String id) {
+    setState(() {
+      _activePreset = id;
+      switch (id) {
+        case 'recitation_smooth':
+          _selectedMode = 'merged';
+          _removeFatiha = true;
+          _quality = 'medium';
+          _sensitivity = 'normal';
+          _silenceGap = 0.7;
+          break;
+        case 'taraweeh':
+          _selectedMode = 'rakahs';
+          _removeFatiha = false;
+          _quality = 'medium';
+          _sensitivity = 'missed_fatiha';
+          _silenceGap = 0.9;
+          break;
+        case 'echo_mosque':
+          _selectedMode = 'merged';
+          _removeFatiha = true;
+          _quality = 'high';
+          _sensitivity = 'kept_takbeer';
+          _silenceGap = 0.8;
+          break;
+        case 'lite_clean':
+          _selectedMode = 'clean';
+          _removeFatiha = false;
+          _quality = 'low';
+          _sensitivity = 'normal';
+          _silenceGap = 0.5;
+          break;
+      }
+    });
   }
 
   @override
@@ -155,6 +196,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
             removeFatiha: _removeFatiha,
             quality: _quality,
             sensitivity: _sensitivity,
+            silenceGap: _silenceGap,
             onProgress: (p) {
               if (mounted) {
                 setState(() => _uploadFraction = (0.5 + p * 0.5).clamp(0.5, 1.0));
@@ -175,6 +217,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
             removeFatiha: _removeFatiha,
             quality: _quality,
             sensitivity: _sensitivity,
+            silenceGap: _silenceGap,
           );
         }
       } else {
@@ -190,6 +233,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
             removeFatiha: _removeFatiha,
             quality: _quality,
             sensitivity: _sensitivity,
+            silenceGap: _silenceGap,
             onProgress: (p) {
               if (mounted) setState(() => _uploadFraction = p);
             },
@@ -204,6 +248,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
             removeFatiha: _removeFatiha,
             quality: _quality,
             sensitivity: _sensitivity,
+            silenceGap: _silenceGap,
             onProgress: (p) {
               if (mounted) setState(() => _uploadFraction = p);
             },
@@ -212,7 +257,13 @@ class _ProcessScreenState extends State<ProcessScreen> {
       }
       widget.onJobStarted(job);
     } catch (e) {
-      setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      final msg = e.toString().replaceFirst('Exception: ', '');
+      if (mounted) {
+        setState(() => _error = msg);
+        if (e is ApiException && e.statusCode == 402) {
+          showProPaywallSheet(context, widget.state);
+        }
+      }
     } finally {
       if (pulledYt != null) {
         try {
@@ -402,6 +453,38 @@ class _ProcessScreenState extends State<ProcessScreen> {
 
           const SizedBox(height: 18),
           const Text(
+            'قوالب الاستوديو الجاهزة (ضبط تلقائي بنقرة)',
+            style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 8),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final p in const [
+                  ('recitation_smooth', 'مصحف مرتل متصل', Icons.auto_awesome_rounded),
+                  ('taraweeh', 'قيام وتراويح', Icons.nights_stay_outlined),
+                  ('echo_mosque', 'تسجيل مسجد بصدى', Icons.mosque_outlined),
+                  ('lite_clean', 'تنقية سريعة خفيفة', Icons.speed_rounded),
+                ])
+                  Padding(
+                    padding: const EdgeInsets.only(left: 8),
+                    child: ChoiceChip(
+                      avatar: Icon(p.$3, size: 16,
+                          color: _activePreset == p.$1
+                              ? NaqaaColors.goldSoft
+                              : NaqaaColors.emeraldBright),
+                      label: Text(p.$2, style: const TextStyle(fontSize: 12)),
+                      selected: _activePreset == p.$1,
+                      onSelected: (_) => _applyPreset(p.$1),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 16),
+          const Text(
             'اختر وضع المعالجة',
             style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
           ),
@@ -480,15 +563,28 @@ class _ProcessScreenState extends State<ProcessScreen> {
                           onChanged: (v) => setState(() => _removeFatiha = v),
                         ),
                         const SizedBox(height: 6),
-                        SegmentedButton<String>(
-                          segments: const [
-                            ButtonSegment(value: 'low', label: Text('128k')),
-                            ButtonSegment(value: 'medium', label: Text('192k')),
-                            ButtonSegment(value: 'high', label: Text('320k')),
-                          ],
-                          selected: {_quality},
-                          onSelectionChanged: (s) => setState(() => _quality = s.first),
-                        ),
+                        Builder(builder: (context) {
+                          final proLocked = widget.state.remoteConfig.monetizationEnabled &&
+                              widget.state.user?.isPro != true;
+                          return SegmentedButton<String>(
+                            segments: [
+                              const ButtonSegment(value: 'low', label: Text('128k')),
+                              const ButtonSegment(value: 'medium', label: Text('192k')),
+                              ButtonSegment(
+                                value: 'high',
+                                label: Text(proLocked ? '320k ★' : '320k'),
+                              ),
+                            ],
+                            selected: {_quality},
+                            onSelectionChanged: (s) {
+                              if (s.first == 'high' && proLocked) {
+                                showProPaywallSheet(context, widget.state);
+                                return;
+                              }
+                              setState(() => _quality = s.first);
+                            },
+                          );
+                        }),
                         const SizedBox(height: 12),
                         const Align(
                           alignment: Alignment.centerRight,
@@ -513,6 +609,31 @@ class _ProcessScreenState extends State<ProcessScreen> {
                               onSelected: (_) => setState(() => _sensitivity = opt.$1),
                             );
                           }).toList(),
+                        ),
+                        const SizedBox(height: 14),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text(
+                              'فجوة السكون بين السور والركعات:',
+                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                            ),
+                            Text(
+                              '${_silenceGap.toStringAsFixed(1)} ث',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w800,
+                                color: NaqaaColors.goldSoft,
+                              ),
+                            ),
+                          ],
+                        ),
+                        Slider(
+                          min: 0.2,
+                          max: 2.0,
+                          divisions: 9,
+                          value: _silenceGap,
+                          onChanged: (v) => setState(() => _silenceGap = v),
                         ),
                       ],
                     ),

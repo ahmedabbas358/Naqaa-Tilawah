@@ -21,6 +21,33 @@ class HistoryScreen extends StatefulWidget {
 class _HistoryScreenState extends State<HistoryScreen> {
   String _status = 'all';
 
+  String _sourceLabel(String src) {
+    switch (src) {
+      case 'youtube_local':
+        return 'يوتيوب محلي';
+      case 'url':
+      case 'url_local':
+        return 'رابط مباشر';
+      default:
+        return 'ملف صوتي';
+    }
+  }
+
+  String _modeLabel(String m) {
+    switch (m) {
+      case 'merged':
+        return 'مدمجة';
+      case 'separate':
+        return 'منفصلة';
+      case 'rakahs':
+        return 'ركعات كاملة';
+      case 'clean':
+        return 'تنقية';
+      default:
+        return m;
+    }
+  }
+
   (Color bg, Color fg, String label) _badge(String st) {
     switch (st) {
       case 'completed':
@@ -52,8 +79,29 @@ class _HistoryScreenState extends State<HistoryScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('السجل',
-                      style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('السجل',
+                          style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(999),
+                          color: NaqaaColors.emerald.withValues(alpha: 0.16),
+                          border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.35)),
+                        ),
+                        child: Text(
+                          '${items.length} عملية',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: NaqaaColors.goldSoft,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                   const SizedBox(height: 10),
                   SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
@@ -94,7 +142,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                               title: Text(j.title,
                                   style: const TextStyle(fontWeight: FontWeight.w700)),
                               subtitle: Text(
-                                '${j.mode} · ${j.rakahsDetected} ركعة${j.errorMsg.isNotEmpty ? '\n${j.errorMsg}' : ''}',
+                                '${_modeLabel(j.mode)} · ${_sourceLabel(j.sourceType)} · ${j.rakahsDetected} ركعة${j.errorMsg.isNotEmpty ? '\n${j.errorMsg}' : ''}',
                                 style: const TextStyle(fontSize: 12),
                               ),
                               trailing: Row(

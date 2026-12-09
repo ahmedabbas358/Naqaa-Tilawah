@@ -36,9 +36,28 @@ export interface RemoteConfig {
   max_upload_mb: number;
   rate_limit_sec: number;
   default_daily_quota: number;
+  free_daily_quota?: number;
+  monetization_enabled?: boolean;
+  pro_price_monthly_label?: string;
+  pro_price_yearly_label?: string;
+  pro_price_lifetime_label?: string;
+  pro_checkout_url?: string;
+  pro_contact_url?: string;
   guest_enabled: boolean;
   user_accounts_enabled?: boolean;
   email_verification_required?: boolean;
+}
+
+export interface LicenseKeyItem {
+  key_code: string;
+  plan_name: string;
+  duration_days: number;
+  max_devices: number;
+  redeemed_count: number;
+  redeemed_users: string[];
+  note: string;
+  active: boolean;
+  created_at: number;
 }
 
 export interface AnnouncementItem {
@@ -265,4 +284,31 @@ export const adminApi = {
         body: JSON.stringify(body),
       }
     ),
+
+  listLicenses: () =>
+    req<{ licenses: LicenseKeyItem[] }>("/api/v1/admin/licenses"),
+
+  createLicenses: (body: {
+    plan_name: string;
+    duration_days: number;
+    max_devices: number;
+    count: number;
+    note?: string;
+    custom_code?: string;
+  }) =>
+    req<{ licenses: LicenseKeyItem[] }>("/api/v1/admin/licenses", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  toggleLicense: (keyCode: string, active: boolean) =>
+    req<{ ok: boolean }>(`/api/v1/admin/licenses/${encodeURIComponent(keyCode)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ active }),
+    }),
+
+  deleteLicense: (keyCode: string) =>
+    req<{ ok: boolean }>(`/api/v1/admin/licenses/${encodeURIComponent(keyCode)}`, {
+      method: "DELETE",
+    }),
 };

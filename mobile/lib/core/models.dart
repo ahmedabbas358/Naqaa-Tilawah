@@ -16,6 +16,13 @@ class RemoteAppConfig {
   final int maxUploadMb;
   final int rateLimitSec;
   final int defaultDailyQuota;
+  final int freeDailyQuota;
+  final bool monetizationEnabled;
+  final String proPriceMonthlyLabel;
+  final String proPriceYearlyLabel;
+  final String proPriceLifetimeLabel;
+  final String proCheckoutUrl;
+  final String proContactUrl;
   final bool updateRequired;
   final bool emailVerificationRequired;
   final bool emailDeliveryConfigured;
@@ -36,6 +43,13 @@ class RemoteAppConfig {
     this.maxUploadMb = 120,
     this.rateLimitSec = 10,
     this.defaultDailyQuota = 50,
+    this.freeDailyQuota = 5,
+    this.monetizationEnabled = false,
+    this.proPriceMonthlyLabel = r'$2.99 / شهر',
+    this.proPriceYearlyLabel = r'$19.99 / سنة',
+    this.proPriceLifetimeLabel = r'$34.99 / مدى الحياة',
+    this.proCheckoutUrl = '',
+    this.proContactUrl = '',
     this.updateRequired = false,
     this.emailVerificationRequired = true,
     this.emailDeliveryConfigured = false,
@@ -81,6 +95,13 @@ class RemoteAppConfig {
       maxUploadMb: (cfg['max_upload_mb'] as num?)?.toInt() ?? 120,
       rateLimitSec: (cfg['rate_limit_sec'] as num?)?.toInt() ?? 10,
       defaultDailyQuota: (cfg['default_daily_quota'] as num?)?.toInt() ?? 50,
+      freeDailyQuota: (cfg['free_daily_quota'] as num?)?.toInt() ?? 5,
+      monetizationEnabled: cfg['monetization_enabled'] == true,
+      proPriceMonthlyLabel: (cfg['pro_price_monthly_label'] ?? r'$2.99 / شهر').toString(),
+      proPriceYearlyLabel: (cfg['pro_price_yearly_label'] ?? r'$19.99 / سنة').toString(),
+      proPriceLifetimeLabel: (cfg['pro_price_lifetime_label'] ?? r'$34.99 / مدى الحياة').toString(),
+      proCheckoutUrl: (cfg['pro_checkout_url'] ?? '').toString(),
+      proContactUrl: (cfg['pro_contact_url'] ?? '').toString(),
       updateRequired: payload['update_required'] == true,
       emailVerificationRequired:
           emailVerif['required'] != null ? emailVerif['required'] == true : cfg['email_verification_required'] != false,
@@ -146,6 +167,7 @@ class UserProfile {
   final String banReason;
   final int jobsCount;
   final double totalAudioSec;
+  final double? vipExpiresAt;
   final UserSettings settings;
 
   const UserProfile({
@@ -158,8 +180,18 @@ class UserProfile {
     this.banReason = '',
     this.jobsCount = 0,
     this.totalAudioSec = 0,
+    this.vipExpiresAt,
     this.settings = const UserSettings(),
   });
+
+  bool get isPro {
+    if (role == 'admin') return true;
+    if (role == 'vip') {
+      if (vipExpiresAt == null) return true;
+      return vipExpiresAt! * 1000 > DateTime.now().millisecondsSinceEpoch;
+    }
+    return false;
+  }
 
   factory UserProfile.fromJson(Map<String, dynamic> json) {
     return UserProfile(
@@ -172,6 +204,7 @@ class UserProfile {
       banReason: (json['ban_reason'] ?? '').toString(),
       jobsCount: (json['jobs_count'] as num?)?.toInt() ?? 0,
       totalAudioSec: (json['total_audio_sec'] as num?)?.toDouble() ?? 0,
+      vipExpiresAt: (json['vip_expires_at'] as num?)?.toDouble(),
       settings: UserSettings.fromJson(json['settings'] as Map<String, dynamic>?),
     );
   }

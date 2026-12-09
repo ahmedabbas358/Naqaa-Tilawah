@@ -517,9 +517,7 @@ class HomeScreen extends StatelessWidget {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                j.status == 'completed'
-                                    ? '${j.rakahsDetected} ركعات · نقاء ${j.purityScore}%'
-                                    : j.stageMsg,
+                                '${j.status == 'completed' ? '${j.rakahsDetected} ركعات · نقاء ${j.purityScore}%' : j.stageMsg}${state.cachedJobIds.contains(j.jobId) ? ' · أوفلاين ✓' : ''}',
                                 style: const TextStyle(fontSize: 12),
                               ),
                               if (j.status == 'completed' && j.surahs.isNotEmpty)

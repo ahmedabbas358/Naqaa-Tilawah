@@ -201,6 +201,46 @@ class _ResultsScreenState extends State<ResultsScreen> {
                         ),
                       ],
 
+                      if (job.analysis.originalSec > 0) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                            color: NaqaaColors.emerald.withValues(alpha: 0.08),
+                            border: Border.all(
+                              color: NaqaaColors.gold.withValues(alpha: 0.22),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceAround,
+                            children: [
+                              _BeforeAfterMetric(
+                                label: 'الأصل -> المنقّى',
+                                value:
+                                    '${_fmtDur(job.analysis.originalSec)} → ${_fmtDur(outputDur)}',
+                              ),
+                              Container(
+                                  width: 1,
+                                  height: 26,
+                                  color: NaqaaColors.gold.withValues(alpha: 0.22)),
+                              _BeforeAfterMetric(
+                                label: 'نقاء الإشارة SNR',
+                                value: '+${job.analysis.snrDb.toStringAsFixed(1)} dB',
+                              ),
+                              Container(
+                                  width: 1,
+                                  height: 26,
+                                  color: NaqaaColors.gold.withValues(alpha: 0.22)),
+                              _BeforeAfterMetric(
+                                label: 'المحرك',
+                                value: 'ML v${job.analysis.mlVersion}',
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+
                       if (surahs.isNotEmpty) ...[
                         const SizedBox(height: 14),
                         Wrap(
@@ -288,6 +328,51 @@ class _ResultsScreenState extends State<ResultsScreen> {
                           ),
                         ],
                       ),
+                      if (files.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          width: double.infinity,
+                          child: Builder(
+                            builder: (ctx) {
+                              final cached = widget.state.cachedJobIds.contains(job.jobId);
+                              final prog = widget.state.cacheDownloadProgress[job.jobId];
+                              return OutlinedButton.icon(
+                                onPressed: prog != null
+                                    ? null
+                                    : () async {
+                                        if (cached) {
+                                          await widget.state.removeJobOffline(job.jobId);
+                                        } else {
+                                          await widget.state.saveJobOffline(job);
+                                        }
+                                      },
+                                icon: prog != null
+                                    ? const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(strokeWidth: 2),
+                                      )
+                                    : Icon(
+                                        cached
+                                            ? Icons.offline_pin_rounded
+                                            : Icons.download_for_offline_outlined,
+                                        size: 18,
+                                        color: cached
+                                            ? NaqaaColors.emeraldBright
+                                            : NaqaaColors.gold,
+                                      ),
+                                label: Text(
+                                  prog != null
+                                      ? 'جاري الحفظ بدون نت (${(prog * 100).round()}%)...'
+                                      : (cached
+                                          ? 'محفوظ للاستماع بدون إنترنت ✓'
+                                          : 'حفظ للاستماع بدون إنترنت'),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 6),
                       TextButton.icon(
                         onPressed: widget.onOpenAnalysis,
@@ -529,6 +614,36 @@ class _TimeCompositionBar extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _BeforeAfterMetric extends StatelessWidget {
+  final String label;
+  final String value;
+
+  const _BeforeAfterMetric({required this.label, required this.value});
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.65);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          value,
+          style: const TextStyle(
+            fontWeight: FontWeight.w800,
+            fontSize: 12,
+            color: NaqaaColors.emeraldMint,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          label,
+          style: TextStyle(fontSize: 10, color: muted),
+        ),
+      ],
     );
   }
 }

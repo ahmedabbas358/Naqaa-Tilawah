@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Brain, LayoutDashboard, ListMusic, LogOut, RefreshCw, Sliders, Users } from "lucide-react";
+import { Brain, KeyRound, LayoutDashboard, ListMusic, LogOut, RefreshCw, Sliders, Users } from "lucide-react";
 import {
   adminApi,
   AdminUser,
@@ -9,19 +9,21 @@ import {
   AppJob,
   EmailDeliveryStatus,
   getStoredToken,
+  LicenseKeyItem,
   OverviewStats,
   RemoteConfig,
   setStoredToken,
 } from "@/lib/api";
 import AuthGate from "@/components/AuthGate";
 import JobsTab from "@/components/JobsTab";
+import LicensesTab from "@/components/LicensesTab";
 import MLTab from "@/components/MLTab";
 import OverviewTab from "@/components/OverviewTab";
 import { NaqaaBrandMark } from "@/components/NaqaaBrandMark";
 import RemoteControlTab from "@/components/RemoteControlTab";
 import UsersTab from "@/components/UsersTab";
 
-type TabId = "overview" | "remote" | "users" | "jobs" | "ml";
+type TabId = "overview" | "remote" | "users" | "licenses" | "jobs" | "ml";
 
 export default function AdminDashboardPage() {
   const [booting, setBooting] = useState(true);
@@ -40,13 +42,15 @@ export default function AdminDashboardPage() {
   const [userFilter, setUserFilter] = useState("all");
   const [jobs, setJobs] = useState<AppJob[]>([]);
   const [jobFilter, setJobFilter] = useState("all");
+  const [licenses, setLicenses] = useState<LicenseKeyItem[]>([]);
 
   const loadAll = useCallback(async () => {
-    const [ov, anns, us, js] = await Promise.all([
+    const [ov, anns, us, js, lic] = await Promise.all([
       adminApi.getOverview(),
       adminApi.listAnnouncements(),
       adminApi.listUsers(userSearch, userFilter),
       adminApi.listJobs(jobFilter),
+      adminApi.listLicenses().catch(() => ({ licenses: [] as LicenseKeyItem[] })),
     ]);
     setOverview(ov.overview);
     setConfig(ov.config);
@@ -55,6 +59,7 @@ export default function AdminDashboardPage() {
     setAnnouncements(anns.announcements);
     setUsers(us.users);
     setJobs(js.jobs);
+    setLicenses(lic.licenses || []);
   }, [userSearch, userFilter, jobFilter]);
 
   useEffect(() => {
@@ -121,6 +126,7 @@ export default function AdminDashboardPage() {
     { id: "overview", label: "نظرة عامة", icon: LayoutDashboard },
     { id: "remote", label: "التحكم بالتطبيق", icon: Sliders },
     { id: "users", label: "الأجهزة والإدارة", icon: Users },
+    { id: "licenses", label: "تراخيص برو", icon: KeyRound },
     { id: "jobs", label: "المعالجات", icon: ListMusic },
     { id: "ml", label: "التعلم الآلي", icon: Brain },
   ];
@@ -253,6 +259,10 @@ export default function AdminDashboardPage() {
             }}
             onReload={loadAll}
           />
+        )}
+
+        {tab === "licenses" && (
+          <LicensesTab licenses={licenses} onReload={loadAll} />
         )}
 
         {tab === "ml" && <MLTab ml={ml} onUpdated={(next) => setMl(next)} />}

@@ -100,6 +100,21 @@ class NaqaaApiClient {
     );
   }
 
+  Future<({UserProfile user, String message})> redeemLicenseKey(String key) async {
+    final res = await _client
+        .post(
+          Uri.parse('$cleanBase/api/v1/billing/redeem-license'),
+          headers: _headers(),
+          body: jsonEncode({'license_key': key.trim()}),
+        )
+        .timeout(_timeout);
+    final data = await _handle(res);
+    return (
+      user: UserProfile.fromJson(data['user'] as Map<String, dynamic>),
+      message: (data['message'] ?? 'تم التفعيل بنجاح').toString(),
+    );
+  }
+
   Future<({UserProfile user, int usedToday, int? dailyLimit})> getMe() async {
     final res = await _client
         .get(
@@ -119,6 +134,7 @@ class NaqaaApiClient {
   Future<UserProfile> updateSettings({
     String? quality,
     bool? removeFatiha,
+    double? silenceGap,
   }) async {
     final res = await _client
         .put(
@@ -127,6 +143,7 @@ class NaqaaApiClient {
           body: jsonEncode({
             'quality': ?quality,
             'remove_fatiha': ?removeFatiha,
+            'silence_gap': ?silenceGap,
           }),
         )
         .timeout(_timeout);
@@ -144,6 +161,7 @@ class NaqaaApiClient {
     bool removeFatiha = true,
     String quality = 'medium',
     String sensitivity = 'normal',
+    double silenceGap = 0.8,
     void Function(double fraction)? onProgress,
   }) async {
     if (bytes.length > _directUploadLimitBytes) {
@@ -158,6 +176,7 @@ class NaqaaApiClient {
         removeFatiha: removeFatiha,
         quality: quality,
         sensitivity: sensitivity,
+        silenceGap: silenceGap,
         onProgress: onProgress,
       );
     }
@@ -171,6 +190,7 @@ class NaqaaApiClient {
     req.fields['remove_fatiha'] = removeFatiha.toString();
     req.fields['quality'] = quality;
     req.fields['sensitivity'] = sensitivity;
+    req.fields['silence_gap'] = silenceGap.toStringAsFixed(2);
     req.files.add(http.MultipartFile.fromBytes('file', bytes, filename: filename));
     final streamed = await _client.send(req).timeout(_uploadTimeout);
     final res = await http.Response.fromStream(streamed).timeout(_uploadTimeout);
@@ -186,6 +206,7 @@ class NaqaaApiClient {
         removeFatiha: removeFatiha,
         quality: quality,
         sensitivity: sensitivity,
+        silenceGap: silenceGap,
         onProgress: onProgress,
       );
     }
@@ -205,6 +226,7 @@ class NaqaaApiClient {
     bool removeFatiha = true,
     String quality = 'medium',
     String sensitivity = 'normal',
+    double silenceGap = 0.8,
     void Function(double fraction)? onProgress,
   }) async {
     const int chunkSize = _directUploadLimitBytes;
@@ -225,6 +247,7 @@ class NaqaaApiClient {
             'remove_fatiha': removeFatiha,
             'quality': quality,
             'sensitivity': sensitivity,
+            'silence_gap': silenceGap,
           }),
         )
         .timeout(_timeout);
@@ -282,6 +305,7 @@ class NaqaaApiClient {
     bool removeFatiha = true,
     String quality = 'medium',
     String sensitivity = 'normal',
+    double silenceGap = 0.8,
   }) async {
     final res = await _client
         .post(
@@ -294,6 +318,7 @@ class NaqaaApiClient {
             'remove_fatiha': removeFatiha,
             'quality': quality,
             'sensitivity': sensitivity,
+            'silence_gap': silenceGap,
           }),
         )
         .timeout(_timeout);
