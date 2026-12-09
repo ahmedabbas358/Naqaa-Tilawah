@@ -23,7 +23,7 @@ class OfflineQuotaExceededException implements Exception {
 class NaqaaAppState extends ChangeNotifier {
   static const String appVersion = String.fromEnvironment(
     'NAQAA_APP_VERSION',
-    defaultValue: '1.7.1',
+    defaultValue: '1.8.0',
   );
   static const String defaultApiBase = String.fromEnvironment(
     'NAQAA_API_BASE',

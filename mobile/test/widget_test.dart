@@ -102,12 +102,12 @@ void main() {
     ];
     state.updateRemoteConfig(
       const RemoteAppConfig(
-        latestAppVersion: '1.8.0',
+        latestAppVersion: '1.9.0',
         forceUpdateUrl: 'https://github.com/ahmedabbas358/Naqaa-Tilawah/releases/latest',
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.textContaining('v1.8.0'), findsOneWidget);
+    expect(find.textContaining('v1.9.0'), findsOneWidget);
     expect(find.text('وِرد الاستماع اليومي'), findsOneWidget);
     expect(find.text('استماع اليوم'), findsOneWidget);
     expect(find.text('تصفح بالسور'), findsOneWidget);
