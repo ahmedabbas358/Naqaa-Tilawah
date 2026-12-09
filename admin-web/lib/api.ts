@@ -8,6 +8,11 @@ export interface AdminUser {
   telegram_username?: string;
   is_pro?: boolean;
   vip_expires_at?: number | null;
+  vip_source?: string;
+  vip_plan?: string;
+  is_comp_free?: boolean;
+  comp_reason?: string;
+  comp_granted_by?: string;
   display_name: string;
   role: "device" | "guest" | "user" | "vip" | "admin";
   is_banned: boolean;
@@ -47,10 +52,29 @@ export interface RemoteConfig {
   free_retention_days?: number;
   pro_retention_days?: number;
   monetization_enabled?: boolean;
+  payments_frozen?: boolean;
+  google_play_enabled?: boolean;
+  google_play_package_name?: string;
+  google_play_sku_monthly?: string;
+  google_play_sku_yearly?: string;
+  google_play_sku_lifetime?: string;
+  google_play_sku_b2b?: string;
+  apple_iap_enabled?: boolean;
+  apple_sku_monthly?: string;
+  apple_sku_yearly?: string;
+  apple_sku_lifetime?: string;
+  web_checkout_enabled?: boolean;
+  web_payment_provider?: string;
+  license_keys_enabled?: boolean;
   pro_price_monthly_label?: string;
   pro_price_yearly_label?: string;
   pro_price_lifetime_label?: string;
+  pro_price_b2b_label?: string;
   pro_checkout_url?: string;
+  pro_checkout_monthly_url?: string;
+  pro_checkout_yearly_url?: string;
+  pro_checkout_lifetime_url?: string;
+  pro_checkout_b2b_url?: string;
   pro_contact_url?: string;
   bot_enabled?: boolean;
   bot_maintenance_msg?: string;
@@ -84,6 +108,82 @@ export interface AuditLogEntry {
   created_at: number;
 }
 
+export interface PaymentGatewayStatus {
+  monetization_enabled: boolean;
+  payments_frozen: boolean;
+  google_play: {
+    enabled: boolean;
+    credentials_configured: boolean;
+    service_account_hint: string;
+    package_name: string;
+    skus: Record<string, string>;
+  };
+  apple_iap: {
+    enabled: boolean;
+    credentials_configured: boolean;
+    skus: Record<string, string>;
+  };
+  web_checkout: {
+    enabled: boolean;
+    provider: string;
+    webhook_secret_configured: boolean;
+    checkout_url: string;
+    checkout_urls: Record<string, string>;
+  };
+  license_keys: {
+    enabled: boolean;
+  };
+}
+
+export interface PaymentTransaction {
+  tx_id: string;
+  user_id: string;
+  user_display_name?: string;
+  user_telegram_username?: string;
+  platform: string;
+  gateway: string;
+  plan_id: string;
+  amount_cents: number;
+  currency: string;
+  status: string;
+  external_order_id: string;
+  license_key: string;
+  note: string;
+  actor_admin: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BillingReports {
+  window_days: number;
+  total_users: number;
+  active_pro: number;
+  paid_pro: number;
+  comp_free_pro: number;
+  expiring_7d: number;
+  conversion_pct: number;
+  paid_conversion_pct: number;
+  gross_revenue_cents: number;
+  refunded_cents: number;
+  net_revenue_cents: number;
+  completed_tx_count: number;
+  refunded_tx_count: number;
+  comp_tx_count: number;
+  recent_tx_count: number;
+  by_gateway: Array<{ gateway: string; count: number; revenue_cents: number; refunded_cents: number }>;
+  by_plan: Array<{ plan_id: string; count: number; revenue_cents: number }>;
+  daily_series: Array<{ date: string; revenue_cents: number; paid_count: number; comp_count: number; refund_count: number }>;
+}
+
+export interface BillingDashboardSnapshot {
+  reports: BillingReports;
+  gateways: PaymentGatewayStatus;
+  subscribers: AdminUser[];
+  transactions: PaymentTransaction[];
+  licenses: LicenseKeyItem[];
+  config: RemoteConfig;
+}
+
 export interface SecurityPosture {
   jwt_secret_env_configured: boolean;
   domain_separated_kdf: boolean;
@@ -99,6 +199,7 @@ export interface SecurityPosture {
   admin_mfa_enabled?: boolean;
   admin_setup_token_configured: boolean;
   billing_webhook_configured: boolean;
+  google_play_configured?: boolean;
   apple_iap_configured: boolean;
   release_sync_secret_configured: boolean;
   blob_storage_configured: boolean;
@@ -447,4 +548,94 @@ export const adminApi = {
       method: "POST",
       body: JSON.stringify({ current_password, code }),
     }),
+
+  getBillingDashboard: (params?: {
+    days?: number;
+    sub_filter?: string;
+    sub_search?: string;
+    tx_status?: string;
+    tx_gateway?: string;
+    tx_search?: string;
+  }) => {
+    const q = new URLSearchParams();
+    if (params?.days) q.set("days", String(params.days));
+    if (params?.sub_filter) q.set("sub_filter", params.sub_filter);
+    if (params?.sub_search) q.set("sub_search", params.sub_search);
+    if (params?.tx_status) q.set("tx_status", params.tx_status);
+    if (params?.tx_gateway) q.set("tx_gateway", params.tx_gateway);
+    if (params?.tx_search) q.set("tx_search", params.tx_search);
+    const qs = q.toString();
+    return req<BillingDashboardSnapshot>(`/api/v1/admin/billing/dashboard${qs ? `?${qs}` : ""}`);
+  },
+
+  grantCompFree: (body: {
+    user_id: string;
+    duration_days: number;
+    reason: string;
+    custom_daily_quota?: number | null;
+    custom_rate_sec?: number | null;
+  }) =>
+    req<{ ok: boolean; user: AdminUser; message: string }>("/api/v1/admin/billing/comp-grant", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  revokeSubscription: (body: { user_id: string; reason: string; deactivate_licenses?: boolean }) =>
+    req<{ ok: boolean; user: AdminUser; message: string }>("/api/v1/admin/billing/revoke-subscription", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  recordManualTx: (body: {
+    user_id?: string;
+    gateway: string;
+    plan_id: string;
+    amount_cents: number;
+    currency: string;
+    duration_days: number;
+    external_order_id?: string;
+    note?: string;
+    issue_license_key?: boolean;
+    max_devices?: number;
+  }) =>
+    req<{ ok: boolean; transaction: PaymentTransaction; license_key: string; user: AdminUser | null }>(
+      "/api/v1/admin/billing/transactions/manual",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  cancelOrRefundTx: (txId: string, body: { action: "refunded" | "cancelled"; reason?: string }) =>
+    req<{ ok: boolean; transaction: PaymentTransaction; affected_users: number }>(
+      `/api/v1/admin/billing/transactions/${encodeURIComponent(txId)}/cancel`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  emergencyFreezePayments: (freeze: boolean, reason = "") =>
+    req<{ ok: boolean; config: RemoteConfig; gateways: PaymentGatewayStatus }>(
+      "/api/v1/admin/billing/emergency-freeze",
+      {
+        method: "POST",
+        body: JSON.stringify({ freeze, reason }),
+      }
+    ),
+
+  downloadBillingCsv: async (status = "all", gateway = "all") => {
+    const res = await fetch(
+      `${BASE_URL}/api/v1/admin/billing/reports/export.csv?status=${encodeURIComponent(status)}&gateway=${encodeURIComponent(gateway)}`,
+      { credentials: "include", headers: { "X-Naqaa-CSRF": "1" } }
+    );
+    if (!res.ok) throw new Error("تعذر تصدير التقرير المالي.");
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `naqaa_financial_report_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
 };

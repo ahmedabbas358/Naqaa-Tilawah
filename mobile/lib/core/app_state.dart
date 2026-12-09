@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'api_client.dart';
+import 'billing_service.dart';
 import 'models.dart';
 import 'offline_cache.dart';
 import 'secure_store.dart';
@@ -22,7 +23,7 @@ class OfflineQuotaExceededException implements Exception {
 class NaqaaAppState extends ChangeNotifier {
   static const String appVersion = String.fromEnvironment(
     'NAQAA_APP_VERSION',
-    defaultValue: '1.6.0',
+    defaultValue: '1.7.0',
   );
   static const String defaultApiBase = String.fromEnvironment(
     'NAQAA_API_BASE',
@@ -50,6 +51,7 @@ class NaqaaAppState extends ChangeNotifier {
 
   final NaqaaApiClient api;
   final NaqaaSecureStore _secureStore;
+  final NaqaaStoreBilling storeBilling = NaqaaStoreBilling();
   final bool disableAudioPlugin;
   AudioPlayer? _playerInstance;
   AudioPlayer? get _player =>
@@ -360,6 +362,9 @@ class NaqaaAppState extends ChangeNotifier {
       final remote = await api.fetchAppConfig(appVersion: appVersion);
       remoteConfig = remote.config;
       announcements = remote.announcements;
+      if (storeBilling.isEnabledByRemoteConfig(remoteConfig)) {
+        storeBilling.ensureListening(verifyStoreReceipt, remoteConfig);
+      }
     } catch (_) {}
 
     if (api.token.isNotEmpty) {
@@ -883,9 +888,50 @@ class NaqaaAppState extends ChangeNotifier {
     return res.message;
   }
 
+  Future<String> verifyStoreReceipt({
+    required String platform,
+    required String productId,
+    required String purchaseToken,
+    required String receiptData,
+    required String transactionId,
+    required bool isSubscription,
+  }) async {
+    if (api.token.isEmpty) {
+      await ensureDeviceSession();
+    }
+    final res = await api.verifyIapPurchase(
+      platform: platform,
+      productId: productId,
+      purchaseToken: purchaseToken,
+      receiptData: receiptData,
+      transactionId: transactionId,
+      isSubscription: isSubscription,
+    );
+    user = res.user;
+    await refreshBillingStatus();
+    await refreshJobsAndAnalytics();
+    notifyListeners();
+    return res.message;
+  }
+
+  bool get isStoreIapEnabledForDevice =>
+      storeBilling.isEnabledByRemoteConfig(remoteConfig);
+
+  Future<void> startStorePurchase(String tier) async {
+    if (api.token.isEmpty) {
+      await ensureDeviceSession();
+    }
+    await storeBilling.purchaseTier(tier, remoteConfig, verifyStoreReceipt);
+  }
+
   Future<({bool restored, String message})> restorePurchases({String licenseKey = ''}) async {
     if (api.token.isEmpty) {
       await ensureDeviceSession();
+    }
+    if (isStoreIapEnabledForDevice && licenseKey.trim().isEmpty) {
+      try {
+        await storeBilling.restoreStorePurchases(remoteConfig, verifyStoreReceipt);
+      } catch (_) {}
     }
     final res = await api.restorePurchases(licenseKey: licenseKey);
     user = res.user;
@@ -1125,6 +1171,7 @@ class NaqaaAppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    storeBilling.dispose();
     _pollTimer?.cancel();
     _sleepTimer?.cancel();
     _playerInstance?.dispose();

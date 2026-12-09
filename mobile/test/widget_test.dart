@@ -102,12 +102,12 @@ void main() {
     ];
     state.updateRemoteConfig(
       const RemoteAppConfig(
-        latestAppVersion: '1.7.0',
+        latestAppVersion: '1.8.0',
         forceUpdateUrl: 'https://github.com/ahmedabbas358/Naqaa-Tilawah/releases/latest',
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.textContaining('v1.7.0'), findsOneWidget);
+    expect(find.textContaining('v1.8.0'), findsOneWidget);
     expect(find.text('وِرد الاستماع اليومي'), findsOneWidget);
     expect(find.text('استماع اليوم'), findsOneWidget);
     expect(find.text('تصفح بالسور'), findsOneWidget);
@@ -536,5 +536,26 @@ void main() {
     expect(state.api.token, isEmpty);
     expect(await vault.read('naqaa_jwt_v1'), isNull);
     expect(await vault.read('naqaa_device_secret_v1'), isNull);
+  });
+
+  test('Google Play & Apple IAP remain strictly disabled by default until admin enables them', () async {
+    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
+    final state = NaqaaAppState(disableAudioPlugin: true);
+    await state.init(skipRemoteFetch: true);
+
+    expect(state.remoteConfig.googlePlayEnabled, isFalse);
+    expect(state.remoteConfig.appleIapEnabled, isFalse);
+    expect(state.remoteConfig.paymentsFrozen, isFalse);
+    expect(state.isStoreIapEnabledForDevice, isFalse);
+
+    // Even when googlePlayEnabled is true, paymentsFrozen immediately overrides and disables store checkout
+    state.updateRemoteConfig(
+      const RemoteAppConfig(
+        monetizationEnabled: true,
+        googlePlayEnabled: true,
+        paymentsFrozen: true,
+      ),
+    );
+    expect(state.isStoreIapEnabledForDevice, isFalse);
   });
 }

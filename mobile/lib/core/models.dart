@@ -20,10 +20,28 @@ class RemoteAppConfig {
   final int freeOfflineLimit;
   final int freeRetentionDays;
   final bool monetizationEnabled;
+  final bool paymentsFrozen;
+  final bool googlePlayEnabled;
+  final String googlePlayPackageName;
+  final String googlePlaySkuMonthly;
+  final String googlePlaySkuYearly;
+  final String googlePlaySkuLifetime;
+  final String googlePlaySkuB2b;
+  final bool appleIapEnabled;
+  final String appleSkuMonthly;
+  final String appleSkuYearly;
+  final String appleSkuLifetime;
+  final bool webCheckoutEnabled;
+  final bool licenseKeysEnabled;
   final String proPriceMonthlyLabel;
   final String proPriceYearlyLabel;
   final String proPriceLifetimeLabel;
+  final String proPriceB2bLabel;
   final String proCheckoutUrl;
+  final String proCheckoutMonthlyUrl;
+  final String proCheckoutYearlyUrl;
+  final String proCheckoutLifetimeUrl;
+  final String proCheckoutB2bUrl;
   final String proContactUrl;
   final bool updateRequired;
   final bool emailVerificationRequired;
@@ -49,15 +67,74 @@ class RemoteAppConfig {
     this.freeOfflineLimit = 5,
     this.freeRetentionDays = 7,
     this.monetizationEnabled = false,
+    this.paymentsFrozen = false,
+    this.googlePlayEnabled = false,
+    this.googlePlayPackageName = 'com.naqaatilawah.naqaa_tilawah',
+    this.googlePlaySkuMonthly = 'naqaa_pro_monthly',
+    this.googlePlaySkuYearly = 'naqaa_pro_yearly',
+    this.googlePlaySkuLifetime = 'naqaa_pro_lifetime',
+    this.googlePlaySkuB2b = 'naqaa_pro_mosque_b2b',
+    this.appleIapEnabled = false,
+    this.appleSkuMonthly = 'com.naqaatilawah.pro.monthly',
+    this.appleSkuYearly = 'com.naqaatilawah.pro.yearly',
+    this.appleSkuLifetime = 'com.naqaatilawah.pro.lifetime',
+    this.webCheckoutEnabled = false,
+    this.licenseKeysEnabled = true,
     this.proPriceMonthlyLabel = r'$2.99 / شهر',
     this.proPriceYearlyLabel = r'$19.99 / سنة',
     this.proPriceLifetimeLabel = r'$34.99 / مدى الحياة',
+    this.proPriceB2bLabel = r'$79 / سنة',
     this.proCheckoutUrl = '',
+    this.proCheckoutMonthlyUrl = '',
+    this.proCheckoutYearlyUrl = '',
+    this.proCheckoutLifetimeUrl = '',
+    this.proCheckoutB2bUrl = '',
     this.proContactUrl = '',
     this.updateRequired = false,
     this.emailVerificationRequired = true,
     this.emailDeliveryConfigured = false,
   });
+
+  String checkoutUrlForTier(String tier) {
+    switch (tier) {
+      case 'monthly':
+        return proCheckoutMonthlyUrl.isNotEmpty ? proCheckoutMonthlyUrl : proCheckoutUrl;
+      case 'yearly':
+        return proCheckoutYearlyUrl.isNotEmpty ? proCheckoutYearlyUrl : proCheckoutUrl;
+      case 'lifetime':
+        return proCheckoutLifetimeUrl.isNotEmpty ? proCheckoutLifetimeUrl : proCheckoutUrl;
+      case 'b2b':
+        return proCheckoutB2bUrl.isNotEmpty ? proCheckoutB2bUrl : proCheckoutUrl;
+      default:
+        return proCheckoutUrl;
+    }
+  }
+
+  String googlePlaySkuForTier(String tier) {
+    switch (tier) {
+      case 'monthly':
+        return googlePlaySkuMonthly;
+      case 'yearly':
+        return googlePlaySkuYearly;
+      case 'lifetime':
+        return googlePlaySkuLifetime;
+      case 'b2b':
+        return googlePlaySkuB2b;
+      default:
+        return googlePlaySkuYearly;
+    }
+  }
+
+  String appleSkuForTier(String tier) {
+    switch (tier) {
+      case 'monthly':
+        return appleSkuMonthly;
+      case 'lifetime':
+        return appleSkuLifetime;
+      default:
+        return appleSkuYearly;
+    }
+  }
 
   String resolveDownloadUrl(TargetPlatform platform, {required bool isWeb}) {
     if (isWeb && (platformDownloadUrls['web']?.isNotEmpty == true)) {
@@ -103,10 +180,28 @@ class RemoteAppConfig {
       freeOfflineLimit: (cfg['free_offline_limit'] as num?)?.toInt() ?? 5,
       freeRetentionDays: (cfg['free_retention_days'] as num?)?.toInt() ?? 7,
       monetizationEnabled: cfg['monetization_enabled'] == true,
+      paymentsFrozen: cfg['payments_frozen'] == true,
+      googlePlayEnabled: cfg['google_play_enabled'] == true,
+      googlePlayPackageName: (cfg['google_play_package_name'] ?? 'com.naqaatilawah.naqaa_tilawah').toString(),
+      googlePlaySkuMonthly: (cfg['google_play_sku_monthly'] ?? 'naqaa_pro_monthly').toString(),
+      googlePlaySkuYearly: (cfg['google_play_sku_yearly'] ?? 'naqaa_pro_yearly').toString(),
+      googlePlaySkuLifetime: (cfg['google_play_sku_lifetime'] ?? 'naqaa_pro_lifetime').toString(),
+      googlePlaySkuB2b: (cfg['google_play_sku_b2b'] ?? 'naqaa_pro_mosque_b2b').toString(),
+      appleIapEnabled: cfg['apple_iap_enabled'] == true,
+      appleSkuMonthly: (cfg['apple_sku_monthly'] ?? 'com.naqaatilawah.pro.monthly').toString(),
+      appleSkuYearly: (cfg['apple_sku_yearly'] ?? 'com.naqaatilawah.pro.yearly').toString(),
+      appleSkuLifetime: (cfg['apple_sku_lifetime'] ?? 'com.naqaatilawah.pro.lifetime').toString(),
+      webCheckoutEnabled: cfg['web_checkout_enabled'] == true,
+      licenseKeysEnabled: cfg['license_keys_enabled'] != false,
       proPriceMonthlyLabel: (cfg['pro_price_monthly_label'] ?? r'$2.99 / شهر').toString(),
       proPriceYearlyLabel: (cfg['pro_price_yearly_label'] ?? r'$19.99 / سنة').toString(),
       proPriceLifetimeLabel: (cfg['pro_price_lifetime_label'] ?? r'$34.99 / مدى الحياة').toString(),
+      proPriceB2bLabel: (cfg['pro_price_b2b_label'] ?? r'$79 / سنة').toString(),
       proCheckoutUrl: (cfg['pro_checkout_url'] ?? '').toString(),
+      proCheckoutMonthlyUrl: (cfg['pro_checkout_monthly_url'] ?? '').toString(),
+      proCheckoutYearlyUrl: (cfg['pro_checkout_yearly_url'] ?? '').toString(),
+      proCheckoutLifetimeUrl: (cfg['pro_checkout_lifetime_url'] ?? '').toString(),
+      proCheckoutB2bUrl: (cfg['pro_checkout_b2b_url'] ?? '').toString(),
       proContactUrl: (cfg['pro_contact_url'] ?? '').toString(),
       updateRequired: payload['update_required'] == true,
       emailVerificationRequired:
@@ -174,6 +269,9 @@ class UserProfile {
   final int jobsCount;
   final double totalAudioSec;
   final double? vipExpiresAt;
+  final bool isCompFree;
+  final String vipSource;
+  final String compReason;
   final UserSettings settings;
 
   const UserProfile({
@@ -187,6 +285,9 @@ class UserProfile {
     this.jobsCount = 0,
     this.totalAudioSec = 0,
     this.vipExpiresAt,
+    this.isCompFree = false,
+    this.vipSource = '',
+    this.compReason = '',
     this.settings = const UserSettings(),
   });
 
@@ -218,6 +319,9 @@ class UserProfile {
       jobsCount: (json['jobs_count'] as num?)?.toInt() ?? 0,
       totalAudioSec: (json['total_audio_sec'] as num?)?.toDouble() ?? 0,
       vipExpiresAt: (json['vip_expires_at'] as num?)?.toDouble(),
+      isCompFree: json['is_comp_free'] == true,
+      vipSource: (json['vip_source'] ?? '').toString(),
+      compReason: (json['comp_reason'] ?? '').toString(),
       settings: UserSettings.fromJson(json['settings'] as Map<String, dynamic>?),
     );
   }

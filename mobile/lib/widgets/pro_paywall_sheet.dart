@@ -1,4 +1,5 @@
 import 'dart:ui';
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/app_state.dart';
@@ -120,6 +121,38 @@ class _ProPaywallSheetState extends State<_ProPaywallSheet> {
     }
   }
 
+  Future<void> _buyViaStore() async {
+    setState(() {
+      _busy = true;
+      _err = '';
+      _ok = '';
+    });
+    widget.state.storeBilling.onStatusMessage = (msg, {bool isError = false}) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        if (isError) {
+          _err = msg;
+        } else {
+          _ok = msg;
+        }
+      });
+    };
+    try {
+      await widget.state.startStorePurchase(_selectedTier);
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _err = e.toString().replaceFirst('Exception: ', '');
+        });
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -127,8 +160,13 @@ class _ProPaywallSheetState extends State<_ProPaywallSheet> {
       builder: (context, _) {
         final cfg = widget.state.remoteConfig;
         final isPro = widget.state.user?.isPro == true;
-        final checkoutUrl = cfg.proCheckoutUrl.trim();
+        final isCompFree = widget.state.user?.isCompFree == true;
+        final paymentsFrozen = cfg.paymentsFrozen;
+        final storeIapOpen = widget.state.isStoreIapEnabledForDevice;
+        final webCheckoutOpen = cfg.webCheckoutEnabled && !paymentsFrozen;
+        final checkoutUrl = webCheckoutOpen ? cfg.checkoutUrlForTier(_selectedTier).trim() : '';
         final contactUrl = cfg.proContactUrl.trim();
+        final isAndroid = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
         final plans = [
           (
             id: 'monthly',
@@ -154,7 +192,7 @@ class _ProPaywallSheetState extends State<_ProPaywallSheet> {
           (
             id: 'b2b',
             label: 'المساجد B2B',
-            price: '\$79 / سنة',
+            price: cfg.proPriceB2bLabel,
             sub: '5 أجهزة',
             badge: 'مؤسسات',
           ),
@@ -284,8 +322,44 @@ class _ProPaywallSheetState extends State<_ProPaywallSheet> {
                           );
                         }).toList(),
                       ),
-                      if (checkoutUrl.isNotEmpty || contactUrl.isNotEmpty) ...[
+                      if (paymentsFrozen) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                            color: Colors.teal.withValues(alpha: 0.18),
+                            border: Border.all(color: NaqaaColors.emeraldMint.withValues(alpha: 0.4)),
+                          ),
+                          child: const Text(
+                            'المدفوعات متوقفة مؤقتاً من لوحة التحكم — استمتع بالتطبيق بدون حواجز دفع.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: NaqaaColors.emeraldMint, fontSize: 12, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ],
+                      if (storeIapOpen || checkoutUrl.isNotEmpty || contactUrl.isNotEmpty) ...[
                         const SizedBox(height: 14),
+                        if (storeIapOpen) ...[
+                          SizedBox(
+                            height: 48,
+                            child: FilledButton.icon(
+                              style: FilledButton.styleFrom(
+                                backgroundColor: NaqaaColors.emeraldBright,
+                                foregroundColor: Colors.white,
+                              ),
+                              onPressed: _busy ? null : _buyViaStore,
+                              icon: const Icon(Icons.verified_user_rounded),
+                              label: Text(
+                                isAndroid
+                                    ? 'اشترك عبر Google Play'
+                                    : 'اشترك عبر App Store',
+                                style: const TextStyle(fontWeight: FontWeight.w800),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                        ],
                         Row(
                           children: [
                             if (checkoutUrl.isNotEmpty)
@@ -332,13 +406,18 @@ class _ProPaywallSheetState extends State<_ProPaywallSheet> {
                               Row(
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
-                                  const Icon(Icons.verified_rounded, color: NaqaaColors.emeraldMint),
+                                  Icon(
+                                    isCompFree ? Icons.card_giftcard_rounded : Icons.verified_rounded,
+                                    color: NaqaaColors.emeraldMint,
+                                  ),
                                   const SizedBox(width: 8),
                                   Flexible(
                                     child: Text(
-                                      widget.state.vipDaysRemaining != null
-                                          ? 'باقة نقاء برو VIP فعّالة (متبقي ${widget.state.vipDaysRemaining} يوم) ✓'
-                                          : 'باقة نقاء برو VIP مفعّلة على هذا الجهاز ✓',
+                                      isCompFree
+                                          ? 'تم منحك باقة نقاء برو VIP مجاناً من الإدارة ✓'
+                                          : widget.state.vipDaysRemaining != null
+                                              ? 'باقة نقاء برو VIP فعّالة (متبقي ${widget.state.vipDaysRemaining} يوم) ✓'
+                                              : 'باقة نقاء برو VIP مفعّلة على هذا الجهاز ✓',
                                       style: const TextStyle(
                                         color: NaqaaColors.emeraldMint,
                                         fontWeight: FontWeight.w800,

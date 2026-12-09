@@ -63,6 +63,12 @@ from auth import (
     verify_password,
     verify_totp_code,
 )
+from billing_gateways import (
+    get_payment_gateways_status,
+    is_google_play_credentials_configured,
+    verify_google_play_purchase,
+    verify_web_payment_signature,
+)
 from config import DOWNLOADS_DIR
 from emailer import get_email_delivery_status, send_verification_email, validate_real_email
 from ml_benchmark import run_ml_benchmark
@@ -542,6 +548,44 @@ class VerifyIapIn(BaseModel):
     receipt_data: str = ""
     purchase_token: str = ""
     transaction_id: str = ""
+    is_subscription: Optional[bool] = None
+
+
+class AdminCompGrantIn(BaseModel):
+    user_id: str = Field(min_length=2, max_length=64)
+    duration_days: int = Field(ge=0, le=36500, default=0)
+    reason: str = Field(default="إعفاء مجاني من الإدارة", max_length=200)
+    custom_daily_quota: Optional[int] = Field(default=None, ge=0, le=100000)
+    custom_rate_sec: Optional[int] = Field(default=None, ge=0, le=3600)
+
+
+class AdminRevokeSubIn(BaseModel):
+    user_id: str = Field(min_length=2, max_length=64)
+    reason: str = Field(default="إلغاء الاشتراك من لوحة التحكم", max_length=200)
+    deactivate_licenses: bool = True
+
+
+class AdminManualTxIn(BaseModel):
+    user_id: str = ""
+    gateway: str = Field(default="manual", max_length=32)
+    plan_id: str = Field(default="yearly", max_length=40)
+    amount_cents: int = Field(ge=0, le=100000000, default=0)
+    currency: str = Field(default="USD", max_length=8)
+    duration_days: int = Field(ge=0, le=36500, default=365)
+    external_order_id: str = Field(default="", max_length=120)
+    note: str = Field(default="", max_length=240)
+    issue_license_key: bool = False
+    max_devices: int = Field(ge=1, le=500, default=3)
+
+
+class AdminCancelTxIn(BaseModel):
+    action: str = Field(default="refunded", pattern="^(refunded|cancelled)$")
+    reason: str = Field(default="", max_length=200)
+
+
+class AdminEmergencyFreezeIn(BaseModel):
+    freeze: bool = True
+    reason: str = Field(default="", max_length=200)
 
 
 class CreateLicenseIn(BaseModel):
@@ -1140,6 +1184,9 @@ def get_billing_status(user: dict = Depends(get_active_user)):
             "duration_days": 30,
             "max_devices": 3,
             "badge": "",
+            "google_play_sku": cfg.get("google_play_sku_monthly", "naqaa_pro_monthly"),
+            "apple_sku": cfg.get("apple_sku_monthly", "com.naqaatilawah.pro.monthly"),
+            "checkout_url": cfg.get("pro_checkout_monthly_url") or cfg.get("pro_checkout_url", ""),
         },
         {
             "id": "pro_yearly",
@@ -1150,6 +1197,9 @@ def get_billing_status(user: dict = Depends(get_active_user)):
             "duration_days": 365,
             "max_devices": 3,
             "badge": "الأكثر توفيراً 44%",
+            "google_play_sku": cfg.get("google_play_sku_yearly", "naqaa_pro_yearly"),
+            "apple_sku": cfg.get("apple_sku_yearly", "com.naqaatilawah.pro.yearly"),
+            "checkout_url": cfg.get("pro_checkout_yearly_url") or cfg.get("pro_checkout_url", ""),
         },
         {
             "id": "pro_lifetime",
@@ -1160,24 +1210,43 @@ def get_billing_status(user: dict = Depends(get_active_user)):
             "duration_days": 0,
             "max_devices": 3,
             "badge": "دفعة واحدة",
+            "google_play_sku": cfg.get("google_play_sku_lifetime", "naqaa_pro_lifetime"),
+            "apple_sku": cfg.get("apple_sku_lifetime", "com.naqaatilawah.pro.lifetime"),
+            "checkout_url": cfg.get("pro_checkout_lifetime_url") or cfg.get("pro_checkout_url", ""),
         },
         {
             "id": "pro_mosque_b2b",
             "tier": "b2b",
             "title_ar": "باقة المساجد والقُراء (5 أجهزة)",
             "title_en": "Mosque & Reciter Studio (5 Seats)",
-            "price_label": "$79 / سنوياً",
+            "price_label": cfg.get("pro_price_b2b_label", "$79 / سنوياً"),
             "duration_days": 365,
             "max_devices": 5,
             "badge": "للمؤسسات B2B",
+            "google_play_sku": cfg.get("google_play_sku_b2b", "naqaa_pro_mosque_b2b"),
+            "apple_sku": "",
+            "checkout_url": cfg.get("pro_checkout_b2b_url") or cfg.get("pro_checkout_url", ""),
         },
     ]
+    payments_frozen = bool(cfg.get("payments_frozen", False))
     return {
         "is_pro": is_pro,
+        "is_comp_free": bool(user.get("is_comp_free", False)),
+        "comp_reason": str(user.get("comp_reason") or ""),
+        "vip_source": str(user.get("vip_source") or ""),
+        "vip_plan": str(user.get("vip_plan") or ""),
         "role": user.get("role", "device"),
         "vip_expires_at": exp,
         "days_remaining": days_remaining,
-        "monetization_enabled": monetized,
+        "monetization_enabled": monetized and not payments_frozen,
+        "payments_frozen": payments_frozen,
+        "gateways": {
+            "google_play_enabled": bool(cfg.get("google_play_enabled", False)) and not payments_frozen,
+            "apple_iap_enabled": bool(cfg.get("apple_iap_enabled", False)) and not payments_frozen,
+            "web_checkout_enabled": bool(cfg.get("web_checkout_enabled", False)) and not payments_frozen,
+            "license_keys_enabled": bool(cfg.get("license_keys_enabled", True)),
+            "web_payment_provider": str(cfg.get("web_payment_provider") or "lemonsqueezy"),
+        },
         "licenses": licenses,
         "limits": {
             "used_today": used_today,
@@ -1241,6 +1310,9 @@ def restore_purchases(
 
 @app.post("/api/v1/billing/redeem-license")
 def redeem_license_key(body: RedeemLicenseIn, request: Request, user: dict = Depends(get_active_user)):
+    cfg = app_store.get_all_config()
+    if not cfg.get("license_keys_enabled", True):
+        raise HTTPException(status_code=403, detail="تفعيل مفاتيح التراخيص موقوف مؤقتاً من لوحة التحكم.")
     rl_key = f"{user['user_id']}:{_client_ip(request)}"
     allowed, retry_s = app_store.check_auth_rate_limit("license_redeem", rl_key, max_attempts=6, window_sec=900)
     if not allowed:
@@ -1253,6 +1325,18 @@ def redeem_license_key(body: RedeemLicenseIn, request: Request, user: dict = Dep
         app_store.record_auth_failure("license_redeem", rl_key)
         raise HTTPException(status_code=400, detail=err or "تعذر تفعيل رمز الترخيص.")
     app_store.clear_auth_failures("license_redeem", rl_key)
+    lic = app_store.get_license_key(body.license_key)
+    app_store.record_payment_transaction(
+        user_id=user["user_id"],
+        platform=str(user.get("platform") or "app"),
+        gateway="license_key",
+        plan_id=str((lic or {}).get("plan_name") or "pro"),
+        amount_cents=0,
+        currency="USD",
+        status="completed",
+        license_key=body.license_key.strip().upper(),
+        note=f"تفعيل مفتاح ترخيص ({(lic or {}).get('note') or 'VIP'})",
+    )
     return {
         "ok": True,
         "user": updated,
@@ -1261,17 +1345,32 @@ def redeem_license_key(body: RedeemLicenseIn, request: Request, user: dict = Dep
 
 
 @app.post("/api/v1/billing/verify-iap")
-def verify_store_iap(body: VerifyIapIn, user: dict = Depends(get_active_user)):
-    """Verify Google Play / Apple App Store receipt server-side with replay protection."""
-    tx_id = (body.transaction_id or "").strip()[:120]
-    if tx_id:
-        existing_tx = app_store.get_system_kv(f"iap_tx:{body.platform}:{tx_id}")
+def verify_store_iap(body: VerifyIapIn, request: Request, user: dict = Depends(get_active_user)):
+    """Verify Google Play / Apple App Store receipt server-side with admin toggle & replay protection."""
+    cfg = app_store.get_all_config()
+    if cfg.get("payments_frozen", False):
+        raise HTTPException(status_code=403, detail="المدفوعات مجمدة حالياً من لوحة التحكم الإدارية.")
+
+    raw_token = (body.purchase_token or body.receipt_data or "").strip()
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()[:40] if raw_token else ""
+    tx_key_id = (body.transaction_id or token_hash or "").strip()[:120]
+    if tx_key_id:
+        existing_tx = app_store.get_system_kv(f"iap_tx:{body.platform}:{tx_key_id}")
         if isinstance(existing_tx, dict) and existing_tx.get("user_id") != user["user_id"]:
             raise HTTPException(status_code=409, detail="هذا الإيصال مستخدم بالفعل على جهاز آخر.")
 
-    dur_days = 0 if "lifetime" in body.product_id.lower() else (365 if "year" in body.product_id.lower() else 30)
+    sku_low = body.product_id.lower()
+    is_lifetime = "lifetime" in sku_low or "permanent" in sku_low
+    dur_days = 0 if is_lifetime else (365 if ("year" in sku_low or "b2b" in sku_low or "mosque" in sku_low) else 30)
+    plan_id = "lifetime" if is_lifetime else ("b2b" if ("b2b" in sku_low or "mosque" in sku_low) else ("yearly" if "year" in sku_low else "monthly"))
+    est_cents = {"monthly": 299, "yearly": 1999, "lifetime": 3499, "b2b": 7900}.get(plan_id, 1999)
 
     if body.platform == "ios":
+        if not cfg.get("apple_iap_enabled", False):
+            raise HTTPException(
+                status_code=403,
+                detail="الدفع عبر Apple App Store مغلق حالياً من لوحة التحكم حتى نشر التطبيق.",
+            )
         apple_secret = os.getenv("APPLE_SHARED_SECRET", "").strip()
         if not apple_secret:
             raise HTTPException(
@@ -1292,32 +1391,102 @@ def verify_store_iap(body: VerifyIapIn, user: dict = Depends(get_active_user)):
                 continue
             if status != 0:
                 raise HTTPException(status_code=402, detail=f"تعذر التحقق من إيصال App Store (رمز {status}).")
-            if tx_id:
-                app_store.set_system_kv(f"iap_tx:{body.platform}:{tx_id}", {"user_id": user["user_id"], "at": time.time()})
-            updated = app_store.grant_vip_subscription(user["user_id"], duration_days=dur_days)
+            if tx_key_id:
+                app_store.set_system_kv(f"iap_tx:{body.platform}:{tx_key_id}", {"user_id": user["user_id"], "at": time.time()})
+            updated = app_store.grant_vip_subscription(
+                user["user_id"], duration_days=dur_days, vip_source="apple_iap", vip_plan=plan_id
+            )
+            app_store.record_payment_transaction(
+                user_id=user["user_id"],
+                platform="ios",
+                gateway="apple_iap",
+                plan_id=plan_id,
+                amount_cents=est_cents,
+                currency="USD",
+                status="completed",
+                external_order_id=body.transaction_id or tx_key_id,
+                purchase_token_hash=token_hash,
+                note=f"Apple IAP verified ({body.product_id})",
+            )
             return {"ok": True, "user": updated, "message": "تم التحقق من الشراء وتفعيل باقة نقاء برو ✓"}
         raise HTTPException(status_code=402, detail="فشل التحقق من إيصال App Store.")
 
-    raise HTTPException(
-        status_code=501,
-        detail="التحقق التلقائي من فواتير Google Play يتطلب ربط GOOGLE_PLAY_SERVICE_ACCOUNT_JSON؛ يمكنك التفعيل عبر رمز ترخيص NQ-PRO.",
+    # Google Play Billing (Android) — strictly locked until admin enables `google_play_enabled`
+    if not cfg.get("google_play_enabled", False):
+        raise HTTPException(
+            status_code=403,
+            detail="الدفع عبر Google Play مغلق حالياً من لوحة التحكم حتى نشر التطبيق على المتجر.",
+        )
+
+    is_sub = (not is_lifetime) if body.is_subscription is None else bool(body.is_subscription)
+    pkg = str(cfg.get("google_play_package_name") or "com.naqaatilawah.naqaa_tilawah")
+    ok, details, gp_err = verify_google_play_purchase(
+        package_name=pkg,
+        product_id=body.product_id,
+        purchase_token=body.purchase_token,
+        is_subscription=is_sub,
     )
+    if not ok:
+        raise HTTPException(status_code=int(details.get("code") or 402), detail=gp_err)
+
+    order_id = str(details.get("order_id") or body.transaction_id or tx_key_id)
+    if tx_key_id:
+        app_store.set_system_kv(
+            f"iap_tx:android:{tx_key_id}",
+            {"user_id": user["user_id"], "order_id": order_id, "at": time.time()},
+        )
+    updated = app_store.grant_vip_subscription(
+        user["user_id"],
+        duration_days=int(details.get("duration_days") if details.get("duration_days") is not None else dur_days),
+        vip_source="google_play",
+        vip_plan=plan_id,
+        expires_at=details.get("expires_at"),
+    )
+    app_store.record_payment_transaction(
+        user_id=user["user_id"],
+        platform="android",
+        gateway="google_play",
+        plan_id=plan_id,
+        amount_cents=est_cents,
+        currency="USD",
+        status="completed",
+        external_order_id=order_id,
+        purchase_token_hash=token_hash,
+        note=f"Google Play verified ({body.product_id})",
+    )
+    app_store.record_audit_log(
+        "google_play_purchase_verified",
+        actor_id=user["user_id"],
+        target=order_id[:80],
+        details={"product_id": body.product_id, "plan": plan_id},
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "user": updated, "order_id": order_id, "message": "تم التحقق من شراء Google Play وتفعيل نقاء برو ✓"}
 
 
 @app.post("/api/v1/webhooks/payment")
 async def billing_payment_webhook(
     request: Request,
     x_signature: Optional[str] = Header(default=None),
+    paddle_signature: Optional[str] = Header(default=None),
+    stripe_signature: Optional[str] = Header(default=None),
+    x_paymob_hmac: Optional[str] = Header(default=None),
 ):
-    """Cryptographically verified HMAC-SHA256 webhook for LemonSqueezy / Paddle / Paymob automation."""
+    """Cryptographically verified webhook for LemonSqueezy / Paddle / Paymob / Moyasar / Stripe."""
     secret = os.getenv("BILLING_WEBHOOK_SECRET", "").strip()
     if not secret:
         raise HTTPException(status_code=503, detail="BILLING_WEBHOOK_SECRET غير مضبوط في الخادم.")
 
     raw_body = await request.body()
-    expected_hex = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    provided = (x_signature or "").strip().lower().removeprefix("sha256=")
-    if not provided or not hmac.compare_digest(provided, expected_hex.lower()):
+    sig_ok, detected_gw = verify_web_payment_signature(
+        raw_body,
+        secret,
+        x_signature=x_signature,
+        paddle_signature=paddle_signature,
+        stripe_signature=stripe_signature,
+        paymob_hmac=x_paymob_hmac,
+    )
+    if not sig_ok:
         raise HTTPException(status_code=401, detail="توقيع إشعار الدفع غير صالح.")
 
     try:
@@ -1339,6 +1508,7 @@ async def billing_payment_webhook(
         or "order_created"
     ).strip().lower()
     if any(k in event_name for k in ("refund", "chargeback", "cancel", "revok")):
+        app_store.mark_order_transactions_refunded(order_id, reason=f"Webhook: {event_name}")
         if isinstance(existing, dict) and existing.get("license"):
             revoked_users = app_store.revoke_license_and_users(existing["license"])
             app_store.set_system_kv(
@@ -1355,12 +1525,24 @@ async def billing_payment_webhook(
             return {"ok": True, "revoked": True, "order_id": order_id, "license": existing["license"]}
         return {"ok": True, "revoked": False, "order_id": order_id}
 
+    cfg = app_store.get_all_config()
+    if cfg.get("payments_frozen", False):
+        raise HTTPException(status_code=403, detail="المدفوعات الجديدة مجمدة مؤقتاً من لوحة التحكم.")
+
     if isinstance(existing, dict) and existing.get("processed"):
         return {"ok": True, "idempotent": True, "license": existing.get("license"), "order_id": order_id}
 
     plan = str(meta_custom.get("plan") or attrs.get("variant_name") or "yearly").lower()
     dur_days = 0 if ("lifetime" in plan or "permanent" in plan) else (30 if "month" in plan else 365)
     max_devices = int(meta_custom.get("max_devices") or (5 if "mosque" in plan or "b2b" in plan else 3))
+    amount_cents = int(
+        attrs.get("total")
+        or attrs.get("amount_cents")
+        or payload.get("amount_cents")
+        or (3499 if dur_days == 0 else (299 if dur_days == 30 else (7900 if "b2b" in plan or "mosque" in plan else 1999)))
+    )
+    currency = str(attrs.get("currency") or payload.get("currency") or "USD").upper()[:8]
+    gw_name = str(cfg.get("web_payment_provider") or detected_gw or "web_checkout")
 
     lic = app_store.create_license_key(
         plan_name=plan[:32] or "pro",
@@ -1378,6 +1560,18 @@ async def billing_payment_webhook(
     if target_uid:
         upgraded_user, _ = app_store.redeem_license_key(lic["key_code"], target_uid)
 
+    app_store.record_payment_transaction(
+        user_id=target_uid,
+        platform="web",
+        gateway=gw_name,
+        plan_id=plan[:40] or "yearly",
+        amount_cents=amount_cents,
+        currency=currency,
+        status="completed",
+        external_order_id=order_id,
+        license_key=lic["key_code"],
+        note=f"Web checkout webhook ({gw_name})",
+    )
     app_store.set_system_kv(
         f"billing_order:{order_id}",
         {"processed": True, "license": lic["key_code"], "user_id": target_uid, "at": time.time()},
@@ -2126,6 +2320,266 @@ def admin_delete_license(key_code: str, request: Request, admin_user: dict = Dep
     return {"ok": True}
 
 
+# ═══════════════════════════════════════
+#   ADMIN SUBSCRIPTIONS, PAYMENTS & REPORTS HUB
+# ═══════════════════════════════════════
+
+def _csv_safe_cell(val: object) -> str:
+    """Neutralize CSV formula injection (=, +, -, @, tab, CR) and quote safely."""
+    s = "" if val is None else str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        s = "'" + s
+    escaped = s.replace('"', '""')
+    return f'"{escaped}"'
+
+
+@app.get("/api/v1/admin/billing/dashboard")
+def admin_billing_dashboard(
+    days: int = 30,
+    sub_filter: str = "all_pro",
+    sub_search: str = "",
+    tx_status: str = "all",
+    tx_gateway: str = "all",
+    tx_search: str = "",
+    _admin: dict = Depends(require_admin),
+):
+    """Unified admin snapshot for subscriptions, comp grants, gateways, transactions, and financial reports."""
+    cfg = app_store.get_all_config()
+    return {
+        "reports": app_store.get_billing_reports(days=days),
+        "gateways": get_payment_gateways_status(cfg),
+        "subscribers": app_store.list_subscribers(filter_mode=sub_filter, search=sub_search, limit=120),
+        "transactions": app_store.list_payment_transactions(
+            status=tx_status, gateway=tx_gateway, search=tx_search, limit=150
+        ),
+        "licenses": app_store.list_license_keys(limit=200),
+        "config": cfg,
+    }
+
+
+@app.post("/api/v1/admin/billing/comp-grant")
+def admin_grant_comp_free_subscription(
+    body: AdminCompGrantIn,
+    request: Request,
+    admin_user: dict = Depends(require_admin),
+):
+    """Grant complete free VIP exemption to any chosen user/device/Telegram user with full audit trail."""
+    target_user = app_store.get_user(body.user_id)
+    if not target_user:
+        raise HTTPException(status_code=404, detail="المستخدم غير موجود.")
+    if target_user.get("role") == "admin":
+        raise HTTPException(status_code=400, detail="حساب الإدارة يملك صلاحيات كاملة بالفعل.")
+
+    updated = app_store.grant_comp_free_vip(
+        body.user_id,
+        duration_days=body.duration_days,
+        reason=body.reason,
+        granted_by=admin_user.get("email") or admin_user["user_id"],
+        custom_daily_quota=body.custom_daily_quota,
+        custom_rate_sec=body.custom_rate_sec,
+    )
+    app_store.record_audit_log(
+        "admin_comp_vip_grant",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target=body.user_id,
+        details={"duration_days": body.duration_days, "reason": body.reason[:120]},
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "user": updated, "message": "تم منح الاشتراك المجاني VIP بنجاح ✓"}
+
+
+@app.post("/api/v1/admin/billing/revoke-subscription")
+def admin_revoke_user_subscription(
+    body: AdminRevokeSubIn,
+    request: Request,
+    admin_user: dict = Depends(require_admin),
+):
+    """Cancel/revoke a user's Pro/Comp subscription immediately with audit logging."""
+    target_user = app_store.get_user(body.user_id)
+    if not target_user:
+        raise HTTPException(status_code=404, detail="المستخدم غير موجود.")
+    if target_user.get("role") == "admin":
+        raise HTTPException(status_code=400, detail="لا يمكن سحب صلاحية حساب إدارة من هنا.")
+
+    updated = app_store.revoke_user_subscription(
+        body.user_id,
+        reason=body.reason,
+        actor_admin=admin_user.get("email") or admin_user["user_id"],
+        deactivate_licenses=body.deactivate_licenses,
+    )
+    app_store.record_audit_log(
+        "admin_subscription_revoke",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target=body.user_id,
+        details={"reason": body.reason[:120], "deactivate_licenses": body.deactivate_licenses},
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "user": updated, "message": "تم إلغاء الاشتراك وسحب صلاحية VIP بنجاح."}
+
+
+@app.post("/api/v1/admin/billing/transactions/manual")
+def admin_record_manual_transaction(
+    body: AdminManualTxIn,
+    request: Request,
+    admin_user: dict = Depends(require_admin),
+):
+    """Record a manual/bank/B2B mosque payment and optionally activate VIP or issue a B2B key."""
+    actor = admin_user.get("email") or admin_user["user_id"]
+    issued_key = ""
+    upgraded_user = None
+    if body.issue_license_key:
+        lic = app_store.create_license_key(
+            plan_name=body.plan_id[:32] or "b2b",
+            duration_days=body.duration_days,
+            max_devices=body.max_devices,
+            note=body.note or f"Manual {body.gateway}",
+        )
+        issued_key = lic["key_code"]
+
+    target_uid = body.user_id.strip()
+    if target_uid:
+        target = app_store.get_user(target_uid)
+        if not target:
+            raise HTTPException(status_code=404, detail="المستخدم المحدد غير موجود.")
+        if issued_key:
+            upgraded_user, _ = app_store.redeem_license_key(issued_key, target_uid)
+        else:
+            upgraded_user = app_store.grant_vip_subscription(
+                target_uid,
+                duration_days=body.duration_days,
+                vip_source=body.gateway or "manual",
+                vip_plan=body.plan_id or "yearly",
+            )
+
+    tx = app_store.record_payment_transaction(
+        user_id=target_uid,
+        platform=str((upgraded_user or {}).get("platform") or "admin"),
+        gateway=body.gateway or "manual",
+        plan_id=body.plan_id or "yearly",
+        amount_cents=body.amount_cents,
+        currency=body.currency,
+        status="completed",
+        external_order_id=body.external_order_id,
+        license_key=issued_key,
+        note=body.note or "دفعة يدوية مسجلة من الإدارة",
+        actor_admin=actor,
+    )
+    app_store.record_audit_log(
+        "admin_manual_payment",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target=tx["tx_id"],
+        details={"amount_cents": body.amount_cents, "currency": body.currency, "user_id": target_uid, "license_key": issued_key},
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "transaction": tx, "license_key": issued_key, "user": upgraded_user}
+
+
+@app.post("/api/v1/admin/billing/transactions/{tx_id}/cancel")
+def admin_cancel_or_refund_transaction(
+    tx_id: str,
+    body: AdminCancelTxIn,
+    request: Request,
+    admin_user: dict = Depends(require_admin),
+):
+    """Cancel or refund a recorded payment transaction and revoke its linked license & VIP access."""
+    tx, affected, err = app_store.cancel_or_refund_transaction(
+        tx_id,
+        action=body.action,
+        reason=body.reason,
+        actor_admin=admin_user.get("email") or admin_user["user_id"],
+    )
+    if err and not tx:
+        raise HTTPException(status_code=404, detail=err)
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    app_store.record_audit_log(
+        "admin_payment_cancel_refund",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target=tx_id,
+        details={"action": body.action, "affected_users": affected, "reason": body.reason[:120]},
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "transaction": tx, "affected_users": affected}
+
+
+@app.post("/api/v1/admin/billing/emergency-freeze")
+def admin_emergency_payments_freeze(
+    body: AdminEmergencyFreezeIn,
+    request: Request,
+    admin_user: dict = Depends(require_admin),
+):
+    """One-click kill-switch to immediately shut down all payments & monetization gateways."""
+    if body.freeze:
+        updated = app_store.update_config(
+            {
+                "payments_frozen": True,
+                "monetization_enabled": False,
+                "google_play_enabled": False,
+                "apple_iap_enabled": False,
+                "web_checkout_enabled": False,
+            }
+        )
+    else:
+        updated = app_store.update_config({"payments_frozen": False})
+    app_store.record_audit_log(
+        "admin_payments_emergency_freeze" if body.freeze else "admin_payments_unfreeze",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target="billing_gateways",
+        details={"freeze": body.freeze, "reason": body.reason[:120]},
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "config": updated, "gateways": get_payment_gateways_status(updated)}
+
+
+@app.get("/api/v1/admin/billing/reports/export.csv")
+def admin_export_billing_csv(
+    status: str = "all",
+    gateway: str = "all",
+    _admin: dict = Depends(require_admin),
+):
+    """Export sanitized UTF-8 BOM CSV financial report safe from Excel formula injection."""
+    txs = app_store.list_payment_transactions(status=status, gateway=gateway, limit=500)
+    header = "tx_id,date_utc,user_id,user_name,platform,gateway,plan_id,amount,currency,status,external_order_id,license_key,actor_admin,note\n"
+    lines = [header]
+    for t in txs:
+        dt_str = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(float(t.get("created_at") or 0)))
+        amt = f"{int(t.get('amount_cents') or 0) / 100.0:.2f}"
+        row = ",".join(
+            _csv_safe_cell(v)
+            for v in (
+                t.get("tx_id"),
+                dt_str,
+                t.get("user_id"),
+                t.get("user_display_name"),
+                t.get("platform"),
+                t.get("gateway"),
+                t.get("plan_id"),
+                amt,
+                t.get("currency"),
+                t.get("status"),
+                t.get("external_order_id"),
+                t.get("license_key"),
+                t.get("actor_admin"),
+                t.get("note"),
+            )
+        )
+        lines.append(row + "\n")
+    csv_bytes = ("\ufeff" + "".join(lines)).encode("utf-8")
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="naqaa_financial_report.csv"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @app.get("/api/v1/admin/audit-logs")
 def admin_audit_logs(limit: int = 80, _admin: dict = Depends(require_admin)):
     return {"logs": app_store.list_audit_logs(limit=limit)}
@@ -2150,6 +2604,7 @@ def admin_security_posture(admin_user: dict = Depends(require_admin)):
             "admin_mfa_enabled": bool(admin_user.get("mfa_enabled")),
             "admin_setup_token_configured": bool(os.getenv("ADMIN_SETUP_TOKEN", "").strip()),
             "billing_webhook_configured": bool(os.getenv("BILLING_WEBHOOK_SECRET", "").strip()),
+            "google_play_configured": is_google_play_credentials_configured(),
             "apple_iap_configured": bool(os.getenv("APPLE_SHARED_SECRET", "").strip()),
             "release_sync_secret_configured": bool(os.getenv("RELEASE_SYNC_SECRET", "").strip()),
             "blob_storage_configured": bool(os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()),

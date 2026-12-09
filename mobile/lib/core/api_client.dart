@@ -158,6 +158,35 @@ class NaqaaApiClient {
     );
   }
 
+  Future<({UserProfile user, String message})> verifyIapPurchase({
+    required String platform,
+    required String productId,
+    String purchaseToken = '',
+    String receiptData = '',
+    String transactionId = '',
+    bool? isSubscription,
+  }) async {
+    final res = await _client
+        .post(
+          Uri.parse('$cleanBase/api/v1/billing/verify-iap'),
+          headers: _headers(),
+          body: jsonEncode({
+            'platform': platform,
+            'product_id': productId,
+            'purchase_token': purchaseToken,
+            'receipt_data': receiptData,
+            'transaction_id': transactionId,
+            'is_subscription': ?isSubscription,
+          }),
+        )
+        .timeout(const Duration(seconds: 25));
+    final data = await _handle(res);
+    return (
+      user: UserProfile.fromJson(data['user'] as Map<String, dynamic>),
+      message: (data['message'] ?? 'تم تفعيل نقاء برو بنجاح ✓').toString(),
+    );
+  }
+
   Future<({UserProfile user, int usedToday, int? dailyLimit})> getMe() async {
     final res = await _client
         .get(

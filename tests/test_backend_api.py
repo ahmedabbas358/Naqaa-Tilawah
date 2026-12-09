@@ -803,13 +803,21 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
             self.assertTrue(r_wh2.json().get("idempotent"))
             self.assertEqual(r_wh2.json()["license"], r_wh1.json()["license"])
 
-        # 4. IAP verify endpoint fails closed without store secrets
+        # 4. IAP verify endpoint stays locked (403) when Google Play toggle is OFF, and fails closed (501) without secret when ON
+        r_iap_locked = self.client.post(
+            "/api/v1/billing/verify-iap",
+            headers=usr_a_h,
+            json={"platform": "android", "product_id": "naqaa_pro_yearly", "purchase_token": "fake_token_123456"},
+        )
+        self.assertEqual(r_iap_locked.status_code, 403)
+        self.client.patch("/api/v1/admin/config", headers=adm_h, json={"google_play_enabled": True})
         r_iap = self.client.post(
             "/api/v1/billing/verify-iap",
             headers=usr_a_h,
-            json={"platform": "android", "product_id": "naqaa_pro_yearly", "purchase_token": "fake"},
+            json={"platform": "android", "product_id": "naqaa_pro_yearly", "purchase_token": "fake_token_123456"},
         )
         self.assertEqual(r_iap.status_code, 501)
+        self.client.patch("/api/v1/admin/config", headers=adm_h, json={"google_play_enabled": False})
 
         # 5. Free-tier expired cloud retention purge removes old non-VIP files only
         app_store._exec(
@@ -1162,6 +1170,173 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         self.assertEqual(r_dis.status_code, 200, msg=r_dis.text)
         self.assertFalse(r_dis.json()["user"]["mfa_enabled"])
         self.__class__.admin_token = r_dis.json()["access_token"]
+
+    def test_12_admin_subscriptions_comp_free_cancel_google_play_and_reports(self):
+        import hashlib
+        import hmac
+        import billing_gateways
+
+        adm_h = {"Authorization": f"Bearer {self.admin_token}"}
+        try:
+            # 1. Google Play and Apple IAP default to locked OFF until store release
+            pub_cfg = self.client.get("/api/v1/app-config?app_version=1.7.0").json()["config"]
+            self.assertFalse(pub_cfg["google_play_enabled"])
+            self.assertFalse(pub_cfg["apple_iap_enabled"])
+            self.assertFalse(pub_cfg["payments_frozen"])
+
+            dev_r = self.client.post(
+                "/api/v1/auth/device",
+                json={"device_id": "dev_billing_hub_001", "display_name": "قارئ الاشتراكات"},
+            )
+            self.assertEqual(dev_r.status_code, 200)
+            uid = dev_r.json()["user"]["user_id"]
+            usr_h = {"Authorization": f"Bearer {dev_r.json()['access_token']}"}
+
+            # 2. Admin grants Comp Free VIP exemption to chosen user, then revokes it
+            r_comp = self.client.post(
+                "/api/v1/admin/billing/comp-grant",
+                headers=adm_h,
+                json={"user_id": uid, "duration_days": 0, "reason": "إعفاء مجاني لحافظ قرآن"},
+            )
+            self.assertEqual(r_comp.status_code, 200, msg=r_comp.text)
+            self.assertTrue(r_comp.json()["user"]["is_pro"])
+            self.assertTrue(r_comp.json()["user"]["is_comp_free"])
+            self.assertEqual(r_comp.json()["user"]["vip_source"], "admin_comp")
+
+            r_rev = self.client.post(
+                "/api/v1/admin/billing/revoke-subscription",
+                headers=adm_h,
+                json={"user_id": uid, "reason": "انتهاء الفترة الخاصة", "deactivate_licenses": True},
+            )
+            self.assertEqual(r_rev.status_code, 200, msg=r_rev.text)
+            self.assertFalse(r_rev.json()["user"]["is_pro"])
+
+            # 3. Google Play purchase verification when admin turns google_play_enabled ON
+            self.client.patch("/api/v1/admin/config", headers=adm_h, json={"google_play_enabled": True})
+            with patch(
+                "main.verify_google_play_purchase",
+                return_value=(
+                    True,
+                    {
+                        "order_id": "GPA.3311-2200-1100-99999",
+                        "expires_at": time.time() + 365 * 86400,
+                        "duration_days": 365,
+                        "acknowledged": True,
+                        "raw_state": "SUBSCRIPTION_STATE_ACTIVE",
+                    },
+                    "",
+                ),
+            ):
+                r_gp = self.client.post(
+                    "/api/v1/billing/verify-iap",
+                    headers=usr_h,
+                    json={
+                        "platform": "android",
+                        "product_id": "naqaa_pro_yearly",
+                        "purchase_token": "gp_tok_verified_abcdef123456",
+                    },
+                )
+            self.assertEqual(r_gp.status_code, 200, msg=r_gp.text)
+            self.assertTrue(r_gp.json()["user"]["is_pro"])
+            self.assertEqual(r_gp.json()["user"]["vip_source"], "google_play")
+
+            # Cross-device purchase token replay is rejected (409)
+            dev2 = self.client.post("/api/v1/auth/device", json={"device_id": "dev_billing_hub_002"}).json()
+            usr2_h = {"Authorization": f"Bearer {dev2['access_token']}"}
+            self.assertEqual(
+                self.client.post(
+                    "/api/v1/billing/verify-iap",
+                    headers=usr2_h,
+                    json={
+                        "platform": "android",
+                        "product_id": "naqaa_pro_yearly",
+                        "purchase_token": "gp_tok_verified_abcdef123456",
+                    },
+                ).status_code,
+                409,
+            )
+
+            # 4. Manual B2B payment + license issuance + admin cancellation/refund revokes VIP
+            r_man = self.client.post(
+                "/api/v1/admin/billing/transactions/manual",
+                headers=adm_h,
+                json={
+                    "user_id": dev2["user"]["user_id"],
+                    "gateway": "bank_transfer",
+                    "plan_id": "b2b",
+                    "amount_cents": 7900,
+                    "currency": "USD",
+                    "duration_days": 365,
+                    "note": "=CMD|FormulaInjectionTest",
+                    "issue_license_key": True,
+                    "max_devices": 5,
+                },
+            )
+            self.assertEqual(r_man.status_code, 200, msg=r_man.text)
+            man_tx_id = r_man.json()["transaction"]["tx_id"]
+            self.assertTrue(r_man.json()["user"]["is_pro"])
+
+            r_cancel_tx = self.client.post(
+                f"/api/v1/admin/billing/transactions/{man_tx_id}/cancel",
+                headers=adm_h,
+                json={"action": "refunded", "reason": "استرداد تجريبي"},
+            )
+            self.assertEqual(r_cancel_tx.status_code, 200, msg=r_cancel_tx.text)
+            self.assertEqual(r_cancel_tx.json()["transaction"]["status"], "refunded")
+            self.assertFalse(self.client.get("/api/v1/billing/status", headers=usr2_h).json()["is_pro"])
+
+            # 5. Admin Billing Dashboard Reports & Formula-Safe CSV Export
+            r_dash = self.client.get("/api/v1/admin/billing/dashboard", headers=adm_h)
+            self.assertEqual(r_dash.status_code, 200, msg=r_dash.text)
+            dash = r_dash.json()
+            self.assertGreaterEqual(dash["reports"]["gross_revenue_cents"], 7900)
+            self.assertGreaterEqual(dash["reports"]["refunded_cents"], 7900)
+            self.assertEqual(len(dash["reports"]["daily_series"]), 14)
+
+            r_csv = self.client.get("/api/v1/admin/billing/reports/export.csv", headers=adm_h)
+            self.assertEqual(r_csv.status_code, 200)
+            csv_txt = r_csv.content.decode("utf-8-sig")
+            self.assertIn("'=CMD|FormulaInjectionTest", csv_txt)
+
+            # 6. Multi-gateway signature checks (Paddle / Stripe)
+            body = b'{"event":"test"}'
+            ts_now = str(int(time.time()))
+            p_sig = hmac.new(b"wh_multi_sec", f"{ts_now}:".encode("utf-8") + body, hashlib.sha256).hexdigest()
+            self.assertTrue(
+                billing_gateways.verify_web_payment_signature(
+                    body, "wh_multi_sec", paddle_signature=f"ts={ts_now};h1={p_sig}"
+                )[0]
+            )
+            s_sig = hmac.new(b"wh_multi_sec", f"{ts_now}.".encode("utf-8") + body, hashlib.sha256).hexdigest()
+            self.assertTrue(
+                billing_gateways.verify_web_payment_signature(
+                    body, "wh_multi_sec", stripe_signature=f"t={ts_now},v1={s_sig}"
+                )[0]
+            )
+
+            # 7. Emergency Payments Freeze immediately closes all gateways & Google Play
+            r_frz = self.client.post(
+                "/api/v1/admin/billing/emergency-freeze",
+                headers=adm_h,
+                json={"freeze": True, "reason": "تحضير للنشر المجاني"},
+            )
+            self.assertEqual(r_frz.status_code, 200)
+            self.assertTrue(r_frz.json()["config"]["payments_frozen"])
+            self.assertFalse(r_frz.json()["config"]["google_play_enabled"])
+            self.assertEqual(
+                self.client.post(
+                    "/api/v1/billing/verify-iap",
+                    headers=usr_h,
+                    json={"platform": "android", "product_id": "naqaa_pro_yearly", "purchase_token": "another_tok_987654"},
+                ).status_code,
+                403,
+            )
+        finally:
+            self.client.patch(
+                "/api/v1/admin/config",
+                headers=adm_h,
+                json={"payments_frozen": False, "monetization_enabled": False, "google_play_enabled": False, "apple_iap_enabled": False},
+            )
 
 
 if __name__ == "__main__":

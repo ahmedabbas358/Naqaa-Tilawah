@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Ban, CheckCircle, Crown, MessageSquare, PlusCircle, Search, Shield, Sliders } from "lucide-react";
+import { Ban, CheckCircle, Crown, Gift, MessageSquare, PlusCircle, Search, Shield, Sliders } from "lucide-react";
 import { adminApi, AdminUser } from "@/lib/api";
 
 const ROLE_LABELS: Record<string, string> = {
@@ -158,7 +158,7 @@ export default function UsersTab({
                     }`}
                   >
                     {u.role === "admin" ? <Shield className="w-3 h-3" /> : u.role === "vip" ? <Crown className="w-3 h-3" /> : null}
-                    {ROLE_LABELS[u.role] || u.role.toUpperCase()}
+                    {u.is_comp_free ? "مجاني VIP 🎁" : ROLE_LABELS[u.role] || u.role.toUpperCase()}
                   </span>
                 </td>
                 <td className="p-3.5 text-[#cce3d8]">
@@ -177,13 +177,58 @@ export default function UsersTab({
                 </td>
                 <td className="p-3.5">
                   <div className="flex flex-wrap gap-1.5">
-                    <button
-                      disabled={busy}
-                      onClick={() => patchUser(u.user_id, { role: u.role === "vip" ? "user" : "vip" })}
-                      className="px-2.5 py-1 rounded-lg bg-[#072017] border border-[#1ca675]/30 text-[#d4af37] hover:bg-[#103629]"
-                    >
-                      {u.role === "vip" ? "إلغاء VIP" : "ترقية VIP"}
-                    </button>
+                    {u.role !== "admin" && (
+                      <>
+                        {!u.is_pro ? (
+                          <button
+                            disabled={busy}
+                            onClick={async () => {
+                              setBusy(true);
+                              setErrorMsg("");
+                              try {
+                                await adminApi.grantCompFree({
+                                  user_id: u.user_id,
+                                  duration_days: 0,
+                                  reason: "إعفاء مجاني VIP من تبويب المستخدمين",
+                                });
+                                onReload();
+                              } catch (err) {
+                                setErrorMsg(err instanceof Error ? err.message : "تعذر منح الإعفاء.");
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-[#dfb953]/35 text-[#f4df9b] hover:bg-amber-500/25 inline-flex items-center gap-1"
+                          >
+                            <Gift className="w-3 h-3" />
+                            مجاني VIP
+                          </button>
+                        ) : (
+                          <button
+                            disabled={busy}
+                            onClick={async () => {
+                              setBusy(true);
+                              setErrorMsg("");
+                              try {
+                                await adminApi.revokeSubscription({
+                                  user_id: u.user_id,
+                                  reason: "سحب الاشتراك من تبويب المستخدمين",
+                                  deactivate_licenses: true,
+                                });
+                                onReload();
+                              } catch (err) {
+                                setErrorMsg(err instanceof Error ? err.message : "تعذر سحب الاشتراك.");
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#072017] border border-rose-400/35 text-rose-300 hover:bg-rose-500/20"
+                          >
+                            إلغاء VIP
+                          </button>
+                        )}
+                      </>
+                    )}
                     <button
                       disabled={busy}
                       onClick={() => {

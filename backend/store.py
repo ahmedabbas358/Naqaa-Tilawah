@@ -45,10 +45,29 @@ DEFAULT_REMOTE_CONFIG = {
     "free_retention_days": 7,
     "pro_retention_days": 0,
     "monetization_enabled": False,
+    "payments_frozen": False,
+    "google_play_enabled": False,
+    "google_play_package_name": "com.naqaatilawah.naqaa_tilawah",
+    "google_play_sku_monthly": "naqaa_pro_monthly",
+    "google_play_sku_yearly": "naqaa_pro_yearly",
+    "google_play_sku_lifetime": "naqaa_pro_lifetime",
+    "google_play_sku_b2b": "naqaa_pro_mosque_b2b",
+    "apple_iap_enabled": False,
+    "apple_sku_monthly": "com.naqaatilawah.pro.monthly",
+    "apple_sku_yearly": "com.naqaatilawah.pro.yearly",
+    "apple_sku_lifetime": "com.naqaatilawah.pro.lifetime",
+    "web_checkout_enabled": False,
+    "web_payment_provider": "lemonsqueezy",
+    "license_keys_enabled": True,
     "pro_price_monthly_label": "$2.99 / شهر",
     "pro_price_yearly_label": "$19.99 / سنة",
     "pro_price_lifetime_label": "$34.99 / مدى الحياة",
+    "pro_price_b2b_label": "$79 / سنة",
     "pro_checkout_url": "",
+    "pro_checkout_monthly_url": "",
+    "pro_checkout_yearly_url": "",
+    "pro_checkout_lifetime_url": "",
+    "pro_checkout_b2b_url": "",
     "pro_contact_url": "",
     "bot_enabled": True,
     "bot_maintenance_msg": "🤖 بوت تيليجرام في صيانة مجدولة قصيرة؛ يمكنك استخدام تطبيق نقاء التلاوة أو المحاولة لاحقاً.",
@@ -164,6 +183,11 @@ class AppControlStore:
                 custom_rate_sec INTEGER DEFAULT NULL,
                 daily_quota INTEGER DEFAULT NULL,
                 vip_expires_at DOUBLE PRECISION DEFAULT NULL,
+                vip_source TEXT DEFAULT '',
+                vip_plan TEXT DEFAULT '',
+                is_comp_free INTEGER DEFAULT 0,
+                comp_reason TEXT DEFAULT '',
+                comp_granted_by TEXT DEFAULT '',
                 token_version INTEGER DEFAULT 1,
                 mfa_enabled INTEGER DEFAULT 0,
                 mfa_secret TEXT DEFAULT '',
@@ -277,8 +301,30 @@ class AppControlStore:
                 created_at DOUBLE PRECISION NOT NULL
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS payment_transactions (
+                tx_id TEXT PRIMARY KEY,
+                user_id TEXT DEFAULT '',
+                platform TEXT DEFAULT 'app',
+                gateway TEXT NOT NULL,
+                plan_id TEXT DEFAULT 'yearly',
+                amount_cents INTEGER DEFAULT 0,
+                currency TEXT DEFAULT 'USD',
+                status TEXT DEFAULT 'completed',
+                external_order_id TEXT DEFAULT '',
+                purchase_token_hash TEXT DEFAULT '',
+                license_key TEXT DEFAULT '',
+                note TEXT DEFAULT '',
+                actor_admin TEXT DEFAULT '',
+                created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            )
+            """,
             "CREATE INDEX IF NOT EXISTS idx_ml_task ON ml_experiences(task)",
             "CREATE INDEX IF NOT EXISTS idx_audit_created ON admin_audit_logs(created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_pay_tx_created ON payment_transactions(created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_pay_tx_user ON payment_transactions(user_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_pay_tx_order ON payment_transactions(external_order_id)",
             "CREATE INDEX IF NOT EXISTS idx_app_jobs_user ON app_jobs(user_id, created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_app_jobs_created ON app_jobs(created_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_email_verif_lookup ON app_email_verifications(email, purpose, created_at DESC)",
@@ -294,6 +340,11 @@ class AppControlStore:
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS device_id TEXT DEFAULT NULL")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS device_secret_hash TEXT DEFAULT ''")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS vip_expires_at DOUBLE PRECISION DEFAULT NULL")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS vip_source TEXT DEFAULT ''")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS vip_plan TEXT DEFAULT ''")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_comp_free INTEGER DEFAULT 0")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS comp_reason TEXT DEFAULT ''")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS comp_granted_by TEXT DEFAULT ''")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS telegram_id TEXT DEFAULT NULL")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS telegram_username TEXT DEFAULT ''")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS platform TEXT DEFAULT 'app'")
@@ -316,6 +367,16 @@ class AppControlStore:
                 self._exec("ALTER TABLE app_users ADD COLUMN device_secret_hash TEXT DEFAULT ''")
             if "vip_expires_at" not in cols:
                 self._exec("ALTER TABLE app_users ADD COLUMN vip_expires_at DOUBLE PRECISION DEFAULT NULL")
+            if "vip_source" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN vip_source TEXT DEFAULT ''")
+            if "vip_plan" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN vip_plan TEXT DEFAULT ''")
+            if "is_comp_free" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN is_comp_free INTEGER DEFAULT 0")
+            if "comp_reason" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN comp_reason TEXT DEFAULT ''")
+            if "comp_granted_by" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN comp_granted_by TEXT DEFAULT ''")
             if "telegram_id" not in cols:
                 self._exec("ALTER TABLE app_users ADD COLUMN telegram_id TEXT DEFAULT NULL")
             if "telegram_username" not in cols:
@@ -420,15 +481,27 @@ class AppControlStore:
         d["is_banned"] = bool(d.get("is_banned", 0))
         d["email_verified"] = bool(d.get("email_verified", 0))
         d["mfa_enabled"] = bool(d.get("mfa_enabled", 0))
+        d["is_comp_free"] = bool(d.get("is_comp_free", 0))
+        d["vip_source"] = str(d.get("vip_source") or "")
+        d["vip_plan"] = str(d.get("vip_plan") or "")
+        d["comp_reason"] = str(d.get("comp_reason") or "")
+        d["comp_granted_by"] = str(d.get("comp_granted_by") or "")
         d["token_version"] = int(d.get("token_version") or 1)
         exp = d.get("vip_expires_at")
         role = d.get("role", "user")
         if role == "vip" and exp is not None and float(exp) <= time.time():
             # Auto-revert expired timed VIP subscription back to free tier for that platform
             revert_role = "user" if (d.get("platform") == "telegram" or str(d.get("user_id", "")).startswith("tg_")) else "device"
-            self._exec("UPDATE app_users SET role=?, vip_expires_at=NULL WHERE user_id=?", (revert_role, d["user_id"]))
+            self._exec(
+                "UPDATE app_users SET role=?, vip_expires_at=NULL, is_comp_free=0, vip_source='', vip_plan='', comp_reason='' WHERE user_id=?",
+                (revert_role, d["user_id"]),
+            )
             d["role"] = revert_role
             d["vip_expires_at"] = None
+            d["is_comp_free"] = False
+            d["vip_source"] = ""
+            d["vip_plan"] = ""
+            d["comp_reason"] = ""
             role = revert_role
         d["is_pro"] = bool(role == "admin" or (role == "vip" and (d.get("vip_expires_at") is None or float(d["vip_expires_at"]) > time.time())))
         uid_str = str(d.get("user_id", ""))
@@ -922,7 +995,7 @@ class AppControlStore:
         affected = 0
         for uid in lic.get("redeemed_users") or []:
             u = self.get_user(uid)
-            if not u or u.get("role") != "vip":
+            if not u or u.get("role") != "vip" or u.get("is_comp_free"):
                 continue
             other_active = [
                 l for l in self.get_user_licenses(uid)
@@ -1043,21 +1116,29 @@ class AppControlStore:
 
             if user.get("role") != "admin":
                 self._exec(
-                    "UPDATE app_users SET role='vip', vip_expires_at=? WHERE user_id=?",
-                    (new_exp, user_id),
+                    "UPDATE app_users SET role='vip', vip_expires_at=?, vip_source='license_key', vip_plan=? WHERE user_id=?",
+                    (new_exp, str(lic_row.get("plan_name") or "pro")[:32], user_id),
                 )
             return self.get_user(user_id), ""
 
         return self._run_with_retry(_tx)
 
     def grant_vip_subscription(
-        self, user_id: str, duration_days: int = 365
+        self,
+        user_id: str,
+        duration_days: int = 365,
+        *,
+        vip_source: str = "paid",
+        vip_plan: str = "yearly",
+        expires_at: Optional[float] = None,
     ) -> Optional[dict]:
         """Grant or extend VIP membership for an existing user (e.g. verified billing webhook/IAP)."""
         user = self.get_user(user_id)
         if not user:
             return None
-        if int(duration_days) <= 0:
+        if expires_at is not None:
+            new_exp = float(expires_at)
+        elif int(duration_days) <= 0:
             new_exp = None
         else:
             now = time.time()
@@ -1066,10 +1147,359 @@ class AppControlStore:
             new_exp = base + int(duration_days) * 86400
         if user.get("role") != "admin":
             self._exec(
-                "UPDATE app_users SET role='vip', vip_expires_at=? WHERE user_id=?",
-                (new_exp, user_id),
+                "UPDATE app_users SET role='vip', vip_expires_at=?, vip_source=?, vip_plan=? WHERE user_id=?",
+                (new_exp, (vip_source or "paid")[:32], (vip_plan or "pro")[:32], user_id),
             )
         return self.get_user(user_id)
+
+    def grant_comp_free_vip(
+        self,
+        user_id: str,
+        *,
+        duration_days: int = 0,
+        reason: str = "إعفاء مجاني من الإدارة",
+        granted_by: str = "",
+        custom_daily_quota: Optional[int] = None,
+        custom_rate_sec: Optional[int] = None,
+    ) -> Optional[dict]:
+        """Grant admin-controlled free VIP / complete paywall exemption to any chosen user."""
+        user = self.get_user(user_id)
+        if not user:
+            return None
+        now = time.time()
+        new_exp = None if int(duration_days) <= 0 else (now + int(duration_days) * 86400)
+        plan_label = "comp_lifetime" if int(duration_days) <= 0 else f"comp_{int(duration_days)}d"
+        if user.get("role") != "admin":
+            self._exec(
+                """
+                UPDATE app_users
+                SET role='vip', vip_expires_at=?, vip_source='admin_comp', vip_plan=?,
+                    is_comp_free=1, comp_reason=?, comp_granted_by=?
+                WHERE user_id=?
+                """,
+                (new_exp, plan_label, (reason or "")[:200], (granted_by or "")[:120], user_id),
+            )
+        if custom_daily_quota is not None:
+            self._exec("UPDATE app_users SET daily_quota=? WHERE user_id=?", (int(custom_daily_quota), user_id))
+        if custom_rate_sec is not None:
+            self._exec("UPDATE app_users SET custom_rate_sec=? WHERE user_id=?", (int(custom_rate_sec), user_id))
+
+        self.record_payment_transaction(
+            user_id=user_id,
+            platform=str(user.get("platform") or "app"),
+            gateway="admin_comp",
+            plan_id=plan_label,
+            amount_cents=0,
+            currency="USD",
+            status="comp_free",
+            note=(reason or "إعفاء مجاني VIP من الإدارة")[:240],
+            actor_admin=granted_by,
+        )
+        return self.get_user(user_id)
+
+    def revoke_user_subscription(
+        self,
+        user_id: str,
+        *,
+        reason: str = "",
+        actor_admin: str = "",
+        deactivate_licenses: bool = True,
+    ) -> Optional[dict]:
+        """Immediately cancel/revoke a user's VIP/Comp subscription and optionally release bound license seats."""
+        user = self.get_user(user_id)
+        if not user:
+            return None
+        if user.get("role") == "admin":
+            return user
+
+        if deactivate_licenses:
+            for lic in self.get_user_licenses(user_id):
+                self.deactivate_license_seat(lic["key_code"], user_id)
+
+        fallback_role = "user" if (user.get("platform") == "telegram" or str(user_id).startswith("tg_")) else ("device" if user.get("device_id") else "user")
+        self._exec(
+            """
+            UPDATE app_users
+            SET role=?, vip_expires_at=NULL, vip_source='', vip_plan='',
+                is_comp_free=0, comp_reason='', comp_granted_by=''
+            WHERE user_id=?
+            """,
+            (fallback_role, user_id),
+        )
+        self.record_payment_transaction(
+            user_id=user_id,
+            platform=str(user.get("platform") or "app"),
+            gateway=str(user.get("vip_source") or "admin_revoke") or "admin_revoke",
+            plan_id=str(user.get("vip_plan") or "vip"),
+            amount_cents=0,
+            currency="USD",
+            status="revoked",
+            note=(reason or "إلغاء الاشتراك وسحب صلاحية VIP من لوحة التحكم")[:240],
+            actor_admin=actor_admin,
+        )
+        return self.get_user(user_id)
+
+    # ── Payment Transactions Ledger & Financial Reports ──
+
+    def record_payment_transaction(
+        self,
+        *,
+        user_id: str = "",
+        platform: str = "app",
+        gateway: str = "manual",
+        plan_id: str = "yearly",
+        amount_cents: int = 0,
+        currency: str = "USD",
+        status: str = "completed",
+        external_order_id: str = "",
+        purchase_token_hash: str = "",
+        license_key: str = "",
+        note: str = "",
+        actor_admin: str = "",
+    ) -> dict:
+        now = time.time()
+        tx_id = f"tx_{uuid.uuid4().hex[:14]}"
+        self._exec(
+            """
+            INSERT INTO payment_transactions
+            (tx_id, user_id, platform, gateway, plan_id, amount_cents, currency, status,
+             external_order_id, purchase_token_hash, license_key, note, actor_admin, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                tx_id,
+                (user_id or "")[:64],
+                (platform or "app")[:24],
+                (gateway or "manual")[:32],
+                (plan_id or "yearly")[:40],
+                max(0, int(amount_cents or 0)),
+                (currency or "USD").strip().upper()[:8] or "USD",
+                (status or "completed")[:24],
+                (external_order_id or "")[:120],
+                (purchase_token_hash or "")[:80],
+                (license_key or "")[:64],
+                (note or "")[:300],
+                (actor_admin or "")[:120],
+                now,
+                now,
+            ),
+        )
+        return self.get_payment_transaction(tx_id)
+
+    def get_payment_transaction(self, tx_id: str) -> Optional[dict]:
+        return self._fetchone("SELECT * FROM payment_transactions WHERE tx_id=?", (tx_id,))
+
+    def list_payment_transactions(
+        self,
+        *,
+        status: str = "all",
+        gateway: str = "all",
+        search: str = "",
+        limit: int = 120,
+    ) -> list:
+        clauses = []
+        params = []
+        if status and status != "all":
+            clauses.append("t.status=?")
+            params.append(status)
+        if gateway and gateway != "all":
+            clauses.append("t.gateway=?")
+            params.append(gateway)
+        if search.strip():
+            q = f"%{search.strip()}%"
+            clauses.append(
+                "(t.tx_id LIKE ? OR t.user_id LIKE ? OR t.external_order_id LIKE ? OR t.license_key LIKE ? OR t.note LIKE ? OR COALESCE(u.display_name, '') LIKE ?)"
+            )
+            params.extend([q, q, q, q, q, q])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._fetchall(
+            f"""
+            SELECT t.*, COALESCE(u.display_name, '') AS user_display_name,
+                   COALESCE(u.telegram_username, '') AS user_telegram_username
+            FROM payment_transactions t
+            LEFT JOIN app_users u ON t.user_id = u.user_id
+            {where}
+            ORDER BY t.created_at DESC
+            LIMIT ?
+            """,
+            tuple(params + [max(1, min(500, int(limit)))]),
+        )
+        return rows
+
+    def mark_order_transactions_refunded(self, external_order_id: str, reason: str = ""):
+        if not external_order_id:
+            return
+        self._exec(
+            "UPDATE payment_transactions SET status='refunded', note=?, updated_at=? WHERE external_order_id=? AND status='completed'",
+            ((reason or "استرداد تلقائي عبر Webhook")[:300], time.time(), external_order_id[:120]),
+        )
+
+    def cancel_or_refund_transaction(
+        self,
+        tx_id: str,
+        *,
+        action: str = "refunded",
+        reason: str = "",
+        actor_admin: str = "",
+    ) -> tuple[Optional[dict], int, str]:
+        """Cancel or refund a recorded payment transaction and revoke linked license & VIP access."""
+        tx = self.get_payment_transaction(tx_id)
+        if not tx:
+            return None, 0, "المعاملة المالية غير موجودة."
+        new_status = "cancelled" if action == "cancelled" else "refunded"
+        if tx.get("status") in ("refunded", "cancelled", "revoked"):
+            return tx, 0, "تم إلغاء أو استرداد هذه المعاملة مسبقاً."
+
+        now = time.time()
+        note_text = f"{tx.get('note') or ''} | {reason or ('إلغاء إداري' if new_status == 'cancelled' else 'استرداد إداري')}".strip(" |")[:300]
+        self._exec(
+            "UPDATE payment_transactions SET status=?, note=?, actor_admin=?, updated_at=? WHERE tx_id=?",
+            (new_status, note_text, (actor_admin or "")[:120], now, tx_id),
+        )
+        affected = 0
+        if tx.get("license_key"):
+            affected += self.revoke_license_and_users(tx["license_key"])
+        if tx.get("user_id"):
+            u = self.get_user(tx["user_id"])
+            if u and u.get("role") == "vip":
+                # Downgrade if no other active license remains
+                other_active = [
+                    l for l in self.get_user_licenses(tx["user_id"])
+                    if l.get("active") and l.get("key_code") != tx.get("license_key")
+                ]
+                if not other_active:
+                    fallback_role = "user" if (u.get("platform") == "telegram" or str(u["user_id"]).startswith("tg_")) else ("device" if u.get("device_id") else "user")
+                    self._exec(
+                        "UPDATE app_users SET role=?, vip_expires_at=NULL, vip_source='', vip_plan='', is_comp_free=0, comp_reason='' WHERE user_id=?",
+                        (fallback_role, tx["user_id"]),
+                    )
+                    affected += 1
+        return self.get_payment_transaction(tx_id), affected, ""
+
+    def list_subscribers(self, filter_mode: str = "all_pro", search: str = "", limit: int = 100) -> list:
+        now = time.time()
+        clauses = ["role != 'admin'"]
+        params = []
+        if filter_mode == "all_pro":
+            clauses.append("role='vip'")
+        elif filter_mode == "comp_free":
+            clauses.append("role='vip' AND is_comp_free=1")
+        elif filter_mode == "paid":
+            clauses.append("role='vip' AND (is_comp_free IS NULL OR is_comp_free=0)")
+        elif filter_mode == "expiring_soon":
+            clauses.append("role='vip' AND vip_expires_at IS NOT NULL AND vip_expires_at > ? AND vip_expires_at <= ?")
+            params.extend([now, now + 7 * 86400])
+        elif filter_mode == "free_users":
+            clauses.append("role != 'vip'")
+        if search.strip():
+            q = f"%{search.strip()}%"
+            clauses.append("(display_name LIKE ? OR email LIKE ? OR user_id LIKE ? OR telegram_username LIKE ? OR telegram_id LIKE ? OR comp_reason LIKE ?)")
+            params.extend([q, q, q, q, q, q])
+        where = f"WHERE {' AND '.join(clauses)}"
+        rows = self._fetchall(
+            f"SELECT * FROM app_users {where} ORDER BY last_seen DESC LIMIT ?",
+            tuple(params + [max(1, min(250, int(limit)))]),
+        )
+        return [self._hydrate_user(r) for r in rows]
+
+    def get_billing_reports(self, days: int = 30) -> dict:
+        now = time.time()
+        window_days = max(7, min(90, int(days)))
+        since = now - window_days * 86400
+
+        total_users = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE role != 'admin'")["c"])
+        active_pro = int(
+            self._fetchone(
+                "SELECT COUNT(*) AS c FROM app_users WHERE role='vip' AND (vip_expires_at IS NULL OR vip_expires_at > ?)",
+                (now,),
+            )["c"]
+        )
+        comp_free_pro = int(
+            self._fetchone(
+                "SELECT COUNT(*) AS c FROM app_users WHERE role='vip' AND is_comp_free=1 AND (vip_expires_at IS NULL OR vip_expires_at > ?)",
+                (now,),
+            )["c"]
+        )
+        paid_pro = max(0, active_pro - comp_free_pro)
+        expiring_7d = int(
+            self._fetchone(
+                "SELECT COUNT(*) AS c FROM app_users WHERE role='vip' AND vip_expires_at IS NOT NULL AND vip_expires_at > ? AND vip_expires_at <= ?",
+                (now, now + 7 * 86400),
+            )["c"]
+        )
+
+        txs = self._fetchall("SELECT * FROM payment_transactions ORDER BY created_at DESC LIMIT 2000")
+        gross_cents = 0
+        refunded_cents = 0
+        completed_count = 0
+        refunded_count = 0
+        comp_tx_count = 0
+        by_gateway: dict = {}
+        by_plan: dict = {}
+
+        # Daily buckets for the last 14 days
+        daily_map: dict = {}
+        for i in range(13, -1, -1):
+            day_str = time.strftime("%Y-%m-%d", time.gmtime(now - i * 86400))
+            daily_map[day_str] = {"date": day_str, "revenue_cents": 0, "paid_count": 0, "comp_count": 0, "refund_count": 0}
+
+        for t in txs:
+            st = str(t.get("status") or "")
+            gw = str(t.get("gateway") or "other")
+            pl = str(t.get("plan_id") or "other")
+            amt = int(t.get("amount_cents") or 0)
+            created = float(t.get("created_at") or 0.0)
+            day_str = time.strftime("%Y-%m-%d", time.gmtime(created)) if created > 0 else ""
+
+            gw_entry = by_gateway.setdefault(gw, {"gateway": gw, "count": 0, "revenue_cents": 0, "refunded_cents": 0})
+            pl_entry = by_plan.setdefault(pl, {"plan_id": pl, "count": 0, "revenue_cents": 0})
+
+            if st == "completed":
+                gross_cents += amt
+                completed_count += 1
+                gw_entry["count"] += 1
+                gw_entry["revenue_cents"] += amt
+                pl_entry["count"] += 1
+                pl_entry["revenue_cents"] += amt
+                if day_str in daily_map:
+                    daily_map[day_str]["revenue_cents"] += amt
+                    daily_map[day_str]["paid_count"] += 1
+            elif st in ("refunded", "cancelled"):
+                refunded_cents += amt
+                refunded_count += 1
+                gw_entry["refunded_cents"] += amt
+                if day_str in daily_map:
+                    daily_map[day_str]["refund_count"] += 1
+            elif st == "comp_free":
+                comp_tx_count += 1
+                gw_entry["count"] += 1
+                if day_str in daily_map:
+                    daily_map[day_str]["comp_count"] += 1
+
+        recent_tx_count = sum(1 for t in txs if float(t.get("created_at") or 0.0) >= since)
+        conv_pct = round((active_pro / total_users) * 100.0, 2) if total_users > 0 else 0.0
+        paid_conv_pct = round((paid_pro / total_users) * 100.0, 2) if total_users > 0 else 0.0
+
+        return {
+            "window_days": window_days,
+            "total_users": total_users,
+            "active_pro": active_pro,
+            "paid_pro": paid_pro,
+            "comp_free_pro": comp_free_pro,
+            "expiring_7d": expiring_7d,
+            "conversion_pct": conv_pct,
+            "paid_conversion_pct": paid_conv_pct,
+            "gross_revenue_cents": gross_cents,
+            "refunded_cents": refunded_cents,
+            "net_revenue_cents": max(0, gross_cents - refunded_cents),
+            "completed_tx_count": completed_count,
+            "refunded_tx_count": refunded_count,
+            "comp_tx_count": comp_tx_count,
+            "recent_tx_count": recent_tx_count,
+            "by_gateway": sorted(by_gateway.values(), key=lambda x: (x["revenue_cents"], x["count"]), reverse=True),
+            "by_plan": sorted(by_plan.values(), key=lambda x: (x["revenue_cents"], x["count"]), reverse=True),
+            "daily_series": list(daily_map.values()),
+        }
 
     def get_user_by_device_id(self, device_id: str) -> Optional[dict]:
         clean = (device_id or "").strip()
