@@ -162,19 +162,7 @@ class PlayerScreen extends StatelessWidget {
           IconButton(
             onPressed: dlProg != null
                 ? null
-                : () async {
-                    if (isCached) {
-                      await state.removeJobOffline(job.jobId);
-                    } else {
-                      try {
-                        await state.saveJobOffline(job);
-                      } on OfflineQuotaExceededException {
-                        if (context.mounted) {
-                          showProPaywallSheet(context, state);
-                        }
-                      }
-                    }
-                  },
+                : () => handleOfflineToggle(context, state, job),
             icon: dlProg != null
                 ? SizedBox(
                     width: 20,

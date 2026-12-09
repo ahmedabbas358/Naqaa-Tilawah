@@ -374,26 +374,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                         ),
                                   onPressed: dlProg != null
                                       ? null
-                                      : () async {
-                                          if (isCached) {
-                                            await widget.state.removeJobOffline(j.jobId);
-                                          } else {
-                                            final messenger = ScaffoldMessenger.of(context);
-                                            try {
-                                              await widget.state.saveJobOffline(j);
-                                            } on OfflineQuotaExceededException {
-                                              if (context.mounted) {
-                                                showProPaywallSheet(context, widget.state);
-                                              }
-                                            } catch (e) {
-                                              messenger.showSnackBar(
-                                                SnackBar(
-                                                  content: Text('تعذر حفظ التلاوة أوفلاين: $e'),
-                                                ),
-                                              );
-                                            }
-                                          }
-                                        },
+                                      : () => handleOfflineToggle(context, widget.state, j),
                                 ),
                                 IconButton(
                                   visualDensity: VisualDensity.compact,

@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatf
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/app_state.dart';
+import '../core/models.dart';
 import '../core/theme.dart';
 import 'cinematic_effects.dart';
 import 'islamic_patterns.dart';
@@ -15,6 +16,37 @@ Future<void> showProPaywallSheet(BuildContext context, NaqaaAppState state) {
     backgroundColor: Colors.transparent,
     builder: (ctx) => _ProPaywallSheet(state: state),
   );
+}
+
+/// Toggle offline storage for [job], surfacing quota paywall or friendly error SnackBar uniformly.
+Future<void> handleOfflineToggle(
+  BuildContext context,
+  NaqaaAppState state,
+  JobRecord job,
+) async {
+  final messenger = ScaffoldMessenger.of(context);
+  final isCached = state.cachedJobIds.contains(job.jobId);
+  if (isCached) {
+    try {
+      await state.removeJobOffline(job.jobId);
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('تعذر إزالة النسخة المحفوظة: $e')),
+      );
+    }
+    return;
+  }
+  try {
+    await state.saveJobOffline(job);
+  } on OfflineQuotaExceededException {
+    if (context.mounted) {
+      showProPaywallSheet(context, state);
+    }
+  } catch (e) {
+    messenger.showSnackBar(
+      SnackBar(content: Text('تعذر حفظ التلاوة أوفلاين: $e')),
+    );
+  }
 }
 
 class _ProPaywallSheet extends StatefulWidget {

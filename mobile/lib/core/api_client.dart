@@ -16,7 +16,7 @@ class ApiException implements Exception {
 class NaqaaApiClient {
   static const String envBaseUrl = String.fromEnvironment(
     'NAQAA_API_BASE',
-    defaultValue: 'http://127.0.0.1:8000',
+    defaultValue: 'https://naqaa-tilawah.vercel.app',
   );
   static const Duration _timeout = Duration(seconds: 30);
   static const Duration _uploadTimeout = Duration(seconds: 120);
@@ -325,7 +325,9 @@ class NaqaaApiClient {
         .timeout(_timeout);
     final initData = await _handle(initRes);
     final uploadId = initData['upload_id'].toString();
-    final serverChunkSize = (initData['chunk_size'] as num?)?.toInt() ?? chunkSize;
+    final serverHint = (initData['chunk_size'] as num?)?.toInt() ?? chunkSize;
+    final effectiveChunkSize =
+        serverHint >= chunkSize ? serverHint : chunkSize;
 
     final buffer = BytesBuilder(copy: false);
     int chunkIndex = 0;
@@ -346,12 +348,12 @@ class NaqaaApiClient {
 
     await for (final block in byteStream) {
       buffer.add(block);
-      while (buffer.length >= serverChunkSize) {
+      while (buffer.length >= effectiveChunkSize) {
         final full = buffer.takeBytes();
-        final slice = Uint8List.sublistView(full, 0, serverChunkSize);
+        final slice = Uint8List.sublistView(full, 0, effectiveChunkSize);
         await flushChunk(slice);
-        if (full.length > serverChunkSize) {
-          buffer.add(Uint8List.sublistView(full, serverChunkSize));
+        if (full.length > effectiveChunkSize) {
+          buffer.add(Uint8List.sublistView(full, effectiveChunkSize));
         }
       }
     }

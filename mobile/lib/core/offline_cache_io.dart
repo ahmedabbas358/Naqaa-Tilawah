@@ -17,10 +17,15 @@ class OfflineAudioCache {
         if (home != null && home.trim().isNotEmpty) {
           return Directory('$home$sep.local${sep}share${sep}naqaa_tilawah${sep}offline_cache');
         }
-      } else if (Platform.isAndroid || Platform.isIOS) {
+      } else if (Platform.isAndroid) {
         final filesSibling = Directory('${Directory.systemTemp.parent.path}${sep}files${sep}naqaa_offline');
         if (filesSibling.parent.existsSync()) {
           return filesSibling;
+        }
+      } else if (Platform.isIOS) {
+        final docsSibling = Directory('${Directory.systemTemp.parent.path}${sep}Documents${sep}naqaa_offline');
+        if (docsSibling.parent.existsSync()) {
+          return docsSibling;
         }
       }
     } catch (_) {}

@@ -340,19 +340,7 @@ class _ResultsScreenState extends State<ResultsScreen> {
                               return OutlinedButton.icon(
                                 onPressed: prog != null
                                     ? null
-                                    : () async {
-                                        if (cached) {
-                                          await widget.state.removeJobOffline(job.jobId);
-                                        } else {
-                                          try {
-                                            await widget.state.saveJobOffline(job);
-                                          } on OfflineQuotaExceededException {
-                                            if (context.mounted) {
-                                              showProPaywallSheet(context, widget.state);
-                                            }
-                                          }
-                                        }
-                                      },
+                                    : () => handleOfflineToggle(context, widget.state, job),
                                 icon: prog != null
                                     ? const SizedBox(
                                         width: 16,

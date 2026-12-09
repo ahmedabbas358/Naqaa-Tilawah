@@ -23,11 +23,11 @@ class OfflineQuotaExceededException implements Exception {
 class NaqaaAppState extends ChangeNotifier {
   static const String appVersion = String.fromEnvironment(
     'NAQAA_APP_VERSION',
-    defaultValue: '1.7.0',
+    defaultValue: '1.7.1',
   );
   static const String defaultApiBase = String.fromEnvironment(
     'NAQAA_API_BASE',
-    defaultValue: 'http://127.0.0.1:8000',
+    defaultValue: 'https://naqaa-tilawah.vercel.app',
   );
   static const String _kToken = 'naqaa_jwt_v1';
   static const String _kDeviceId = 'naqaa_device_id_v1';
@@ -262,7 +262,7 @@ class NaqaaAppState extends ChangeNotifier {
     }
     _deviceSecret = await _secureStore.readAndMigrate(prefs, _kDeviceSecret);
     final savedUrl = prefs.getString(_kServer);
-    if (savedUrl != null && savedUrl.isNotEmpty) {
+    if (savedUrl != null && savedUrl.isNotEmpty && isAllowedServerUrl(savedUrl)) {
       api.baseUrl = savedUrl;
     } else if (kIsWeb && (defaultApiBase.isEmpty || defaultApiBase == 'SAME_ORIGIN')) {
       api.baseUrl = Uri.base.origin;
@@ -438,6 +438,8 @@ class NaqaaAppState extends ChangeNotifier {
     final res = await api.redeemLicenseKey(licenseKey);
     user = res.user;
     dailyLimit = null;
+    await refreshBillingStatus();
+    await refreshJobsAndAnalytics();
     notifyListeners();
     return res.message;
   }
