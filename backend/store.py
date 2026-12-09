@@ -466,6 +466,9 @@ class AppControlStore:
             return default
         return _safe_json_loads(row["value_json"], default)
 
+    def delete_system_kv(self, key: str):
+        self._exec("DELETE FROM system_kv WHERE key=?", (key,))
+
     # ── Users ──
 
     def _hydrate_user(self, row: Optional[dict]) -> Optional[dict]:
@@ -599,8 +602,7 @@ class AppControlStore:
 
     def clear_auth_failures(self, bucket: str, identifier: str):
         key = f"auth_rl:{bucket}:{hashlib.sha256(identifier.encode('utf-8')).hexdigest()[:24]}"
-        if self.get_system_kv(key) is not None:
-            self.set_system_kv(key, {})
+        self.delete_system_kv(key)
 
     def count_admins(self) -> int:
         row = self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE role='admin'")
@@ -943,6 +945,12 @@ class AppControlStore:
 
         def _tx():
             if self.is_postgres:
+                with self._conn.transaction():
+                    return _tx_body()
+            return _tx_body()
+
+        def _tx_body():
+            if self.is_postgres:
                 cur = self._conn.cursor()
                 cur.execute(
                     "SELECT * FROM license_keys WHERE key_code=%s FOR UPDATE",
@@ -979,7 +987,7 @@ class AppControlStore:
                 if not other_active:
                     fallback_role = "device" if user.get("device_id") else "user"
                     self._exec(
-                        "UPDATE app_users SET role=?, vip_expires_at=NULL WHERE user_id=?",
+                        "UPDATE app_users SET role=?, vip_expires_at=NULL, is_comp_free=0, vip_source='', vip_plan='', comp_reason='' WHERE user_id=?",
                         (fallback_role, user_id),
                     )
             return self.get_user(user_id), ""
@@ -1004,7 +1012,7 @@ class AppControlStore:
             if not other_active:
                 fallback_role = "device" if u.get("device_id") else "user"
                 self._exec(
-                    "UPDATE app_users SET role=?, vip_expires_at=NULL WHERE user_id=?",
+                    "UPDATE app_users SET role=?, vip_expires_at=NULL, is_comp_free=0, vip_source='', vip_plan='', comp_reason='' WHERE user_id=?",
                     (fallback_role, uid),
                 )
                 affected += 1
@@ -1072,6 +1080,12 @@ class AppControlStore:
 
         def _tx():
             if self.is_postgres:
+                with self._conn.transaction():
+                    return _tx_body()
+            return _tx_body()
+
+        def _tx_body():
+            if self.is_postgres:
                 cur = self._conn.cursor()
                 cur.execute(
                     "SELECT * FROM license_keys WHERE key_code=%s FOR UPDATE",
@@ -1116,7 +1130,7 @@ class AppControlStore:
 
             if user.get("role") != "admin":
                 self._exec(
-                    "UPDATE app_users SET role='vip', vip_expires_at=?, vip_source='license_key', vip_plan=? WHERE user_id=?",
+                    "UPDATE app_users SET role='vip', vip_expires_at=?, vip_source='license_key', vip_plan=?, is_comp_free=0, comp_reason='' WHERE user_id=?",
                     (new_exp, str(lic_row.get("plan_name") or "pro")[:32], user_id),
                 )
             return self.get_user(user_id), ""

@@ -51,6 +51,7 @@ export default function AdminDashboardPage() {
   const [billingSnapshot, setBillingSnapshot] = useState<BillingDashboardSnapshot | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [securityPosture, setSecurityPosture] = useState<SecurityPosture | null>(null);
+  const [actionErr, setActionErr] = useState("");
 
   const loadAll = useCallback(async () => {
     const [ov, anns, us, js, lic, bill, secLogs, secPos] = await Promise.all([
@@ -234,13 +235,24 @@ export default function AdminDashboardPage() {
             )}
           </div>
           <button
-            onClick={() => loadAll()}
+            onClick={() => {
+              setActionErr("");
+              loadAll().catch((err) => {
+                setActionErr(err instanceof Error ? err.message : "تعذر تحديث البيانات من الخادم.");
+              });
+            }}
             className="rounded-xl card-glass px-3.5 py-2 text-xs text-[#cce3d8] flex items-center gap-1.5 hover:border-[#d4af37]/50"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             تحديث
           </button>
         </header>
+
+        {actionErr && (
+          <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-4 py-2.5 text-xs text-rose-200 font-semibold">
+            {actionErr}
+          </div>
+        )}
 
         {tab === "overview" && overview && config && (
           <OverviewTab overview={overview} config={config} ml={ml} />
@@ -265,8 +277,13 @@ export default function AdminDashboardPage() {
             onFilterChange={async (s, f) => {
               setUserSearch(s);
               setUserFilter(f);
-              const res = await adminApi.listUsers(s, f);
-              setUsers(res.users);
+              setActionErr("");
+              try {
+                const res = await adminApi.listUsers(s, f);
+                setUsers(res.users);
+              } catch (err) {
+                setActionErr(err instanceof Error ? err.message : "تعذر تصفية قائمة المستخدمين.");
+              }
             }}
             onReload={loadAll}
           />
@@ -278,8 +295,13 @@ export default function AdminDashboardPage() {
             statusFilter={jobFilter}
             onFilterChange={async (st) => {
               setJobFilter(st);
-              const res = await adminApi.listJobs(st);
-              setJobs(res.jobs);
+              setActionErr("");
+              try {
+                const res = await adminApi.listJobs(st);
+                setJobs(res.jobs);
+              } catch (err) {
+                setActionErr(err instanceof Error ? err.message : "تعذر تصفية قائمة المعالجات.");
+              }
             }}
             onReload={loadAll}
           />

@@ -1847,7 +1847,7 @@ def complete_chunked_upload(
         shutil.rmtree(chunk_dir, ignore_errors=True)
         if blob_urls:
             delete_blob_urls(list(blob_urls.values()))
-        app_store.set_system_kv(f"upload:{safe_uid}", {})
+        app_store.delete_system_kv(f"upload:{safe_uid}")
 
     clean_title = meta.get("title") or "تلاوة صلاة"
     job = app_store.create_job(

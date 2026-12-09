@@ -19,6 +19,7 @@ export default function LicensesTab({
   const [search, setSearch] = useState("");
   const [filterMode, setFilterMode] = useState("all");
   const [busy, setBusy] = useState(false);
+  const [busyCode, setBusyCode] = useState("");
   const [copiedCode, setCopiedCode] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
@@ -301,22 +302,40 @@ export default function LicensesTab({
                     )}
                   </button>
                   <button
+                    disabled={busyCode === lic.key_code}
                     onClick={async () => {
-                      await adminApi.toggleLicense(lic.key_code, !lic.active);
-                      onReload();
+                      setBusyCode(lic.key_code);
+                      setErrorMsg("");
+                      try {
+                        await adminApi.toggleLicense(lic.key_code, !lic.active);
+                        onReload();
+                      } catch (err) {
+                        setErrorMsg(err instanceof Error ? err.message : "تعذر تحديث حالة المفتاح.");
+                      } finally {
+                        setBusyCode("");
+                      }
                     }}
-                    className="p-1.5 rounded-lg bg-[#051a13] border border-[#1db983]/25 text-[#f4df9b]"
+                    className="p-1.5 rounded-lg bg-[#051a13] border border-[#1db983]/25 text-[#f4df9b] disabled:opacity-50"
                     title={lic.active ? "تعطيل" : "تفعيل"}
                   >
                     <Power className="w-3.5 h-3.5" />
                   </button>
                   <button
+                    disabled={busyCode === lic.key_code}
                     onClick={async () => {
                       if (!confirm(`حذف المفتاح ${lic.key_code}؟`)) return;
-                      await adminApi.deleteLicense(lic.key_code);
-                      onReload();
+                      setBusyCode(lic.key_code);
+                      setErrorMsg("");
+                      try {
+                        await adminApi.deleteLicense(lic.key_code);
+                        onReload();
+                      } catch (err) {
+                        setErrorMsg(err instanceof Error ? err.message : "تعذر حذف المفتاح.");
+                      } finally {
+                        setBusyCode("");
+                      }
                     }}
-                    className="p-1.5 rounded-lg text-rose-300 hover:bg-rose-500/15"
+                    className="p-1.5 rounded-lg text-rose-300 hover:bg-rose-500/15 disabled:opacity-50"
                     title="حذف"
                   >
                     <Trash2 className="w-3.5 h-3.5" />

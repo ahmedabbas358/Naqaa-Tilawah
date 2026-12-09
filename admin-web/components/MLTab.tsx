@@ -43,6 +43,7 @@ export default function MLTab({
 }) {
   const [busy, setBusy] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
+  const [errorMsg, setErrorMsg] = useState("");
   const [benchResults, setBenchResults] = useState<Array<{ name: string; ok: boolean; rakahs: number }>>([]);
 
   const metrics = (ml.metrics as Record<string, TaskMetric>) || {};
@@ -73,10 +74,13 @@ export default function MLTab({
             onClick={async () => {
               setBusy("retrain");
               setStatusMsg("");
+              setErrorMsg("");
               try {
                 const res = await adminApi.retrainMl();
                 onUpdated(res.ml);
                 setStatusMsg("تمت إعادة تدريب النماذج الثلاثة وحفظ الأوزان.");
+              } catch (err) {
+                setErrorMsg(err instanceof Error ? err.message : "تعذر إعادة تدريب النموذج.");
               } finally {
                 setBusy("");
               }
@@ -92,9 +96,12 @@ export default function MLTab({
             onClick={async () => {
               setBusy("bench");
               setStatusMsg("");
+              setErrorMsg("");
               try {
                 const res = await adminApi.benchmarkMl();
                 setBenchResults(res.results || []);
+              } catch (err) {
+                setErrorMsg(err instanceof Error ? err.message : "تعذر تنفيذ اختبار الموثوقية.");
               } finally {
                 setBusy("");
               }
@@ -110,10 +117,14 @@ export default function MLTab({
             onClick={async () => {
               if (!confirm("إرجاع جميع أوزان التعلم الآلي لحالة المصنع؟")) return;
               setBusy("reset");
+              setStatusMsg("");
+              setErrorMsg("");
               try {
                 const res = await adminApi.resetMl();
                 onUpdated(res.ml);
                 setStatusMsg("تمت تهيئة النموذج من البداية.");
+              } catch (err) {
+                setErrorMsg(err instanceof Error ? err.message : "تعذر تصفير النموذج.");
               } finally {
                 setBusy("");
               }
@@ -129,6 +140,12 @@ export default function MLTab({
       {statusMsg && (
         <div className="rounded-xl bg-emerald-500/15 border border-emerald-500/35 px-4 py-3 text-xs text-emerald-200 font-semibold">
           {statusMsg}
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-4 py-3 text-xs text-rose-200 font-semibold">
+          {errorMsg}
         </div>
       )}
 

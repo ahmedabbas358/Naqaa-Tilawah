@@ -25,8 +25,10 @@ const SOURCE_LABELS: Record<string, string> = {
 interface JobSegment {
   rakah?: number;
   surah?: string;
-  surah_start?: number;
-  surah_end?: number;
+  fatiha_start_sec?: number | null;
+  fatiha_end_sec?: number | null;
+  surah_start_sec?: number | null;
+  surah_end_sec?: number | null;
 }
 
 export default function JobsTab({
@@ -43,6 +45,7 @@ export default function JobsTab({
   const [busyId, setBusyId] = useState("");
   const [query, setQuery] = useState("");
   const [expandedId, setExpandedId] = useState<string>("");
+  const [errorMsg, setErrorMsg] = useState("");
 
   const visibleJobs = jobs.filter((j) => {
     if (!query.trim()) return true;
@@ -89,6 +92,12 @@ export default function JobsTab({
           />
         </div>
       </div>
+
+      {errorMsg && (
+        <div className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-4 py-2.5 text-xs text-rose-200 font-semibold">
+          {errorMsg}
+        </div>
+      )}
 
       <div className="card-glass rounded-2xl overflow-x-auto">
         <table className="w-full text-right text-sm">
@@ -155,9 +164,12 @@ export default function JobsTab({
                           onClick={async () => {
                             if (!confirm("حذف هذه المعالجة وملفاتها؟")) return;
                             setBusyId(j.job_id);
+                            setErrorMsg("");
                             try {
                               await adminApi.deleteJob(j.job_id);
                               onReload();
+                            } catch (err) {
+                              setErrorMsg(err instanceof Error ? err.message : "تعذر حذف المعالجة.");
                             } finally {
                               setBusyId("");
                             }

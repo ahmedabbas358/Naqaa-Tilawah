@@ -612,8 +612,13 @@ export default function RemoteControlTab({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   onClick={async () => {
-                    await adminApi.toggleAnnouncement(a.id, !a.active);
-                    onAnnouncementsChanged();
+                    setErrorBanner("");
+                    try {
+                      await adminApi.toggleAnnouncement(a.id, !a.active);
+                      onAnnouncementsChanged();
+                    } catch (err) {
+                      setErrorBanner(err instanceof Error ? err.message : "تعذر تحديث حالة الإعلان.");
+                    }
                   }}
                   className={`px-3 py-1 rounded-lg text-xs font-semibold ${
                     a.active ? "bg-emerald-500/20 text-emerald-300" : "bg-zinc-700/40 text-zinc-400"
@@ -623,8 +628,13 @@ export default function RemoteControlTab({
                 </button>
                 <button
                   onClick={async () => {
-                    await adminApi.deleteAnnouncement(a.id);
-                    onAnnouncementsChanged();
+                    setErrorBanner("");
+                    try {
+                      await adminApi.deleteAnnouncement(a.id);
+                      onAnnouncementsChanged();
+                    } catch (err) {
+                      setErrorBanner(err instanceof Error ? err.message : "تعذر حذف الإعلان.");
+                    }
                   }}
                   className="p-1.5 rounded-lg text-red-300 hover:bg-red-500/15"
                 >

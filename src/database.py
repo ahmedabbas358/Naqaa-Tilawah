@@ -225,6 +225,12 @@ class BotDatabase:
                 "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS telegram_username TEXT DEFAULT ''",
                 "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS platform TEXT DEFAULT 'app'",
                 "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS vip_expires_at DOUBLE PRECISION DEFAULT NULL",
+                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS vip_source TEXT DEFAULT ''",
+                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS vip_plan TEXT DEFAULT ''",
+                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_comp_free INTEGER DEFAULT 0",
+                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS comp_reason TEXT DEFAULT ''",
+                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS comp_granted_by TEXT DEFAULT ''",
+                "ALTER TABLE app_users ADD COLUMN IF NOT EXISTS token_version INTEGER DEFAULT 1",
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_telegram_id ON app_users(telegram_id)",
             ):
                 self._exec(col_sql)
@@ -238,6 +244,18 @@ class BotDatabase:
                 self._exec("ALTER TABLE app_users ADD COLUMN platform TEXT DEFAULT 'app'")
             if "vip_expires_at" not in cols:
                 self._exec("ALTER TABLE app_users ADD COLUMN vip_expires_at DOUBLE PRECISION DEFAULT NULL")
+            if "vip_source" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN vip_source TEXT DEFAULT ''")
+            if "vip_plan" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN vip_plan TEXT DEFAULT ''")
+            if "is_comp_free" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN is_comp_free INTEGER DEFAULT 0")
+            if "comp_reason" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN comp_reason TEXT DEFAULT ''")
+            if "comp_granted_by" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN comp_granted_by TEXT DEFAULT ''")
+            if "token_version" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN token_version INTEGER DEFAULT 1")
             self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_telegram_id ON app_users(telegram_id)")
 
     def _seed_bot_config(self):
@@ -377,9 +395,16 @@ class BotDatabase:
         exp = d.get("vip_expires_at")
         role = d.get("role", "user")
         if role == "vip" and exp is not None and float(exp) <= time.time():
-            self._exec("UPDATE app_users SET role='user', vip_expires_at=NULL WHERE user_id=?", (d["user_id"],))
+            self._exec(
+                "UPDATE app_users SET role='user', vip_expires_at=NULL, is_comp_free=0, vip_source='', vip_plan='', comp_reason='' WHERE user_id=?",
+                (d["user_id"],),
+            )
             d["role"] = "user"
             d["vip_expires_at"] = None
+            d["is_comp_free"] = False
+            d["vip_source"] = ""
+            d["vip_plan"] = ""
+            d["comp_reason"] = ""
             role = "user"
         d["is_pro"] = bool(role == "admin" or (role == "vip" and (d.get("vip_expires_at") is None or float(d["vip_expires_at"]) > time.time())))
         d["canonical_user_id"] = d["user_id"]
@@ -575,33 +600,56 @@ class BotDatabase:
         clean_code = (key_code or "").strip().upper()
         if not clean_code or len(clean_code) < 6:
             return None, "يرجى إدخال رمز ترخيص صحيح."
-        lic = self._fetchone("SELECT * FROM license_keys WHERE key_code=?", (clean_code,))
-        if not lic:
-            return None, "رمز الترخيص غير موجود."
-        if not bool(lic.get("active", 1)):
-            return None, "رمز الترخيص معطّل من الإدارة."
-        u = self.get_user(user_id) or self.upsert_user(user_id)
-        uid = u["user_id"]
-        redeemed = _safe_json_loads(lic.get("redeemed_users_json", "[]"), [])
-        if uid not in redeemed:
-            if len(redeemed) >= int(lic.get("max_devices", 1)):
-                return None, "تم استهلاك الحد الأقصى للأجهزة المسموح بها لهذا المفتاح."
-            redeemed.append(uid)
-            self._exec(
-                "UPDATE license_keys SET redeemed_count=?, redeemed_users_json=? WHERE key_code=?",
-                (len(redeemed), json.dumps(redeemed), clean_code),
-            )
-        dur_days = int(lic.get("duration_days", 365))
-        if dur_days <= 0:
-            new_exp = None
-        else:
-            now = time.time()
-            cur_exp = u.get("vip_expires_at")
-            base = max(now, float(cur_exp)) if (cur_exp is not None and float(cur_exp) > now) else now
-            new_exp = base + dur_days * 86400
-        if u.get("role") != "admin":
-            self._exec("UPDATE app_users SET role='vip', vip_expires_at=? WHERE user_id=?", (new_exp, uid))
-        return self.get_user(uid), ""
+
+        def _tx():
+            if self.is_postgres:
+                with self._conn.transaction():
+                    return _tx_body()
+            return _tx_body()
+
+        def _tx_body():
+            if self.is_postgres:
+                cur = self._conn.cursor()
+                cur.execute(
+                    "SELECT * FROM license_keys WHERE key_code=%s FOR UPDATE",
+                    (clean_code,),
+                )
+                row = cur.fetchone()
+                lic = dict(row) if row else None
+            else:
+                lic = self._fetchone("SELECT * FROM license_keys WHERE key_code=?", (clean_code,))
+
+            if not lic:
+                return None, "رمز الترخيص غير موجود."
+            if not bool(lic.get("active", 1)):
+                return None, "رمز الترخيص معطّل من الإدارة."
+            u = self.get_user(user_id) or self.upsert_user(user_id)
+            uid = u["user_id"]
+            redeemed = _safe_json_loads(lic.get("redeemed_users_json", "[]"), [])
+            if uid not in redeemed:
+                if len(redeemed) >= int(lic.get("max_devices", 1)):
+                    return None, "تم استهلاك الحد الأقصى للأجهزة المسموح بها لهذا المفتاح."
+                redeemed.append(uid)
+                self._exec(
+                    "UPDATE license_keys SET redeemed_count=?, redeemed_users_json=? WHERE key_code=?",
+                    (len(redeemed), json.dumps(redeemed), clean_code),
+                )
+            dur_days = int(lic.get("duration_days", 365))
+            if dur_days <= 0:
+                new_exp = None
+            else:
+                now = time.time()
+                cur_exp = u.get("vip_expires_at")
+                base = max(now, float(cur_exp)) if (cur_exp is not None and float(cur_exp) > now) else now
+                new_exp = base + dur_days * 86400
+            if u.get("role") != "admin":
+                self._exec(
+                    "UPDATE app_users SET role='vip', vip_expires_at=?, vip_source='license_key', vip_plan=?, is_comp_free=0, comp_reason='' WHERE user_id=?",
+                    (new_exp, str(lic.get("plan_name") or "pro")[:32], uid),
+                )
+            return self.get_user(uid), ""
+
+        return self._run_with_retry(_tx)
 
     def list_users(self, offset: int = 0, limit: int = 10, filter_type: str = "all") -> tuple:
         clauses = []

@@ -558,4 +558,16 @@ void main() {
     );
     expect(state.isStoreIapEnabledForDevice, isFalse);
   });
+
+  test('setServerUrl rejects insecure HTTP non-localhost URL cleanly without clearing active URL', () async {
+    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
+    final vault = NaqaaSecureStore(useMemoryOnly: true);
+    final state = NaqaaAppState(secureStore: vault, disableAudioPlugin: true);
+    await state.init(skipRemoteFetch: true);
+
+    final initialUrl = state.api.baseUrl;
+    await state.setServerUrl('http://insecure.example.com');
+    expect(state.lastError, isNotEmpty);
+    expect(state.api.baseUrl, initialUrl);
+  });
 }

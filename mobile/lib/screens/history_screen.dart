@@ -165,7 +165,18 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                   ),
                                   IconButton(
                                     icon: const Icon(Icons.delete_outline, size: 20),
-                                    onPressed: () => widget.state.deleteJob(j.jobId),
+                                    onPressed: () async {
+                                      final messenger = ScaffoldMessenger.of(context);
+                                      try {
+                                        await widget.state.deleteJob(j.jobId);
+                                      } catch (e) {
+                                        messenger.showSnackBar(
+                                          SnackBar(
+                                            content: Text('تعذر حذف العملية: $e'),
+                                          ),
+                                        );
+                                      }
+                                    },
                                   ),
                                 ],
                               ),

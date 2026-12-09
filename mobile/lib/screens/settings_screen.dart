@@ -35,8 +35,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('إلغاء')),
           FilledButton(
             onPressed: () async {
+              final messenger = ScaffoldMessenger.of(context);
               Navigator.pop(context);
+              widget.state.lastError = '';
               await widget.state.setServerUrl(ctrl.text);
+              if (widget.state.lastError.isNotEmpty) {
+                messenger.showSnackBar(
+                  SnackBar(content: Text(widget.state.lastError)),
+                );
+              } else {
+                messenger.showSnackBar(
+                  const SnackBar(content: Text('تم تحديث عنوان الخادم والاتصال بنجاح.')),
+                );
+              }
             },
             child: const Text('حفظ واتصال'),
           ),

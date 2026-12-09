@@ -1398,6 +1398,106 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         self.assertIn(pos["hosting_platform"], ("vercel", "railway", "render", "fly.io", "docker", "local"))
         self.assertIn(pos["storage_provider"], ("vercel_blob", "s3", "local"))
 
+    def test_14_qa_kv_cleanup_bot_parity_and_seat_metadata(self):
+        from store import app_store
+        import database as bot_db_mod
+
+        # 1. system_kv delete & clear_auth_failures actually remove rows (no dead `{}` rows left behind)
+        app_store.record_auth_failure("qa_bucket", "tester_ident")
+        app_store.clear_auth_failures("qa_bucket", "tester_ident")
+        kv_leftover = app_store._fetchone(
+            "SELECT key FROM system_kv WHERE key LIKE ?",
+            ("auth_rl:qa_bucket:%",),
+        )
+        self.assertIsNone(kv_leftover)
+
+        # 2. Chunked upload cleans up its upload:* row after completion
+        c_dev = TestClient(app)
+        r_dev = c_dev.post("/api/v1/auth/device", json={"device_id": "qa_chunk_cleanup_dev_001"})
+        self.assertEqual(r_dev.status_code, 200, msg=r_dev.text)
+        dev_tok = r_dev.json()["access_token"]
+        wav_bytes = _make_wav_bytes()
+        r_init = c_dev.post(
+            "/api/v1/jobs/upload/init",
+            headers={"Authorization": f"Bearer {dev_tok}"},
+            json={
+                "filename": "qa_chunk.wav",
+                "title": "QA Chunk Cleanup",
+                "mode": "clean",
+                "total_size": len(wav_bytes),
+                "total_chunks": 1,
+            },
+        )
+        self.assertEqual(r_init.status_code, 200, msg=r_init.text)
+        upload_id = r_init.json()["upload_id"]
+        r_part = c_dev.post(
+            f"/api/v1/jobs/upload/{upload_id}/chunk",
+            headers={"Authorization": f"Bearer {dev_tok}"},
+            data={"index": "0"},
+            files={"file": ("part_0.bin", wav_bytes, "application/octet-stream")},
+        )
+        self.assertEqual(r_part.status_code, 200, msg=r_part.text)
+        with patch("main.run_audio_job"):
+            r_fin = c_dev.post(
+                f"/api/v1/jobs/upload/{upload_id}/complete",
+                headers={"Authorization": f"Bearer {dev_tok}"},
+            )
+        self.assertEqual(r_fin.status_code, 200, msg=r_fin.text)
+        self.assertIsNone(app_store.get_system_kv(f"upload:{upload_id}"))
+
+        # 3. License seat deactivation clears stale vip_source / vip_plan / comp metadata
+        c_admin = TestClient(app)
+        app_store.clear_auth_failures("login", f"testclient|{self.admin_email}")
+        self.assertEqual(
+            c_admin.post("/api/v1/auth/login", json={"email": self.admin_email, "password": "StrongTestPassword!1"}).status_code,
+            200,
+        )
+        lic = c_admin.post(
+            "/api/v1/admin/licenses",
+            headers={"X-Naqaa-CSRF": "1"},
+            json={"plan_name": "yearly", "duration_days": 90, "max_devices": 2},
+        ).json()["licenses"][0]
+        code = lic["key_code"]
+        r_redeem = c_dev.post(
+            "/api/v1/billing/redeem-key",
+            headers={"Authorization": f"Bearer {dev_tok}"},
+            json={"key_code": code},
+        )
+        self.assertEqual(r_redeem.status_code, 200, msg=r_redeem.text)
+        self.assertEqual(r_redeem.json()["user"]["vip_source"], "license_key")
+        r_deact = c_dev.post(
+            "/api/v1/billing/deactivate-seat",
+            headers={"Authorization": f"Bearer {dev_tok}"},
+            json={"key_code": code},
+        )
+        self.assertEqual(r_deact.status_code, 200, msg=r_deact.text)
+        self.assertEqual(r_deact.json()["user"]["role"], "device")
+        self.assertEqual(r_deact.json()["user"]["vip_source"], "")
+        self.assertEqual(r_deact.json()["user"]["vip_plan"], "")
+
+        # 4. BotDatabase parity: _ensure_columns, redeem_license_key sets vip_source & expires cleanly
+        bot_db = bot_db_mod.BotDatabase(db_path=os.path.join(_TMP, "bot_qa_parity.db"))
+        bot_db._exec(
+            """
+            INSERT INTO license_keys
+            (key_code, plan_name, duration_days, max_devices, redeemed_count, redeemed_users_json, note, active, created_at)
+            VALUES (?, ?, ?, ?, 0, '[]', '', 1, ?)
+            """,
+            ("NQ-PRO-BOTQA-0001", "pro", 30, 1, time.time()),
+        )
+        bot_u, bot_err = bot_db.redeem_license_key("NQ-PRO-BOTQA-0001", 99887766)
+        self.assertEqual(bot_err, "")
+        self.assertEqual(bot_u["role"], "vip")
+        self.assertEqual(bot_u["vip_source"], "license_key")
+        self.assertEqual(bot_u["vip_plan"], "pro")
+
+        # Expire bot user's VIP and check stale metadata is cleared on _hydrate_user
+        bot_db._exec("UPDATE app_users SET vip_expires_at=? WHERE user_id=?", (time.time() - 10, bot_u["user_id"]))
+        reverted = bot_db.get_user(99887766)
+        self.assertEqual(reverted["role"], "user")
+        self.assertEqual(reverted["vip_source"], "")
+        self.assertEqual(reverted["vip_plan"], "")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
