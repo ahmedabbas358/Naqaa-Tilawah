@@ -1458,16 +1458,16 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         ).json()["licenses"][0]
         code = lic["key_code"]
         r_redeem = c_dev.post(
-            "/api/v1/billing/redeem-key",
+            "/api/v1/billing/redeem-license",
             headers={"Authorization": f"Bearer {dev_tok}"},
-            json={"key_code": code},
+            json={"license_key": code},
         )
         self.assertEqual(r_redeem.status_code, 200, msg=r_redeem.text)
         self.assertEqual(r_redeem.json()["user"]["vip_source"], "license_key")
         r_deact = c_dev.post(
             "/api/v1/billing/deactivate-seat",
             headers={"Authorization": f"Bearer {dev_tok}"},
-            json={"key_code": code},
+            json={"license_key": code},
         )
         self.assertEqual(r_deact.status_code, 200, msg=r_deact.text)
         self.assertEqual(r_deact.json()["user"]["role"], "device")
