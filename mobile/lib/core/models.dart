@@ -16,6 +16,7 @@ class RemoteAppConfig {
   final int maxUploadMb;
   final int rateLimitSec;
   final int defaultDailyQuota;
+  final String defaultOutputFormat;
   final int freeDailyQuota;
   final int freeOfflineLimit;
   final int freeRetentionDays;
@@ -63,6 +64,7 @@ class RemoteAppConfig {
     this.maxUploadMb = 120,
     this.rateLimitSec = 10,
     this.defaultDailyQuota = 50,
+    this.defaultOutputFormat = 'mp3',
     this.freeDailyQuota = 5,
     this.freeOfflineLimit = 5,
     this.freeRetentionDays = 7,
@@ -176,6 +178,7 @@ class RemoteAppConfig {
       maxUploadMb: (cfg['max_upload_mb'] as num?)?.toInt() ?? 120,
       rateLimitSec: (cfg['rate_limit_sec'] as num?)?.toInt() ?? 10,
       defaultDailyQuota: (cfg['default_daily_quota'] as num?)?.toInt() ?? 50,
+      defaultOutputFormat: (cfg['default_output_format'] ?? 'mp3').toString().toLowerCase(),
       freeDailyQuota: (cfg['free_daily_quota'] as num?)?.toInt() ?? 5,
       freeOfflineLimit: (cfg['free_offline_limit'] as num?)?.toInt() ?? 5,
       freeRetentionDays: (cfg['free_retention_days'] as num?)?.toInt() ?? 7,
@@ -239,11 +242,13 @@ class AppAnnouncement {
 
 class UserSettings {
   final String quality;
+  final String outputFormat;
   final bool removeFatiha;
   final double silenceGap;
 
   const UserSettings({
     this.quality = 'medium',
+    this.outputFormat = 'mp3',
     this.removeFatiha = true,
     this.silenceGap = 0.8,
   });
@@ -252,6 +257,7 @@ class UserSettings {
     final m = json ?? const {};
     return UserSettings(
       quality: (m['quality'] ?? 'medium').toString(),
+      outputFormat: (m['output_format'] ?? 'mp3').toString().toLowerCase(),
       removeFatiha: m['remove_fatiha'] != false,
       silenceGap: (m['silence_gap'] as num?)?.toDouble() ?? 0.8,
     );
@@ -323,6 +329,25 @@ class UserProfile {
       vipSource: (json['vip_source'] ?? '').toString(),
       compReason: (json['comp_reason'] ?? '').toString(),
       settings: UserSettings.fromJson(json['settings'] as Map<String, dynamic>?),
+    );
+  }
+
+  UserProfile copyWithSettings(UserSettings nextSettings) {
+    return UserProfile(
+      userId: userId,
+      email: email,
+      emailVerified: emailVerified,
+      displayName: displayName,
+      role: role,
+      isBanned: isBanned,
+      banReason: banReason,
+      jobsCount: jobsCount,
+      totalAudioSec: totalAudioSec,
+      vipExpiresAt: vipExpiresAt,
+      isCompFree: isCompFree,
+      vipSource: vipSource,
+      compReason: compReason,
+      settings: nextSettings,
     );
   }
 }

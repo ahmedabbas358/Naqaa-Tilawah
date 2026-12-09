@@ -290,6 +290,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                       dense: true,
                     ),
+                    const Divider(height: 1),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
+                      child: Text(
+                        str.en ? 'Default Output Format' : 'صيغة التصدير الافتراضية',
+                        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+                      child: Builder(builder: (context) {
+                        final proLocked = widget.state.remoteConfig.monetizationEnabled &&
+                            widget.state.user?.isPro != true;
+                        final curFmt = s.outputFormat.isNotEmpty ? s.outputFormat : 'mp3';
+                        const fmts = [
+                          ('mp3', 'MP3', false),
+                          ('m4a', 'M4A', false),
+                          ('opus', 'OPUS', false),
+                          ('flac', 'FLAC', true),
+                          ('wav', 'WAV', true),
+                        ];
+                        return Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: fmts.map((f) {
+                            final locked = f.$3 && proLocked;
+                            return ChoiceChip(
+                              label: Text(locked ? '${f.$2} ★' : f.$2,
+                                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                              selected: curFmt == f.$1,
+                              onSelected: (_) {
+                                if (locked) {
+                                  showProPaywallSheet(context, widget.state);
+                                  return;
+                                }
+                                widget.state.updateUserSettings(outputFormat: f.$1);
+                              },
+                            );
+                          }).toList(),
+                        );
+                      }),
+                    ),
                   ],
                 ),
               ),

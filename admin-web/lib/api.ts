@@ -47,6 +47,7 @@ export interface RemoteConfig {
   max_upload_mb: number;
   rate_limit_sec: number;
   default_daily_quota: number;
+  default_output_format?: string;
   free_daily_quota?: number;
   free_offline_limit?: number;
   free_retention_days?: number;
@@ -95,6 +96,50 @@ export interface LicenseKeyItem {
   note: string;
   active: boolean;
   created_at: number;
+}
+
+export interface EnvReadinessItem {
+  key: string;
+  label: string;
+  configured: boolean;
+  required: boolean;
+}
+
+export interface VercelDeploymentItem {
+  uid: string;
+  url: string;
+  state: string;
+  target: string;
+  created_at: number;
+  commit_msg: string;
+}
+
+export interface PlatformHostingConfig {
+  active_provider: string;
+  standby_provider: string;
+  standby_api_base_url: string;
+  vercel_project_id: string;
+  vercel_team_id: string;
+  auto_sync_on_deploy: boolean;
+  has_vercel_token: boolean;
+  vercel_token_masked: string;
+  has_deploy_hook: boolean;
+  deploy_hook_masked: string;
+}
+
+export interface PlatformStatusPayload {
+  config: PlatformHostingConfig;
+  diagnostics: {
+    detected_provider: string;
+    storage_provider: string;
+    db_engine: string;
+    vercel_env: string;
+    region: string;
+    ephemeral_warning: boolean;
+    env_readiness: EnvReadinessItem[];
+    supported_output_formats: string[];
+  };
+  vercel_deployments: VercelDeploymentItem[];
 }
 
 export interface AuditLogEntry {
@@ -626,6 +671,35 @@ export const adminApi = {
         body: JSON.stringify({ freeze, reason }),
       }
     ),
+
+  panicSafeStoreLock: () =>
+    req<{ ok: boolean; config: RemoteConfig }>("/api/v1/admin/panic-lock", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  getPlatformStatus: () => req<PlatformStatusPayload>("/api/v1/admin/platform"),
+
+  updatePlatformStatus: (payload: {
+    active_provider?: string;
+    standby_provider?: string;
+    standby_api_base_url?: string;
+    vercel_project_id?: string;
+    vercel_team_id?: string;
+    vercel_token?: string;
+    vercel_deploy_hook_url?: string;
+    auto_sync_on_deploy?: boolean;
+  }) =>
+    req<PlatformStatusPayload>("/api/v1/admin/platform", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  triggerVercelDeploy: () =>
+    req<{ ok: boolean; job_id: string }>("/api/v1/admin/platform/deploy", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
 
   downloadBillingCsv: async (status = "all", gateway = "all") => {
     const res = await fetch(

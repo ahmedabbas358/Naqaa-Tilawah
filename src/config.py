@@ -54,3 +54,11 @@ QUALITY_PRESETS = {
     "medium": {"bitrate": "192k"},
     "low":    {"bitrate": "128k"},
 }
+
+OUTPUT_FORMAT_PRESETS = {
+    "mp3":  {"ext": ".mp3",  "mime": "audio/mpeg", "lossless": False},
+    "m4a":  {"ext": ".m4a",  "mime": "audio/mp4",  "lossless": False},
+    "opus": {"ext": ".opus", "mime": "audio/opus", "lossless": False},
+    "flac": {"ext": ".flac", "mime": "audio/flac", "lossless": True},
+    "wav":  {"ext": ".wav",  "mime": "audio/wav",  "lossless": True},
+}

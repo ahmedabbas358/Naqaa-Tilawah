@@ -56,7 +56,39 @@ class NaqaaApiClient {
       fallback = 'الخادم مشغول حالياً أو انتهت مهلة الاستجابة (${res.statusCode}).';
     }
     final detail = body['detail']?.toString() ?? fallback;
-    throw ApiException(res.statusCode, detail);
+    throw ApiException(res.statusCode, _sanitizeServerDetail(detail, fallback));
+  }
+
+  static String _sanitizeServerDetail(String detail, String fallback) {
+    final s = detail.trim();
+    if (s.isEmpty) return fallback;
+    final lower = s.toLowerCase();
+    if (lower.contains('traceback') ||
+        lower.contains('psycopg') ||
+        lower.contains('sqlite') ||
+        lower.contains('bearer ') ||
+        lower.contains('/var/') ||
+        lower.contains('c:\\') ||
+        lower.contains('b:\\')) {
+      return fallback;
+    }
+    return s.length > 260 ? '${s.substring(0, 257)}...' : s;
+  }
+
+  static ApiException _wrapTransportError(Object err) {
+    if (err is ApiException) return err;
+    if (err is TimeoutException) {
+      return const ApiException(504, 'انتهت مهلة الاتصال بالخادم؛ يرجى التحقق من الشبكة والمحاولة مجدداً.');
+    }
+    final low = err.toString().toLowerCase();
+    if (low.contains('socket') ||
+        low.contains('connection') ||
+        low.contains('handshake') ||
+        low.contains('tls') ||
+        low.contains('xmlhttprequest')) {
+      return const ApiException(503, 'تعذر الوصول للخادم حالياً؛ تأكد من الاتصال بالإنترنت.');
+    }
+    return const ApiException(500, 'حدث خطأ غير متوقع أثناء الاتصال بالخادم.');
   }
 
   Future<({RemoteAppConfig config, List<AppAnnouncement> announcements})> fetchAppConfig({
@@ -205,6 +237,7 @@ class NaqaaApiClient {
 
   Future<UserProfile> updateSettings({
     String? quality,
+    String? outputFormat,
     bool? removeFatiha,
     double? silenceGap,
   }) async {
@@ -214,6 +247,7 @@ class NaqaaApiClient {
           headers: _headers(),
           body: jsonEncode({
             'quality': ?quality,
+            'output_format': ?outputFormat,
             'remove_fatiha': ?removeFatiha,
             'silence_gap': ?silenceGap,
           }),
@@ -232,6 +266,7 @@ class NaqaaApiClient {
     String sourceUrl = '',
     bool removeFatiha = true,
     String quality = 'medium',
+    String outputFormat = 'mp3',
     String sensitivity = 'normal',
     double silenceGap = 0.8,
     void Function(double fraction)? onProgress,
@@ -247,44 +282,51 @@ class NaqaaApiClient {
         sourceUrl: sourceUrl,
         removeFatiha: removeFatiha,
         quality: quality,
+        outputFormat: outputFormat,
         sensitivity: sensitivity,
         silenceGap: silenceGap,
         onProgress: onProgress,
       );
     }
 
-    final req = http.MultipartRequest('POST', Uri.parse('$cleanBase/api/v1/jobs/upload'));
-    if (token.isNotEmpty) req.headers['Authorization'] = 'Bearer $token';
-    req.fields['mode'] = mode;
-    req.fields['title'] = title;
-    req.fields['source_type'] = sourceType;
-    req.fields['source_url'] = sourceUrl;
-    req.fields['remove_fatiha'] = removeFatiha.toString();
-    req.fields['quality'] = quality;
-    req.fields['sensitivity'] = sensitivity;
-    req.fields['silence_gap'] = silenceGap.toStringAsFixed(2);
-    req.files.add(http.MultipartFile.fromBytes('file', bytes, filename: filename));
-    final streamed = await _client.send(req).timeout(_uploadTimeout);
-    final res = await http.Response.fromStream(streamed).timeout(_uploadTimeout);
-    if (res.statusCode == 413) {
-      return uploadAudioChunked(
-        byteStream: Stream.value(bytes),
-        totalBytes: bytes.length,
-        filename: filename,
-        mode: mode,
-        title: title,
-        sourceType: sourceType,
-        sourceUrl: sourceUrl,
-        removeFatiha: removeFatiha,
-        quality: quality,
-        sensitivity: sensitivity,
-        silenceGap: silenceGap,
-        onProgress: onProgress,
-      );
+    try {
+      final req = http.MultipartRequest('POST', Uri.parse('$cleanBase/api/v1/jobs/upload'));
+      if (token.isNotEmpty) req.headers['Authorization'] = 'Bearer $token';
+      req.fields['mode'] = mode;
+      req.fields['title'] = title;
+      req.fields['source_type'] = sourceType;
+      req.fields['source_url'] = sourceUrl;
+      req.fields['remove_fatiha'] = removeFatiha.toString();
+      req.fields['quality'] = quality;
+      req.fields['output_format'] = outputFormat;
+      req.fields['sensitivity'] = sensitivity;
+      req.fields['silence_gap'] = silenceGap.toStringAsFixed(2);
+      req.files.add(http.MultipartFile.fromBytes('file', bytes, filename: filename));
+      final streamed = await _client.send(req).timeout(_uploadTimeout);
+      final res = await http.Response.fromStream(streamed).timeout(_uploadTimeout);
+      if (res.statusCode == 413) {
+        return await uploadAudioChunked(
+          byteStream: Stream.value(bytes),
+          totalBytes: bytes.length,
+          filename: filename,
+          mode: mode,
+          title: title,
+          sourceType: sourceType,
+          sourceUrl: sourceUrl,
+          removeFatiha: removeFatiha,
+          quality: quality,
+          outputFormat: outputFormat,
+          sensitivity: sensitivity,
+          silenceGap: silenceGap,
+          onProgress: onProgress,
+        );
+      }
+      onProgress?.call(1.0);
+      final data = await _handle(res);
+      return JobRecord.fromJson(data['job'] as Map<String, dynamic>);
+    } catch (e) {
+      throw _wrapTransportError(e);
     }
-    onProgress?.call(1.0);
-    final data = await _handle(res);
-    return JobRecord.fromJson(data['job'] as Map<String, dynamic>);
   }
 
   Future<JobRecord> uploadAudioChunked({
@@ -297,6 +339,7 @@ class NaqaaApiClient {
     String sourceUrl = '',
     bool removeFatiha = true,
     String quality = 'medium',
+    String outputFormat = 'mp3',
     String sensitivity = 'normal',
     double silenceGap = 0.8,
     void Function(double fraction)? onProgress,
@@ -304,72 +347,77 @@ class NaqaaApiClient {
     const int chunkSize = _directUploadLimitBytes;
     final totalChunks = ((totalBytes + chunkSize - 1) ~/ chunkSize).clamp(1, 500);
 
-    final initRes = await _client
-        .post(
-          Uri.parse('$cleanBase/api/v1/jobs/upload/init'),
-          headers: _headers(),
-          body: jsonEncode({
-            'filename': filename,
-            'total_bytes': totalBytes,
-            'total_chunks': totalChunks,
-            'mode': mode,
-            'title': title,
-            'source_type': sourceType,
-            'source_url': sourceUrl,
-            'remove_fatiha': removeFatiha,
-            'quality': quality,
-            'sensitivity': sensitivity,
-            'silence_gap': silenceGap,
-          }),
-        )
-        .timeout(_timeout);
-    final initData = await _handle(initRes);
-    final uploadId = initData['upload_id'].toString();
-    final serverHint = (initData['chunk_size'] as num?)?.toInt() ?? chunkSize;
-    final effectiveChunkSize =
-        serverHint >= chunkSize ? serverHint : chunkSize;
+    try {
+      final initRes = await _client
+          .post(
+            Uri.parse('$cleanBase/api/v1/jobs/upload/init'),
+            headers: _headers(),
+            body: jsonEncode({
+              'filename': filename,
+              'total_bytes': totalBytes,
+              'total_chunks': totalChunks,
+              'mode': mode,
+              'title': title,
+              'source_type': sourceType,
+              'source_url': sourceUrl,
+              'remove_fatiha': removeFatiha,
+              'quality': quality,
+              'output_format': outputFormat,
+              'sensitivity': sensitivity,
+              'silence_gap': silenceGap,
+            }),
+          )
+          .timeout(_timeout);
+      final initData = await _handle(initRes);
+      final uploadId = initData['upload_id'].toString();
+      final serverHint = (initData['chunk_size'] as num?)?.toInt() ?? chunkSize;
+      final effectiveChunkSize =
+          serverHint >= chunkSize ? serverHint : chunkSize;
 
-    final buffer = BytesBuilder(copy: false);
-    int chunkIndex = 0;
+      final buffer = BytesBuilder(copy: false);
+      int chunkIndex = 0;
 
-    Future<void> flushChunk(Uint8List slice) async {
-      final req = http.MultipartRequest(
-        'POST',
-        Uri.parse('$cleanBase/api/v1/jobs/upload/$uploadId/chunk?index=$chunkIndex'),
-      );
-      if (token.isNotEmpty) req.headers['Authorization'] = 'Bearer $token';
-      req.files.add(http.MultipartFile.fromBytes('file', slice, filename: 'part_$chunkIndex.bin'));
-      final streamed = await _client.send(req).timeout(_uploadTimeout);
-      final resp = await http.Response.fromStream(streamed).timeout(_uploadTimeout);
-      await _handle(resp);
-      chunkIndex += 1;
-      onProgress?.call((chunkIndex / totalChunks).clamp(0.0, 0.96));
-    }
+      Future<void> flushChunk(Uint8List slice) async {
+        final req = http.MultipartRequest(
+          'POST',
+          Uri.parse('$cleanBase/api/v1/jobs/upload/$uploadId/chunk?index=$chunkIndex'),
+        );
+        if (token.isNotEmpty) req.headers['Authorization'] = 'Bearer $token';
+        req.files.add(http.MultipartFile.fromBytes('file', slice, filename: 'part_$chunkIndex.bin'));
+        final streamed = await _client.send(req).timeout(_uploadTimeout);
+        final resp = await http.Response.fromStream(streamed).timeout(_uploadTimeout);
+        await _handle(resp);
+        chunkIndex += 1;
+        onProgress?.call((chunkIndex / totalChunks).clamp(0.0, 0.96));
+      }
 
-    await for (final block in byteStream) {
-      buffer.add(block);
-      while (buffer.length >= effectiveChunkSize) {
-        final full = buffer.takeBytes();
-        final slice = Uint8List.sublistView(full, 0, effectiveChunkSize);
-        await flushChunk(slice);
-        if (full.length > effectiveChunkSize) {
-          buffer.add(Uint8List.sublistView(full, effectiveChunkSize));
+      await for (final block in byteStream) {
+        buffer.add(block);
+        while (buffer.length >= effectiveChunkSize) {
+          final full = buffer.takeBytes();
+          final slice = Uint8List.sublistView(full, 0, effectiveChunkSize);
+          await flushChunk(slice);
+          if (full.length > effectiveChunkSize) {
+            buffer.add(Uint8List.sublistView(full, effectiveChunkSize));
+          }
         }
       }
-    }
-    if (buffer.length > 0) {
-      await flushChunk(buffer.takeBytes());
-    }
+      if (buffer.length > 0) {
+        await flushChunk(buffer.takeBytes());
+      }
 
-    final compRes = await _client
-        .post(
-          Uri.parse('$cleanBase/api/v1/jobs/upload/$uploadId/complete'),
-          headers: _headers(),
-        )
-        .timeout(_uploadTimeout);
-    final compData = await _handle(compRes);
-    onProgress?.call(1.0);
-    return JobRecord.fromJson(compData['job'] as Map<String, dynamic>);
+      final compRes = await _client
+          .post(
+            Uri.parse('$cleanBase/api/v1/jobs/upload/$uploadId/complete'),
+            headers: _headers(),
+          )
+          .timeout(_uploadTimeout);
+      final compData = await _handle(compRes);
+      onProgress?.call(1.0);
+      return JobRecord.fromJson(compData['job'] as Map<String, dynamic>);
+    } catch (e) {
+      throw _wrapTransportError(e);
+    }
   }
 
   Future<JobRecord> submitUrlJob({
@@ -378,26 +426,32 @@ class NaqaaApiClient {
     String title = '',
     bool removeFatiha = true,
     String quality = 'medium',
+    String outputFormat = 'mp3',
     String sensitivity = 'normal',
     double silenceGap = 0.8,
   }) async {
-    final res = await _client
-        .post(
-          Uri.parse('$cleanBase/api/v1/jobs/url'),
-          headers: _headers(),
-          body: jsonEncode({
-            'url': url,
-            'mode': mode,
-            'title': title,
-            'remove_fatiha': removeFatiha,
-            'quality': quality,
-            'sensitivity': sensitivity,
-            'silence_gap': silenceGap,
-          }),
-        )
-        .timeout(_timeout);
-    final data = await _handle(res);
-    return JobRecord.fromJson(data['job'] as Map<String, dynamic>);
+    try {
+      final res = await _client
+          .post(
+            Uri.parse('$cleanBase/api/v1/jobs/url'),
+            headers: _headers(),
+            body: jsonEncode({
+              'url': url,
+              'mode': mode,
+              'title': title,
+              'remove_fatiha': removeFatiha,
+              'quality': quality,
+              'output_format': outputFormat,
+              'sensitivity': sensitivity,
+              'silence_gap': silenceGap,
+            }),
+          )
+          .timeout(_timeout);
+      final data = await _handle(res);
+      return JobRecord.fromJson(data['job'] as Map<String, dynamic>);
+    } catch (e) {
+      throw _wrapTransportError(e);
+    }
   }
 
   Future<List<JobRecord>> listJobs({String status = 'all'}) async {

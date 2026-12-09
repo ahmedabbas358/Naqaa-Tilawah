@@ -14,6 +14,7 @@ class _YtDlpRunner {
 
 class YoutubeLocalPuller {
   static bool get supportsLocalPull => true;
+  static bool get supportsGenericMediaLocalPull => _isDesktop;
 
   static final RegExp _dlPctRe = RegExp(r'\[download\]\s+(\d+(?:\.\d+)?)%');
 
@@ -177,6 +178,26 @@ class YoutubeLocalPuller {
     return null;
   }
 
+  static String _sanitizeYtError(String raw) {
+    final low = raw.toLowerCase();
+    if (low.contains('sign in') || low.contains('not a bot') || low.contains('cookies')) {
+      return 'طلب يوتيوب تحققاً مؤقتاً؛ حاول رابطاً آخر أو ارفع الملف مباشرة من جهازك.';
+    }
+    if (low.contains('private') || low.contains('unavailable') || low.contains('removed')) {
+      return 'هذا المقطع خاص أو غير متاح على يوتيوب حالياً.';
+    }
+    if (low.contains('403') || low.contains('forbidden')) {
+      return 'رفض خادم يوتيوب المسار الحالي بعد تجربة عدة عملاء بديلين؛ حاول لاحقاً أو ارفع الملف.';
+    }
+    if (low.contains('timeout') || low.contains('timed out') || low.contains('socket')) {
+      return 'انتهت مهلة الاتصال بيوتيوب؛ تحقق من شبكة الإنترنت وحاول مجدداً.';
+    }
+    if (low.contains('يتجاوز الحد الأقصى')) {
+      return raw.replaceFirst('Exception: ', '');
+    }
+    return 'تعذر سحب المقطع من يوتيوب محلياً. جرّب رابطاً آخر أو رفع الملف مباشرة.';
+  }
+
   static Future<PulledYoutubeAudio> _pullViaLocalYtDlp({
     required _YtDlpRunner runner,
     required String url,
@@ -188,9 +209,12 @@ class YoutubeLocalPuller {
     final sep = Platform.pathSeparator;
     final outTmpl = '${outDir.path}${sep}audio.%(ext)s';
 
+    // Dynamic YouTube client chains inspired by V-Downloader (avoiding bare web PO-Token failures)
     final strategies = <List<String>>[
-      [],
-      ['--extractor-args', 'youtube:player_client=android_vr,ios,tv'],
+      ['--extractor-args', 'youtube:player_client=default,-web'],
+      ['--extractor-args', 'youtube:player_client=tv_samsung,visionos,tv_downgraded,web_embedded,ios_producer,-web'],
+      ['--extractor-args', 'youtube:player_client=tv,web_embedded,android_sdkless,default,-web'],
+      ['--extractor-args', 'youtube:player_client=visionos,tv_downgraded,mweb,android_vr,-web', '--force-ipv4'],
     ];
 
     String lastErr = 'تعذر سحب المقطع عبر yt-dlp.';
@@ -208,7 +232,7 @@ class YoutubeLocalPuller {
       onStatus?.call(
         sIdx == 0
             ? 'جاري سحب الصوت محلياً عبر yt-dlp من جهازك...'
-            : 'إعادة المحاولة عبر عميل yt-dlp بديل...',
+            : 'تبديل عميل يوتيوب تلقائياً (محاولة ${sIdx + 1}/${strategies.length})...',
       );
 
       final trimmedUrl = url.trim();
@@ -227,6 +251,10 @@ class YoutubeLocalPuller {
         '--no-simulate',
         '--socket-timeout',
         '25',
+        '--retries',
+        '3',
+        '--fragment-retries',
+        '3',
         '--max-filesize',
         '${(maxBytes / (1024 * 1024)).floor()}M',
         '-f',
@@ -331,7 +359,7 @@ class YoutubeLocalPuller {
       }
 
       if (errBuf.isNotEmpty) {
-        lastErr = errBuf.toString();
+        lastErr = _sanitizeYtError(errBuf.toString());
       }
     }
 
@@ -360,80 +388,110 @@ class YoutubeLocalPuller {
         }
       } catch (_) {}
 
-      final manifest = await yt.videos.streams.getManifest(
-        videoId,
-        ytClients: const [
-          YoutubeApiClient.androidVr,
-          YoutubeApiClient.tv,
-          YoutubeApiClient.androidSdkless,
-          YoutubeApiClient.safari,
-        ],
-      ).timeout(const Duration(seconds: 30));
+      const clientRotation = <YoutubeApiClient>[
+        YoutubeApiClient.androidVr,
+        YoutubeApiClient.tv,
+        YoutubeApiClient.androidSdkless,
+        YoutubeApiClient.safari,
+        YoutubeApiClient.mweb,
+        YoutubeApiClient.mediaConnect,
+      ];
 
-      final audioStreams = manifest.audioOnly.toList();
-      if (audioStreams.isEmpty) {
-        throw Exception('لم يتم العثور على مسار صوتي صالح لهذا المقطع.');
-      }
+      String lastErr = 'تعذر الوصول إلى المسار الصوتي لهذا المقطع على يوتيوب.';
 
-      // Prefer m4a/mp4 under size budget, then highest bitrate under size budget
-      audioStreams.sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
-      AudioOnlyStreamInfo? chosen;
-      for (final s in audioStreams) {
-        if (s.size.totalBytes <= maxBytes && s.container.name.toLowerCase() == 'mp4') {
-          chosen = s;
-          break;
+      for (var cIdx = 0; cIdx < clientRotation.length; cIdx++) {
+        final clientProfile = clientRotation[cIdx];
+        if (cIdx > 0) {
+          onStatus?.call(
+            'تبديل عميل يوتيوب المحلي (${cIdx + 1}/${clientRotation.length})...',
+          );
         }
-      }
-      chosen ??= audioStreams.firstWhere(
-        (s) => s.size.totalBytes <= maxBytes,
-        orElse: () => audioStreams.last,
-      );
 
-      if (chosen.size.totalBytes > maxBytes) {
-        throw Exception(
-          'حجم المقطع الصوتي يتجاوز الحد الأقصى المسموح (${(maxBytes / (1024 * 1024)).round()} MB).',
-        );
-      }
-
-      final extName = chosen.container.name.toLowerCase() == 'mp4'
-          ? '.m4a'
-          : '.${chosen.container.name.toLowerCase()}';
-      final outFile = File('${outDir.path}${Platform.pathSeparator}audio$extName');
-      final sink = outFile.openWrite();
-      int received = 0;
-      final expected = chosen.size.totalBytes;
-
-      try {
-        await for (final chunk in yt.videos.streams.get(chosen)) {
-          sink.add(chunk);
-          received += chunk.length;
-          if (expected > 0) {
-            onProgress?.call((received / expected).clamp(0.02, 0.99));
+        // Purge any partial file from previous client attempt
+        for (final entity in outDir.listSync()) {
+          if (entity is File) {
+            try {
+              entity.deleteSync();
+            } catch (_) {}
           }
         }
-        await sink.flush();
-      } finally {
-        await sink.close();
-      }
 
-      final actualSize = outFile.existsSync() ? outFile.lengthSync() : 0;
-      if (actualSize <= 8192) {
-        throw Exception('تعذر تنزيل بيانات الصوت من يوتيوب على جهازك.');
-      }
+        try {
+          final manifest = await yt.videos.streams.getManifest(
+            videoId,
+            ytClients: [clientProfile],
+          ).timeout(const Duration(seconds: 25));
 
-      onProgress?.call(1.0);
-      return PulledYoutubeAudio(
-        openStream: () => outFile.openRead().map(Uint8List.fromList),
-        totalBytes: actualSize,
-        filename: _sanitizeFilename(videoTitle, extName),
-        title: videoTitle,
-        engineUsed: 'youtube_explode_dart',
-        cleanup: () async {
-          if (outDir.existsSync()) {
-            await outDir.delete(recursive: true);
+          final audioStreams = manifest.audioOnly.toList();
+          if (audioStreams.isEmpty) continue;
+
+          audioStreams.sort((a, b) => b.bitrate.bitsPerSecond.compareTo(a.bitrate.bitsPerSecond));
+          AudioOnlyStreamInfo? chosen;
+          for (final s in audioStreams) {
+            if (s.size.totalBytes <= maxBytes && s.container.name.toLowerCase() == 'mp4') {
+              chosen = s;
+              break;
+            }
           }
-        },
-      );
+          chosen ??= audioStreams.firstWhere(
+            (s) => s.size.totalBytes <= maxBytes,
+            orElse: () => audioStreams.last,
+          );
+
+          if (chosen.size.totalBytes > maxBytes) {
+            throw Exception(
+              'حجم المقطع الصوتي يتجاوز الحد الأقصى المسموح (${(maxBytes / (1024 * 1024)).round()} MB).',
+            );
+          }
+
+          final extName = chosen.container.name.toLowerCase() == 'mp4'
+              ? '.m4a'
+              : '.${chosen.container.name.toLowerCase()}';
+          final outFile = File('${outDir.path}${Platform.pathSeparator}audio$extName');
+          final sink = outFile.openWrite();
+          int received = 0;
+          final expected = chosen.size.totalBytes;
+
+          try {
+            await for (final chunk in yt.videos.streams.get(chosen)) {
+              sink.add(chunk);
+              received += chunk.length;
+              if (expected > 0) {
+                onProgress?.call((received / expected).clamp(0.02, 0.99));
+              }
+            }
+            await sink.flush();
+          } finally {
+            await sink.close();
+          }
+
+          final actualSize = outFile.existsSync() ? outFile.lengthSync() : 0;
+          if (actualSize <= 8192) {
+            if (outFile.existsSync()) outFile.deleteSync();
+            continue;
+          }
+
+          onProgress?.call(1.0);
+          return PulledYoutubeAudio(
+            openStream: () => outFile.openRead().map(Uint8List.fromList),
+            totalBytes: actualSize,
+            filename: _sanitizeFilename(videoTitle, extName),
+            title: videoTitle,
+            engineUsed: 'youtube_explode_dart',
+            cleanup: () async {
+              if (outDir.existsSync()) {
+                await outDir.delete(recursive: true);
+              }
+            },
+          );
+        } catch (e) {
+          final msg = e.toString();
+          if (msg.contains('يتجاوز الحد الأقصى')) rethrow;
+          lastErr = _sanitizeYtError(msg);
+        }
+      }
+
+      throw Exception(lastErr);
     } finally {
       yt.close();
     }
@@ -461,9 +519,17 @@ class YoutubeLocalPuller {
               onStatus: onStatus,
             );
           } catch (e) {
-            ytDlpError = e.toString();
+            ytDlpError = _sanitizeYtError(e.toString());
           }
         }
+      }
+
+      if (!YoutubeUrlHelper.isYoutubeUrl(url)) {
+        throw Exception(
+          ytDlpError.isNotEmpty
+              ? ytDlpError
+              : 'سحب الروابط المتعددة محلياً متاح عبر yt-dlp على سطح المكتب فقط.',
+        );
       }
 
       try {
@@ -475,10 +541,8 @@ class YoutubeLocalPuller {
           onStatus: onStatus,
         );
       } catch (explodeErr) {
-        final detail = ytDlpError.isNotEmpty
-            ? 'تعذر سحب المقطع محلياً عبر yt-dlp وعميل يوتيوب المحلي.\n• $explodeErr'
-            : 'تعذر سحب المقطع من يوتيوب محلياً: $explodeErr';
-        throw Exception(detail);
+        final safeMsg = _sanitizeYtError(explodeErr.toString());
+        throw Exception(ytDlpError.isNotEmpty ? ytDlpError : safeMsg);
       }
     } catch (_) {
       if (tempDir.existsSync()) {

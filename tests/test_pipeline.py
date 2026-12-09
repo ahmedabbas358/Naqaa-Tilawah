@@ -30,6 +30,7 @@ from processor import (
     group_rakahs_acoustic,
     hybrid_segment_prayer,
     prune_transition_islands,
+    trim_attached_tail_takbeer,
 )
 
 
@@ -565,6 +566,54 @@ class TestProcessorModes(unittest.TestCase):
             self.assertEqual(proc._resolve_target_bitrate("in.mp3"), "160k")
         with patch("processor.subprocess.run", return_value=types.SimpleNamespace(stdout="1411000\n")):
             self.assertEqual(proc._resolve_target_bitrate("in.wav"), "320k")
+
+    def test_basmalah_after_fatiha_pause_is_not_skipped_as_amin(self):
+        # 0-15000: Fatiha, 15000-15900: silence, 15900-17100: Basmalah (1200ms > 850ms), 17100-18100: pause, 18100-28000: Surah
+        total_ms = 28000
+        n_frames = total_ms // HOP_MS
+        frame_db = [-14.0] * n_frames
+        for gs, ge in [(15000, 15900), (17100, 18100)]:
+            for idx in range(gs // HOP_MS, ge // HOP_MS):
+                frame_db[idx] = -55.0
+        sub_islands = frames_to_islands(frame_db, HOP_MS, total_ms)
+        split_ms = find_fatiha_split_acoustic(sub_islands, frame_db, HOP_MS, sensitivity="normal")
+        # Must split before Basmalah (15900ms), never skipping Basmalah past 17100ms
+        self.assertLessEqual(split_ms, 15900)
+        self.assertGreaterEqual(split_ms, 14800)
+
+    def test_shallow_mid_verse_breath_not_clipped_as_takbeer(self):
+        total_ms = 25000
+        n_frames = total_ms // HOP_MS
+        frame_db = [-14.0] * n_frames
+        # Shallow 6dB mid-verse dip near the end (not a deep >=8dB Takbeer boundary)
+        for idx in range(23200 // HOP_MS, 23450 // HOP_MS):
+            frame_db[idx] = -20.0
+        trimmed = trim_attached_tail_takbeer(0, total_ms, frame_db, HOP_MS)
+        self.assertEqual(trimmed, total_ms)
+
+    def test_multiformat_codec_resolution_and_export(self):
+        proc_m4a = PrayerProcessor({"quality": "medium", "output_format": "m4a"})
+        proc_wav = PrayerProcessor({"quality": "high", "output_format": "wav"})
+        with patch("processor.subprocess.run", return_value=types.SimpleNamespace(stdout="1411000\n")):
+            m4a_args = proc_m4a._resolve_codec_args("in.wav")
+            wav_args = proc_wav._resolve_codec_args("in.wav")
+        self.assertIn("aac", m4a_args)
+        self.assertIn("pcm_s16le", wav_args)
+
+        def fake_run(cmd, **kwargs):
+            out_file = cmd[-1]
+            os.makedirs(os.path.dirname(out_file), exist_ok=True)
+            with open(out_file, "wb") as f:
+                f.write(b"fake_audio")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("processor._get_available_filters", return_value=set()):
+                with patch.object(proc_m4a, "_get_duration_ms", return_value=12000.0):
+                    with patch("processor.subprocess.run", side_effect=fake_run):
+                        out_files = proc_m4a.process_clean("in.wav", "surah_m4a", tmpdir)
+            self.assertEqual(len(out_files), 1)
+            self.assertTrue(out_files[0].endswith(".m4a"))
 
 
 class TestDownloaderHelpers(unittest.TestCase):

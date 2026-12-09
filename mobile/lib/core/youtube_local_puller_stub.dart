@@ -2,6 +2,7 @@ import 'youtube_local_puller_types.dart';
 
 class YoutubeLocalPuller {
   static bool get supportsLocalPull => false;
+  static bool get supportsGenericMediaLocalPull => false;
 
   static Future<PulledYoutubeAudio> pullAudio({
     required String url,

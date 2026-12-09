@@ -1,6 +1,6 @@
 "use client";
 
-import { Users, CheckCircle2, Sparkles, Clock, Gauge, Activity } from "lucide-react";
+import { Users, CheckCircle2, Sparkles, Clock, Gauge, Activity, Download } from "lucide-react";
 import { OverviewStats, RemoteConfig } from "@/lib/api";
 
 const MODE_AR: Record<string, string> = {
@@ -23,6 +23,29 @@ export default function OverviewTab({
   const radius = 44;
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference * (1 - purity / 100);
+
+  function exportOverviewReport() {
+    const payload = {
+      generated_at: new Date().toISOString(),
+      overview,
+      runtime_policy: {
+        maintenance_mode: config.maintenance_mode,
+        default_output_format: config.default_output_format || "mp3",
+        monetization_enabled: Boolean(config.monetization_enabled),
+        payments_frozen: Boolean(config.payments_frozen),
+        bot_enabled: config.bot_enabled !== false,
+        allow_youtube: config.allow_youtube,
+      },
+      ml_summary: ml,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `naqaa_overview_${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
 
   const cards = [
     {
@@ -164,7 +187,17 @@ export default function OverviewTab({
 
         {/* System Health */}
         <div className="lg:col-span-4 card-glass rounded-2xl p-6 space-y-4">
-          <h3 className="text-sm font-bold text-[#f4df9b]">الحالة الحية للتطبيق</h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-bold text-[#f4df9b]">الحالة الحية للتطبيق</h3>
+            <button
+              type="button"
+              onClick={exportOverviewReport}
+              className="rounded-lg bg-[#0b3828] border border-[#dfb953]/35 px-2.5 py-1 text-[11px] font-bold text-[#f4df9b] hover:bg-[#104934] flex items-center gap-1"
+            >
+              <Download className="w-3.5 h-3.5" />
+              تصدير التقرير JSON
+            </button>
+          </div>
           <div className="grid grid-cols-2 gap-3 text-sm">
             <div className="rounded-xl bg-[#051a13] p-3.5 border border-[#1db983]/20">
               <div className="text-xs text-[#8cb6a3]">وضع الصيانة</div>
@@ -185,8 +218,10 @@ export default function OverviewTab({
               </div>
             </div>
             <div className="rounded-xl bg-[#051a13] p-3.5 border border-[#1db983]/20">
-              <div className="text-xs text-[#8cb6a3]">المحظورون حالياً</div>
-              <div className="font-bold mt-1 text-rose-300 text-xs tabular-nums">{overview.users_banned} حساب</div>
+              <div className="text-xs text-[#8cb6a3]">المحظورون / التصدير</div>
+              <div className="font-bold mt-1 text-rose-300 text-xs tabular-nums">
+                {overview.users_banned} محظور · {(config.default_output_format || "mp3").toUpperCase()}
+              </div>
             </div>
           </div>
         </div>

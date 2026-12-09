@@ -181,9 +181,21 @@ void main() {
     await tester.tap(find.text('الإعدادات'));
     await tester.pumpAndSettle();
     expect(find.text('وصول مباشر بلا حساب'), findsOneWidget);
-    expect(find.text('التلاوات المحفوظة بدون إنترنت'), findsOneWidget);
     expect(find.text('تسجيل الخروج'), findsNothing);
+    await tester.scrollUntilVisible(
+      find.text('الوضع الليلي الزمردي'),
+      180,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
     expect(find.text('الوضع الليلي الزمردي'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('التلاوات المحفوظة بدون إنترنت'),
+      180,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('التلاوات المحفوظة بدون إنترنت'), findsOneWidget);
 
     await tester.ensureVisible(find.text('حول التطبيق'));
     await tester.pumpAndSettle();

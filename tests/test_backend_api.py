@@ -1497,6 +1497,95 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         self.assertEqual(reverted["vip_source"], "")
         self.assertEqual(reverted["vip_plan"], "")
 
+    def test_15_platform_controls_panic_lock_error_sanitization_and_formats(self):
+        from errors import sanitize_public_error
+
+        # 1. Error sanitization blocks sensitive secrets, SQL errors, paths, and tokens
+        self.assertNotIn("psycopg", sanitize_public_error("psycopg.OperationalError: password auth failed"))
+        self.assertNotIn("C:\\", sanitize_public_error("File C:\\Users\\secret\\db.sqlite broken"))
+        self.assertNotIn("Bearer", sanitize_public_error("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret"))
+        self.assertIn("يوتيوب", sanitize_public_error("ERROR: Sign in to confirm you’re not a bot"))
+
+        # 2. Admin platform endpoints + SSRF deploy hook validation + masked tokens
+        c_adm = TestClient(app)
+        app_store.clear_auth_failures("login", f"testclient|{self.admin_email}")
+        self.assertEqual(
+            c_adm.post("/api/v1/auth/login", json={"email": self.admin_email, "password": "StrongTestPassword!1"}).status_code,
+            200,
+        )
+        adm_h = {"X-Naqaa-CSRF": "1"}
+
+        r_plat = c_adm.get("/api/v1/admin/platform", headers=adm_h)
+        self.assertEqual(r_plat.status_code, 200, msg=r_plat.text)
+        plat = r_plat.json()
+        self.assertIn("diagnostics", plat)
+        self.assertIn("m4a", plat["diagnostics"]["supported_output_formats"])
+        self.assertIn("opus", plat["diagnostics"]["supported_output_formats"])
+
+        r_bad_hook = c_adm.patch(
+            "/api/v1/admin/platform",
+            headers=adm_h,
+            json={"vercel_deploy_hook_url": "https://evil.example/hook"},
+        )
+        self.assertEqual(r_bad_hook.status_code, 400)
+
+        r_ok_hook = c_adm.patch(
+            "/api/v1/admin/platform",
+            headers=adm_h,
+            json={
+                "active_provider": "vercel",
+                "standby_provider": "railway",
+                "vercel_token": "vercel_secret_token_999888777",
+                "vercel_deploy_hook_url": "https://api.vercel.com/v1/integrations/deploy/prj_test/hook_secret_123456",
+            },
+        )
+        self.assertEqual(r_ok_hook.status_code, 200, msg=r_ok_hook.text)
+        cfg_plat = r_ok_hook.json()["config"]
+        self.assertTrue(cfg_plat["has_vercel_token"])
+        self.assertTrue(cfg_plat["has_deploy_hook"])
+        self.assertNotIn("999888777", cfg_plat["vercel_token_masked"])
+        self.assertNotIn("hook_secret_123456", cfg_plat["deploy_hook_masked"])
+
+        # 3. 1-click Panic Store Lock closes monetization & gateways cleanly
+        try:
+            r_lock = c_adm.post("/api/v1/admin/panic-lock", headers=adm_h)
+            self.assertEqual(r_lock.status_code, 200, msg=r_lock.text)
+            locked_cfg = r_lock.json()["config"]
+            self.assertFalse(locked_cfg["monetization_enabled"])
+            self.assertFalse(locked_cfg["google_play_enabled"])
+            self.assertFalse(locked_cfg["apple_iap_enabled"])
+            self.assertTrue(locked_cfg["payments_frozen"])
+
+            # 4. Expanded upload extensions (.mkv) & multi-format lossless Pro gating
+            c_dev = TestClient(app)
+            r_dev = c_dev.post("/api/v1/auth/device", json={"device_id": "dev-fmt-test-0001", "display_name": "FormatTester"})
+            self.assertEqual(r_dev.status_code, 200, msg=r_dev.text)
+            dev_tok = r_dev.json()["access_token"]
+            dev_h = {"Authorization": f"Bearer {dev_tok}"}
+
+            # Expanded extension (.mkv) passes upload/init validation
+            r_mkv = c_dev.post(
+                "/api/v1/jobs/upload/init",
+                headers=dev_h,
+                json={"filename": "taraweeh.mkv", "total_bytes": 4096, "total_chunks": 1, "mode": "merged", "output_format": "m4a"},
+            )
+            self.assertEqual(r_mkv.status_code, 200, msg=r_mkv.text)
+
+            # Turn on monetization to verify lossless FLAC requires VIP on upload/url endpoints
+            c_adm.patch("/api/v1/admin/config", headers=adm_h, json={"monetization_enabled": True, "payments_frozen": False})
+            r_flac_blocked = c_dev.post(
+                "/api/v1/jobs/upload/init",
+                headers=dev_h,
+                json={"filename": "rec.wav", "total_bytes": 4096, "total_chunks": 1, "mode": "clean", "output_format": "flac"},
+            )
+            self.assertEqual(r_flac_blocked.status_code, 402, msg=r_flac_blocked.text)
+        finally:
+            c_adm.patch(
+                "/api/v1/admin/config",
+                headers=adm_h,
+                json={"monetization_enabled": False, "payments_frozen": False, "google_play_enabled": False, "apple_iap_enabled": False},
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Brain, KeyRound, LayoutDashboard, ListMusic, LogOut, RefreshCw, ShieldCheck, Sliders, Users, Wallet } from "lucide-react";
+import { Brain, Cloud, KeyRound, LayoutDashboard, ListMusic, LogOut, RefreshCw, ShieldCheck, Sliders, Users, Wallet } from "lucide-react";
 import {
   adminApi,
   AdminUser,
@@ -22,12 +22,13 @@ import LicensesTab from "@/components/LicensesTab";
 import MLTab from "@/components/MLTab";
 import OverviewTab from "@/components/OverviewTab";
 import { NaqaaBrandMark } from "@/components/NaqaaBrandMark";
+import PlatformTab from "@/components/PlatformTab";
 import RemoteControlTab from "@/components/RemoteControlTab";
 import SecurityTab from "@/components/SecurityTab";
 import SubscriptionsHubTab from "@/components/SubscriptionsHubTab";
 import UsersTab from "@/components/UsersTab";
 
-type TabId = "overview" | "remote" | "users" | "billing" | "licenses" | "jobs" | "ml" | "security";
+type TabId = "overview" | "remote" | "platform" | "users" | "billing" | "licenses" | "jobs" | "ml" | "security";
 
 export default function AdminDashboardPage() {
   const [booting, setBooting] = useState(true);
@@ -153,6 +154,7 @@ export default function AdminDashboardPage() {
   const navItems: Array<{ id: TabId; label: string; icon: typeof LayoutDashboard }> = [
     { id: "overview", label: "نظرة عامة", icon: LayoutDashboard },
     { id: "remote", label: "التحكم الموحّد", icon: Sliders },
+    { id: "platform", label: "منصة الاستضافة و Vercel", icon: Cloud },
     { id: "users", label: "المستخدمون والأجهزة", icon: Users },
     { id: "billing", label: "الاشتراكات والمدفوعات", icon: Wallet },
     { id: "licenses", label: "تراخيص برو", icon: KeyRound },
@@ -222,16 +224,27 @@ export default function AdminDashboardPage() {
               {navItems.find((i) => i.id === tab)?.label}
             </h1>
             {config && (
-              <span
-                className={`hidden sm:inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-bold border ${
-                  config.maintenance_mode
-                    ? "bg-amber-500/15 text-amber-300 border-amber-400/30"
-                    : "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
-                }`}
-              >
-                <span className={`w-1.5 h-1.5 rounded-full ${config.maintenance_mode ? "bg-amber-400" : "bg-emerald-400 animate-pulse"}`} />
-                {config.maintenance_mode ? "وضع الصيانة" : "النظام يعمل"}
-              </span>
+              <div className="hidden sm:flex items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-bold border ${
+                    config.maintenance_mode
+                      ? "bg-amber-500/15 text-amber-300 border-amber-400/30"
+                      : "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
+                  }`}
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${config.maintenance_mode ? "bg-amber-400" : "bg-emerald-400 animate-pulse"}`} />
+                  {config.maintenance_mode ? "وضع الصيانة" : "النظام يعمل"}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold border ${
+                    config.payments_frozen || !config.monetization_enabled
+                      ? "bg-[#0b3828]/80 text-[#f4df9b] border-[#dfb953]/35"
+                      : "bg-sky-500/15 text-sky-300 border-sky-400/30"
+                  }`}
+                >
+                  {config.payments_frozen || !config.monetization_enabled ? "قفل المتجر الآمن ✓" : "بوابة برو نشطة"}
+                </span>
+              </div>
             )}
           </div>
           <button
@@ -268,6 +281,8 @@ export default function AdminDashboardPage() {
             onAnnouncementsChanged={loadAll}
           />
         )}
+
+        {tab === "platform" && <PlatformTab />}
 
         {tab === "users" && (
           <UsersTab

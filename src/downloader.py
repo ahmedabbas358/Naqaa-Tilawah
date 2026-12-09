@@ -13,6 +13,7 @@ import ipaddress
 import logging
 import os
 import re
+import shutil
 import socket
 import tempfile
 import threading
@@ -21,11 +22,15 @@ from urllib.parse import urljoin, urlparse
 import requests
 
 from config import DOWNLOADS_DIR
+from errors import sanitize_public_error
 
 logger = logging.getLogger(__name__)
 
 MAX_DOWNLOAD_BYTES = int(os.getenv("MAX_DOWNLOAD_MB", "120")) * 1024 * 1024
-_ALLOWED_DIRECT_EXTS = {".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac", ".webm"}
+_ALLOWED_DIRECT_EXTS = {
+    ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac",
+    ".wma", ".webm", ".mp4", ".mkv", ".mov", ".amr", ".3gp", ".aiff", ".aif", ".alac", ".m4b", ".caf",
+}
 
 
 def _is_forbidden_ip(ip_obj) -> bool:
@@ -187,7 +192,7 @@ def _is_youtube(url: str) -> bool:
 
 
 def _find_downloaded_file(safe_name: str, dest_dir: str = DOWNLOADS_DIR) -> str:
-    for ext in ("mp3", "m4a", "wav", "webm", "opus", "ogg", "aac"):
+    for ext in ("mp3", "m4a", "wav", "webm", "opus", "ogg", "aac", "flac", "mp4", "mkv", "mov", "wma", "amr", "3gp"):
         p = os.path.join(dest_dir, f"{safe_name}.{ext}")
         if os.path.exists(p) and os.path.getsize(p) > 10240:
             return p
@@ -218,8 +223,8 @@ def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False,
     cookie_file = _get_cookie_file() if use_cookies else None
     po_token = os.environ.get("YT_PO_TOKEN", "").strip()
 
-    base_opts = {
-        "format": "ba[ext=m4a]/ba/b",
+    yt_base_opts = {
+        "format": "ba[ext=m4a]/ba[ext=webm]/ba/b",
         "outtmpl": out_tmpl,
         "postprocessors": [
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}
@@ -227,19 +232,28 @@ def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False,
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "socket_timeout": 25,
+        "retries": 3,
+        "fragment_retries": 3,
+        "max_filesize": MAX_DOWNLOAD_BYTES,
+    }
+    # Enable Node JS runtime if present for YouTube n-challenge / EJS solving
+    node_bin = shutil.which("node")
+    if node_bin:
+        yt_base_opts["js_runtimes"] = {"node": {"path": node_bin}}
+
+    generic_opts = {
+        **yt_base_opts,
         "http_headers": {
             "User-Agent": USER_AGENT,
             "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
         },
-        "socket_timeout": 25,
-        "retries": 2,
-        "max_filesize": MAX_DOWNLOAD_BYTES,
     }
 
     try:
         if _is_youtube(url):
             if cookie_file:
-                opts = dict(base_opts)
+                opts = dict(yt_base_opts)
                 opts["cookiefile"] = cookie_file
                 ext_args = {"youtube": {"player_client": ["web", "tv"], "player_skip": ["configs"]}}
                 if po_token:
@@ -253,48 +267,41 @@ def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False,
                         if p:
                             return {"path": p, "title": (info or {}).get("title", "تسجيل صلاة")}
                 except Exception as e:
-                    _set_last_error(str(e))
+                    _set_last_error(sanitize_public_error(e, "تعذر تحميل المقطع عبر الجلسة الموثقة."))
                     logger.warning(f"  yt-dlp auth failed: {e}")
 
-            # Pass 1: Default yt-dlp with Node EJS solver (most reliable in yt-dlp 2025/2026+)
-            try:
-                logger.info("  yt-dlp Pass 1 (default EJS)...")
-                with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                    p = _find_downloaded_file(safe_name, dest_dir)
-                    if p:
-                        return {"path": p, "title": (info or {}).get("title", "تسجيل صلاة")}
-            except Exception as e:
-                _set_last_error(str(e))
-                logger.warning(f"  yt-dlp Pass 1 failed: {e}")
-
-            # Pass 2: Mobile/TV clients fallback (without breaking player_skip configs)
-            pass2 = dict(base_opts)
-            pass2["extractor_args"] = {
-                "youtube": {
-                    "player_client": ["android_vr", "ios", "tv"],
-                }
-            }
-            try:
-                logger.info("  yt-dlp Pass 2 (android_vr/ios/tv)...")
-                with yt_dlp.YoutubeDL(pass2) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                    p = _find_downloaded_file(safe_name, dest_dir)
-                    if p:
-                        return {"path": p, "title": (info or {}).get("title", "تسجيل صلاة")}
-            except Exception as e:
-                _set_last_error(str(e))
-                logger.warning(f"  yt-dlp Pass 2 failed: {e}")
+            # Dynamic client chains ported from V-Downloader strategy (excludes bare "web" to avoid SABR/PO-token 403s)
+            client_chains = [
+                (["default", "-web"], False),
+                (["tv_samsung", "visionos", "tv_downgraded", "web_embedded", "ios_producer", "-web"], False),
+                (["tv", "web_embedded", "android_sdkless", "default", "-web"], False),
+                (["visionos", "tv_downgraded", "mweb", "android_vr", "-web"], True),
+            ]
+            for idx, (chain, force_ipv4) in enumerate(client_chains, start=1):
+                pass_opts = dict(yt_base_opts)
+                pass_opts["extractor_args"] = {"youtube": {"player_client": chain}}
+                if force_ipv4:
+                    pass_opts["source_address"] = "0.0.0.0"
+                try:
+                    logger.info(f"  yt-dlp Pass {idx} ({','.join(chain)})...")
+                    with yt_dlp.YoutubeDL(pass_opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                        p = _find_downloaded_file(safe_name, dest_dir)
+                        if p:
+                            return {"path": p, "title": (info or {}).get("title", "تسجيل صلاة")}
+                except Exception as e:
+                    _set_last_error(sanitize_public_error(e, "تعذر سحب المقطع من يوتيوب عبر الخادم."))
+                    logger.warning(f"  yt-dlp Pass {idx} failed: {e}")
         else:
             try:
                 logger.info("  yt-dlp generic...")
-                with yt_dlp.YoutubeDL(dict(base_opts)) as ydl:
+                with yt_dlp.YoutubeDL(generic_opts) as ydl:
                     info = ydl.extract_info(url, download=True)
                     p = _find_downloaded_file(safe_name, dest_dir)
                     if p:
                         return {"path": p, "title": (info or {}).get("title", "تسجيل صلاة")}
             except Exception as e:
-                _set_last_error(str(e))
+                _set_last_error(sanitize_public_error(e, "تعذر تحميل الصوت من الرابط."))
                 logger.warning(f"  yt-dlp generic failed: {e}")
     finally:
         if cookie_file and os.path.exists(cookie_file):
@@ -324,10 +331,10 @@ def _download_pytubefix(url: str, safe_name: str, dest_dir: str = DOWNLOADS_DIR)
                 if os.path.exists(out_path):
                     os.remove(out_path)
             except Exception as e:
-                _set_last_error(str(e))
+                _set_last_error(sanitize_public_error(e, "تعذر تحميل المقطع عبر يوتيوب."))
                 logger.debug(f"  pytubefix {client} failed: {e}")
     except Exception as e:
-        _set_last_error(str(e))
+        _set_last_error(sanitize_public_error(e, "تعذر تحميل المقطع عبر يوتيوب."))
         logger.warning(f"  pytubefix failed: {e}")
     return None
 
@@ -471,7 +478,7 @@ def _download_direct_media(url: str, safe_name: str, dest_dir: str = DOWNLOADS_D
         raw_title = os.path.splitext(os.path.basename(url.split("?")[0]))[0] or "تسجيل صلاة"
         return {"path": out_path, "title": raw_title[:80]}
     except Exception as exc:
-        _set_last_error(str(exc))
+        _set_last_error(sanitize_public_error(exc, "تعذر تنزيل الملف من الرابط المباشر."))
     return None
 
 
@@ -501,7 +508,7 @@ def download_audio_from_url(url: str, output_dir: str = None) -> dict:
                 if res:
                     return res
             except Exception as exc:
-                _set_last_error(str(exc))
+                _set_last_error(sanitize_public_error(exc, "تعذر تحميل المقطع من يوتيوب."))
                 logger.warning(f"YouTube strategy raised unexpected error: {exc}")
         logger.error("All YouTube download strategies failed!")
         return None
@@ -516,6 +523,6 @@ def download_audio_from_url(url: str, output_dir: str = None) -> dict:
             if res:
                 return res
         except Exception as exc:
-            _set_last_error(str(exc))
+            _set_last_error(sanitize_public_error(exc, "تعذر تنزيل الصوت من الرابط."))
             logger.warning(f"URL strategy raised unexpected error: {exc}")
     return None

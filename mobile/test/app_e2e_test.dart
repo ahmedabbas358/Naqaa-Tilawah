@@ -385,5 +385,14 @@ void main() {
     await state.addBookmark(sampleJob, sampleFile, label: 'موضع حفظ اختباري');
     await tester.pumpAndSettle();
     expect(state.bookmarksForJob('job_ui_1').length, 1);
+
+    // Output format selection persists in localSettings and client error sanitizer hides internal sockets
+    await state.updateUserSettings(outputFormat: 'opus');
+    expect(state.effectiveSettings.outputFormat, 'opus');
+    final cleanErr = NaqaaAppState.sanitizeUiError(
+      Exception('SocketException: Connection refused (OS Error: Connection refused, address = 10.0.0.5, port = 5432)'),
+    );
+    expect(cleanErr.contains('SocketException'), isFalse);
+    expect(cleanErr.contains('10.0.0.5'), isFalse);
   });
 }

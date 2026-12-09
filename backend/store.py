@@ -76,6 +76,7 @@ DEFAULT_REMOTE_CONFIG = {
     "guest_enabled": True,
     "user_accounts_enabled": False,
     "email_verification_required": True,
+    "default_output_format": "mp3",
 }
 
 
@@ -757,7 +758,14 @@ class AppControlStore:
         u = self.get_user(user_id)
         if not u:
             return None
-        merged = {**u["settings"], **updates}
+        clean_updates = dict(updates or {})
+        if "output_format" in clean_updates:
+            fmt = str(clean_updates["output_format"] or "mp3").strip().lower()
+            clean_updates["output_format"] = fmt if fmt in ("mp3", "m4a", "opus", "flac", "wav") else "mp3"
+        if "quality" in clean_updates:
+            q = str(clean_updates["quality"] or "medium").strip().lower()
+            clean_updates["quality"] = q if q in ("high", "medium", "low") else "medium"
+        merged = {**u["settings"], **clean_updates}
         self._exec(
             "UPDATE app_users SET settings_json=?, last_seen=? WHERE user_id=?",
             (json.dumps(merged, ensure_ascii=False), time.time(), user_id),

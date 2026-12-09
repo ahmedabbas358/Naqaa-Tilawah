@@ -30,6 +30,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
   late String _selectedMode;
   late bool _removeFatiha;
   late String _quality;
+  late String _outputFormat;
   late double _silenceGap;
   String _sensitivity = 'normal';
   String _activePreset = '';
@@ -47,14 +48,32 @@ class _ProcessScreenState extends State<ProcessScreen> {
 
   static const _allowedAudioExts = [
     'mp3',
-    'wav',
-    'flac',
     'm4a',
+    'wav',
     'ogg',
-    'aac',
     'opus',
+    'flac',
+    'aac',
+    'wma',
     'webm',
     'mp4',
+    'mkv',
+    'mov',
+    'amr',
+    '3gp',
+    'aiff',
+    'aif',
+    'alac',
+    'm4b',
+    'caf',
+  ];
+
+  static const _outputFormatOptions = [
+    ('mp3', 'MP3', false),
+    ('m4a', 'M4A', false),
+    ('opus', 'OPUS', false),
+    ('flac', 'FLAC', true),
+    ('wav', 'WAV', true),
   ];
 
   @override
@@ -64,6 +83,10 @@ class _ProcessScreenState extends State<ProcessScreen> {
     _selectedMode = widget.initialMode ?? 'merged';
     _removeFatiha = s.removeFatiha;
     _quality = s.quality;
+    final cfgFmt = widget.state.remoteConfig.defaultOutputFormat;
+    _outputFormat = s.outputFormat.isNotEmpty
+        ? s.outputFormat
+        : (cfgFmt.isNotEmpty ? cfgFmt : 'mp3');
     _silenceGap = s.silenceGap.clamp(0.2, 2.0);
   }
 
@@ -153,8 +176,9 @@ class _ProcessScreenState extends State<ProcessScreen> {
         }
 
         final shouldPullLocally =
-            YoutubeLocalPuller.supportsLocalPull &&
-                (YoutubeUrlHelper.isYoutubeUrl(u) || _sourceTab == 2);
+            (YoutubeLocalPuller.supportsLocalPull &&
+                (YoutubeUrlHelper.isYoutubeUrl(u) || _sourceTab == 2)) ||
+            (YoutubeLocalPuller.supportsGenericMediaLocalPull && _sourceTab == 1);
 
         if (shouldPullLocally) {
           if (!YoutubeUrlHelper.isYoutubeUrl(u) && _sourceTab == 2) {
@@ -195,6 +219,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
             sourceUrl: u,
             removeFatiha: _removeFatiha,
             quality: _quality,
+            outputFormat: _outputFormat,
             sensitivity: _sensitivity,
             silenceGap: _silenceGap,
             onProgress: (p) {
@@ -216,6 +241,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
             title: _titleCtrl.text.trim(),
             removeFatiha: _removeFatiha,
             quality: _quality,
+            outputFormat: _outputFormat,
             sensitivity: _sensitivity,
             silenceGap: _silenceGap,
           );
@@ -232,6 +258,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
             title: _titleCtrl.text.trim(),
             removeFatiha: _removeFatiha,
             quality: _quality,
+            outputFormat: _outputFormat,
             sensitivity: _sensitivity,
             silenceGap: _silenceGap,
             onProgress: (p) {
@@ -247,6 +274,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
             title: _titleCtrl.text.trim(),
             removeFatiha: _removeFatiha,
             quality: _quality,
+            outputFormat: _outputFormat,
             sensitivity: _sensitivity,
             silenceGap: _silenceGap,
             onProgress: (p) {
@@ -257,7 +285,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
       }
       widget.onJobStarted(job);
     } catch (e) {
-      final msg = e.toString().replaceFirst('Exception: ', '');
+      final msg = NaqaaAppState.sanitizeUiError(e);
       if (mounted) {
         setState(() => _error = msg);
         if (e is ApiException && e.statusCode == 402) {
@@ -660,7 +688,41 @@ class _ProcessScreenState extends State<ProcessScreen> {
                         const Align(
                           alignment: Alignment.centerRight,
                           child: Text(
-                            'حساسية العزل الصوتي:',
+                            'صيغة التصدير النهائية:',
+                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Builder(builder: (context) {
+                          final proLocked = widget.state.remoteConfig.monetizationEnabled &&
+                              widget.state.user?.isPro != true;
+                          return Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: _outputFormatOptions.map((fmt) {
+                              final needsPro = fmt.$3 && proLocked;
+                              return ChoiceChip(
+                                label: Text(
+                                  needsPro ? '${fmt.$2} ★' : fmt.$2,
+                                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                                ),
+                                selected: _outputFormat == fmt.$1,
+                                onSelected: (_) {
+                                  if (needsPro) {
+                                    showProPaywallSheet(context, widget.state);
+                                    return;
+                                  }
+                                  setState(() => _outputFormat = fmt.$1);
+                                },
+                              );
+                            }).toList(),
+                          );
+                        }),
+                        const SizedBox(height: 12),
+                        const Align(
+                          alignment: Alignment.centerRight,
+                          child: Text(
+                            'حساسية العزل الصوتي (مع حماية أطراف السورة):',
                             style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                           ),
                         ),
@@ -771,7 +833,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Text(
-                  'الجودة: ${_quality == 'high' ? '320k' : (_quality == 'low' ? '128k' : '192k')}',
+                  'الجودة: ${_quality == 'high' ? '320k' : (_quality == 'low' ? '128k' : '192k')} · ${_outputFormat.toUpperCase()}',
                   style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
                 ),
                 Text(

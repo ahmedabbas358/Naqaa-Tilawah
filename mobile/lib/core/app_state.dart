@@ -33,6 +33,7 @@ class NaqaaAppState extends ChangeNotifier {
   static const String _kDeviceId = 'naqaa_device_id_v1';
   static const String _kDeviceSecret = 'naqaa_device_secret_v1';
   static const String _kQuality = 'naqaa_quality_v1';
+  static const String _kOutputFormat = 'naqaa_output_format_v1';
   static const String _kRemoveFatiha = 'naqaa_remove_fatiha_v1';
   static const String _kSilenceGap = 'naqaa_silence_gap_v1';
   static const String _kServer = 'naqaa_server_v1';
@@ -228,6 +229,7 @@ class NaqaaAppState extends ChangeNotifier {
     favoriteJobIds = (prefs.getStringList(_kFavs) ?? const []).toSet();
     localSettings = UserSettings(
       quality: prefs.getString(_kQuality) ?? 'medium',
+      outputFormat: prefs.getString(_kOutputFormat) ?? 'mp3',
       removeFatiha: prefs.getBool(_kRemoveFatiha) ?? true,
       silenceGap: prefs.getDouble(_kSilenceGap) ?? 0.8,
     );
@@ -453,21 +455,58 @@ class NaqaaAppState extends ChangeNotifier {
     } catch (_) {}
   }
 
+  static String sanitizeUiError(Object err) {
+    if (err is ApiException) {
+      return err.message;
+    }
+    if (err is OfflineQuotaExceededException) {
+      return err.toString();
+    }
+    if (err is TimeoutException) {
+      return 'انتهت مهلة الاتصال أو المعالجة؛ يرجى المحاولة مرة أخرى.';
+    }
+    final raw = err.toString().replaceFirst(RegExp(r'^Exception:\s*'), '').trim();
+    final low = raw.toLowerCase();
+    if (raw.isEmpty ||
+        low.contains('socketexception') ||
+        low.contains('handshakeexception') ||
+        low.contains('clientexception') ||
+        low.contains('os error') ||
+        low.contains('http://') ||
+        low.contains('https://') ||
+        low.contains('traceback') ||
+        low.contains('psycopg') ||
+        low.contains('sqlite') ||
+        low.contains('bearer ') ||
+        low.contains('c:\\') ||
+        low.contains('b:\\') ||
+        low.contains('/var/') ||
+        low.contains('errno')) {
+      return 'تعذر إتمام الطلب حالياً؛ تأكد من اتصال الإنترنت وصحة المدخلات ثم حاول مجدداً.';
+    }
+    return raw.length > 220 ? '${raw.substring(0, 217)}...' : raw;
+  }
+
   Future<void> updateUserSettings({
     String? quality,
+    String? outputFormat,
     bool? removeFatiha,
     double? silenceGap,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final nextQ = quality ?? localSettings.quality;
+    final nextFmt = outputFormat ?? localSettings.outputFormat;
     final nextF = removeFatiha ?? localSettings.removeFatiha;
     final nextG = silenceGap ?? localSettings.silenceGap;
     localSettings = UserSettings(
       quality: nextQ,
+      outputFormat: nextFmt,
       removeFatiha: nextF,
       silenceGap: nextG,
     );
+    user = user?.copyWithSettings(localSettings);
     await prefs.setString(_kQuality, nextQ);
+    await prefs.setString(_kOutputFormat, nextFmt);
     await prefs.setBool(_kRemoveFatiha, nextF);
     await prefs.setDouble(_kSilenceGap, nextG);
     notifyListeners();
@@ -475,6 +514,7 @@ class NaqaaAppState extends ChangeNotifier {
       try {
         user = await api.updateSettings(
           quality: quality,
+          outputFormat: outputFormat,
           removeFatiha: removeFatiha,
           silenceGap: silenceGap,
         );
@@ -543,6 +583,7 @@ class NaqaaAppState extends ChangeNotifier {
     String sourceUrl = '',
     bool removeFatiha = true,
     String quality = 'medium',
+    String outputFormat = 'mp3',
     String sensitivity = 'normal',
     double silenceGap = 0.8,
     void Function(double fraction)? onProgress,
@@ -565,6 +606,7 @@ class NaqaaAppState extends ChangeNotifier {
         sourceUrl: sourceUrl,
         removeFatiha: removeFatiha,
         quality: quality,
+        outputFormat: outputFormat,
         sensitivity: sensitivity,
         silenceGap: silenceGap,
         onProgress: (p) {
@@ -591,6 +633,7 @@ class NaqaaAppState extends ChangeNotifier {
         sourceUrl: sourceUrl,
         removeFatiha: removeFatiha,
         quality: quality,
+        outputFormat: outputFormat,
         sensitivity: sensitivity,
         silenceGap: silenceGap,
         onProgress: (p) {
@@ -614,6 +657,7 @@ class NaqaaAppState extends ChangeNotifier {
     String title = '',
     bool removeFatiha = true,
     String quality = 'medium',
+    String outputFormat = 'mp3',
     String sensitivity = 'normal',
     double silenceGap = 0.8,
   }) async {
@@ -626,6 +670,7 @@ class NaqaaAppState extends ChangeNotifier {
       title: title,
       removeFatiha: removeFatiha,
       quality: quality,
+      outputFormat: outputFormat,
       sensitivity: sensitivity,
       silenceGap: silenceGap,
     );
@@ -772,7 +817,7 @@ class NaqaaAppState extends ChangeNotifier {
         }
         await player.setPlaybackRate(playbackSpeed);
       } catch (e) {
-        playerError = 'تعذر تشغيل المقطع الصوتي: $e';
+        playerError = 'تعذر تشغيل المقطع الصوتي: ${sanitizeUiError(e)}';
       }
     }
     notifyListeners();

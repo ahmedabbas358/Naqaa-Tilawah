@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { DownloadCloud, ExternalLink, MailCheck, Megaphone, Power, RefreshCw, Save, Smartphone, Trash2 } from "lucide-react";
+import { DownloadCloud, ExternalLink, FileAudio, Lock, MailCheck, Megaphone, Power, RefreshCw, Save, ShieldAlert, Smartphone, Trash2 } from "lucide-react";
 import { adminApi, AnnouncementItem, EmailDeliveryStatus, RemoteConfig } from "@/lib/api";
 
 export default function RemoteControlTab({
@@ -28,6 +28,8 @@ export default function RemoteControlTab({
   const [savedBanner, setSavedBanner] = useState("");
   const [errorBanner, setErrorBanner] = useState("");
   const [alsoBroadcastTg, setAlsoBroadcastTg] = useState(false);
+  const [panicModalOpen, setPanicModalOpen] = useState(false);
+  const [panicLoading, setPanicLoading] = useState(false);
 
   useEffect(() => {
     setDraft(config);
@@ -102,6 +104,23 @@ export default function RemoteControlTab({
     }
   }
 
+  async function executePanicStoreLock() {
+    setPanicLoading(true);
+    setSavedBanner("");
+    setErrorBanner("");
+    try {
+      const res = await adminApi.panicSafeStoreLock();
+      setDraft(res.config);
+      onConfigSaved(res.config);
+      setPanicModalOpen(false);
+      setSavedBanner("تم تفعيل قفل النشر الآمن فوراً: أُغلقت جميع بوابات الدفع والتحصيل لضمان سلامة مراجعة المتاجر.");
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "تعذر تنفيذ قفل النشر الآمن.");
+    } finally {
+      setPanicLoading(false);
+    }
+  }
+
   async function publishAnnouncement(e: React.FormEvent) {
     e.preventDefault();
     if (!annTitle.trim() || !annBody.trim()) return;
@@ -163,6 +182,36 @@ export default function RemoteControlTab({
             {errorBanner}
           </div>
         )}
+
+        {/* 1-Click Safe Publish Store Lock Card */}
+        <div
+          className={`rounded-xl p-4 border flex flex-wrap items-center justify-between gap-3 ${
+            draft.payments_frozen || !draft.monetization_enabled
+              ? "bg-emerald-950/35 border-emerald-500/35"
+              : "bg-rose-950/30 border-rose-500/40"
+          }`}
+        >
+          <div className="space-y-1">
+            <div className="text-sm font-bold text-[#f6f3ea] flex items-center gap-2">
+              <Lock className="w-4 h-4 text-[#dfb953]" />
+              قفل النشر الآمن في المتاجر (1-Click Panic Safe-Lock)
+            </div>
+            <div className="text-xs text-[#9ec4b2]">
+              {draft.payments_frozen || !draft.monetization_enabled
+                ? "مفعّل حالياً: التطبيق يعمل بوضع مجاني آمن ومقفل المدفوعات لمراجعة Google Play وApp Store."
+                : "تحذير: المدفوعات الحية مفعلة حالياً — يمكنك تفعيل القفل الآمن بضغطة واحدة لإغلاق كل البوابات فوراً."}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPanicModalOpen(true)}
+            disabled={panicLoading}
+            className="rounded-xl bg-rose-600/85 hover:bg-rose-600 text-white px-4 py-2 text-xs font-extrabold flex items-center gap-1.5 border border-rose-400/40 shadow-lg disabled:opacity-50"
+          >
+            <ShieldAlert className="w-4 h-4" />
+            تفعيل القفل الآمن الآن
+          </button>
+        </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="rounded-xl bg-[#072017] p-4 border border-amber-400/25 space-y-3">
@@ -330,7 +379,7 @@ export default function RemoteControlTab({
           </button>
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
           <div>
             <label className="block text-xs text-[#8fb8a4] mb-1">وزن ML ({draft.ml_blend_weight})</label>
             <input
@@ -369,6 +418,24 @@ export default function RemoteControlTab({
               onChange={(e) => setDraft({ ...draft, default_daily_quota: Number(e.target.value) })}
               className="w-full rounded-lg bg-[#072017] border border-[#1ca675]/30 px-3 py-1.5 text-xs text-[#f6f3ea]"
             />
+          </div>
+          <div>
+            <label className="text-xs text-[#8fb8a4] mb-1 flex items-center gap-1">
+              <FileAudio className="w-3.5 h-3.5 text-[#dfb953]" />
+              صيغة التصدير الافتراضية
+            </label>
+            <select
+              dir="ltr"
+              value={draft.default_output_format || "mp3"}
+              onChange={(e) => setDraft({ ...draft, default_output_format: e.target.value })}
+              className="w-full rounded-lg bg-[#072017] border border-[#1ca675]/30 px-3 py-1.5 text-xs text-[#f6f3ea] uppercase font-bold"
+            >
+              <option value="mp3">MP3 (الأكثر توافقاً)</option>
+              <option value="m4a">M4A / AAC (خفيف ونقي)</option>
+              <option value="opus">OPUS (حجم مضغوط عالي الوضوح)</option>
+              <option value="flac">FLAC (Lossless استوديو)</option>
+              <option value="wav">WAV (PCM غير مضغوط)</option>
+            </select>
           </div>
         </div>
 
@@ -645,6 +712,37 @@ export default function RemoteControlTab({
           ))}
         </div>
       </div>
+      {panicModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="card-glass max-w-md w-full rounded-2xl p-6 space-y-4 border border-rose-500/45 shadow-2xl">
+            <div className="flex items-center gap-2.5 text-rose-300 font-extrabold text-base">
+              <ShieldAlert className="w-5 h-5" />
+              تأكيد قفل النشر الآمن الفوري
+            </div>
+            <p className="text-xs text-[#cce3d8] leading-relaxed">
+              سيقوم هذا الإجراء بإغلاق جميع بوابات الدفع (Google Play وApple IAP والدفع عبر الويب)، وإيقاف جدار الدفع (`monetization_enabled = false`) وتجميد التحصيل (`payments_frozen = true`) فوراً على جميع الأجهزة لضمان قبول التطبيق في مراجعة المتاجر دون التأثير على التراخيص السارية.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPanicModalOpen(false)}
+                disabled={panicLoading}
+                className="rounded-xl bg-[#072017] border border-[#1ca675]/30 px-4 py-2 text-xs font-bold text-[#cce3d8]"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={executePanicStoreLock}
+                disabled={panicLoading}
+                className="rounded-xl bg-rose-600 hover:bg-rose-500 px-4 py-2 text-xs font-extrabold text-white disabled:opacity-50"
+              >
+                {panicLoading ? "جاري التنفيذ..." : "تأكيد القفل الآمن"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

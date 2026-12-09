@@ -49,6 +49,7 @@ from config import (
 )
 from database import db
 from downloader import download_audio_from_url
+from errors import sanitize_public_error
 from ml_engine import ml_engine
 from processor import PrayerProcessor
 from user_settings import user_settings
@@ -636,8 +637,9 @@ async def on_link(u: Update, c: ContextTypes.DEFAULT_TYPE):
         result = await asyncio.to_thread(download_audio_from_url, url)
     except Exception as e:
         logger.error(f"Download error: {e}", exc_info=True)
+        safe_msg = sanitize_public_error(e, "تعذر تنزيل الصوت من الرابط حالياً. تأكد من سلامة الرابط أو ارفع الملف مباشرة.")
         await status.edit_text(
-            f"❌ <b>خطأ في التنزيل:</b>\n<code>{html.escape(str(e)[:250])}</code>",
+            f"❌ <b>خطأ في التنزيل:</b>\n<code>{html.escape(safe_msg)}</code>",
             parse_mode="HTML",
         )
         return
@@ -764,7 +766,8 @@ async def _process(query, ctx, filepath, mode, uid, title,
         logger.error(f"Processing error: {e}", exc_info=True)
         db.log_job(
             job_id=job_id, user_id=uid, mode=mode, title=title, source_type=source_type,
-            processing_ms=proc_ms, status="error", error_msg=str(e),
+            processing_ms=proc_ms, status="error",
+            error_msg=sanitize_public_error(e, "تعذرت معالجة هذا الملف الصوتي."),
         )
         try:
             logger.exception("Processing error for job %s", job_id)

@@ -11,9 +11,10 @@ import shutil
 import tempfile
 import time
 
-from config import DOWNLOADS_DIR, QUALITY_PRESETS
+from config import DOWNLOADS_DIR, OUTPUT_FORMAT_PRESETS, QUALITY_PRESETS
 from database import db as core_db
 from downloader import download_audio_from_url, get_last_download_error
+from errors import sanitize_public_error
 from ml_engine import ml_engine
 from processor import PrayerProcessor, _estimate_thresholds
 from storage import upload_job_file
@@ -135,15 +136,21 @@ def run_audio_job(job_id: str, input_path: str, title: str, mode: str,
         app_store.update_job_progress(job_id, 38, "analyzing", "جاري تحليل الخريطة الصوتية ونموذج التعلم الآلي...")
 
         cfg = app_store.get_all_config()
-        # Sync runtime ML + AI + Pro quality settings cleanly (gating Hybrid AI & 320k to Pro/Admin when monetized)
+        # Sync runtime ML + AI + Pro quality/lossless format settings cleanly
         allow_ai = bool(cfg.get("allow_ai", True))
         effective_settings = dict(user_settings or {})
+        raw_fmt = str(
+            effective_settings.get("output_format") or cfg.get("default_output_format", "mp3")
+        ).strip().lower()
+        effective_settings["output_format"] = raw_fmt if raw_fmt in OUTPUT_FORMAT_PRESETS else "mp3"
         if cfg.get("monetization_enabled", False):
             job_owner = app_store.get_user(job_now["user_id"])
             if not job_owner or not job_owner.get("is_pro"):
                 allow_ai = False
                 if effective_settings.get("quality") == "high":
                     effective_settings["quality"] = "medium"
+                if effective_settings.get("output_format") in ("flac", "wav"):
+                    effective_settings["output_format"] = "mp3"
         core_db.set_config("ml_enabled", bool(cfg.get("ml_enabled", True)))
         core_db.set_config("ml_blend_weight", float(cfg.get("ml_blend_weight", 0.45)))
         core_db.set_config("allow_ai", allow_ai)
@@ -214,7 +221,10 @@ def run_audio_job(job_id: str, input_path: str, title: str, mode: str,
 
     except Exception as e:
         logger.error(f"App job {job_id} failed: {e}", exc_info=True)
-        app_store.fail_job(job_id, str(e))
+        app_store.fail_job(
+            job_id,
+            sanitize_public_error(e, "تعذرت معالجة هذا التسجيل الصوتي؛ تأكد من سلامة الملف أو جرّب صيغة أخرى."),
+        )
     finally:
         shutil.rmtree(work_out_dir, ignore_errors=True)
         if cleanup_input and local_audio and os.path.exists(local_audio):

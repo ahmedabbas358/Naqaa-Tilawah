@@ -69,8 +69,9 @@ from billing_gateways import (
     verify_google_play_purchase,
     verify_web_payment_signature,
 )
-from config import DOWNLOADS_DIR
+from config import DOWNLOADS_DIR, OUTPUT_FORMAT_PRESETS
 from emailer import get_email_delivery_status, send_verification_email, validate_real_email
+from errors import sanitize_public_error
 from ml_benchmark import run_ml_benchmark
 from ml_engine import ml_engine
 from storage import delete_blob_urls, delete_job_files, get_storage_status, is_trusted_storage_url, resolve_local_job_file, upload_bytes_blob
@@ -353,6 +354,7 @@ def _enforce_job_gates(
     is_youtube: bool = False,
     commit_rate: bool = True,
     requested_quality: Optional[str] = None,
+    requested_output_format: Optional[str] = None,
 ):
     cfg = app_store.get_all_config()
     is_pro = _is_pro_user(user)
@@ -369,6 +371,11 @@ def _enforce_job_gates(
         raise HTTPException(
             status_code=402,
             detail="جودة الاستوديو (320 kbps) متاحة لباقة نقاء برو VIP. يمكنك المعالجة بجودة 192 kbps مجاناً أو الترقية الآن.",
+        )
+    if monetized and not is_pro and requested_output_format in ("flac", "wav"):
+        raise HTTPException(
+            status_code=402,
+            detail="صيغ الاستوديو Lossless (FLAC / WAV) متاحة لباقة نقاء برو VIP. يمكنك التصدير بصيغة MP3 أو M4A أو OPUS مجاناً أو الترقية الآن.",
         )
 
     if user.get("role") != "admin":
@@ -629,6 +636,7 @@ class UrlJobIn(BaseModel):
     quality: Optional[str] = None
     sensitivity: Optional[str] = None
     silence_gap: Optional[float] = None
+    output_format: Optional[str] = None
 
 
 class UploadInitIn(BaseModel):
@@ -643,6 +651,18 @@ class UploadInitIn(BaseModel):
     quality: Optional[str] = None
     sensitivity: Optional[str] = None
     silence_gap: Optional[float] = None
+    output_format: Optional[str] = None
+
+
+class PlatformConfigPatchIn(BaseModel):
+    active_provider: Optional[str] = None
+    standby_provider: Optional[str] = None
+    standby_api_base_url: Optional[str] = None
+    vercel_project_id: Optional[str] = None
+    vercel_team_id: Optional[str] = None
+    vercel_token: Optional[str] = None
+    vercel_deploy_hook_url: Optional[str] = None
+    auto_sync_on_deploy: Optional[bool] = None
 
 
 class SyncReleaseIn(BaseModel):
@@ -772,7 +792,7 @@ def send_email_verification_code(body: SendEmailCodeIn, request: Request):
     if not delivery.get("configured"):
         raise HTTPException(
             status_code=503,
-            detail="خدمة إرسال رسائل التحقق غير مفعلة على الخادم بعد. أضف RESEND_API_KEY أو إعدادات SMTP في متغيرات بيئة Vercel.",
+            detail="خدمة إرسال رسائل التحقق غير مفعلة على الخادم حالياً.",
         )
 
     code, otp_err = app_store.create_email_otp(clean_email, purpose=purpose)
@@ -873,7 +893,7 @@ def register(body: RegisterIn):
         if not delivery.get("configured"):
             raise HTTPException(
                 status_code=503,
-                detail="التسجيل يتطلب تفعيل خدمة التحقق بالبريد على الخادم أولاً (RESEND_API_KEY أو SMTP).",
+                detail="التسجيل يتطلب تفعيل خدمة التحقق بالبريد على الخادم أولاً.",
             )
         ok, otp_err = app_store.verify_email_otp(clean_email, "register", body.verification_code)
         if not ok:
@@ -1601,7 +1621,8 @@ def update_my_settings(body: SettingsUpdateIn, user: dict = Depends(get_active_u
 # ═══════════════════════════════════════
 
 _ALLOWED_UPLOAD_EXTS = {
-    ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac", ".wma", ".webm", ".mp4", ".mkv", ".mov",
+    ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac",
+    ".wma", ".webm", ".mp4", ".mkv", ".mov", ".amr", ".3gp", ".aiff", ".aif", ".alac", ".m4b", ".caf",
 }
 
 
@@ -1629,14 +1650,17 @@ async def create_upload_job(
     quality: Optional[str] = Form(default=None),
     sensitivity: str = Form("normal"),
     silence_gap: Optional[float] = Form(default=None),
+    output_format: Optional[str] = Form(default=None),
     user: dict = Depends(get_active_user),
 ):
     clean_src = source_type if source_type in ("file", "youtube_local", "url_local") else "file"
+    req_fmt = (output_format or user["settings"].get("output_format") or "mp3").strip().lower()
     _enforce_job_gates(
         user,
         is_youtube=(clean_src in ("youtube_local", "url_local")),
         commit_rate=False,
         requested_quality=quality or user["settings"].get("quality"),
+        requested_output_format=req_fmt,
     )
     cfg = app_store.get_all_config()
     max_mb = int(cfg.get("max_upload_mb", 120))
@@ -1676,6 +1700,8 @@ async def create_upload_job(
         eff_settings["quality"] = quality
     if silence_gap is not None:
         eff_settings["silence_gap"] = max(0.2, min(3.0, float(silence_gap)))
+    if output_format and output_format.strip().lower() in OUTPUT_FORMAT_PRESETS:
+        eff_settings["output_format"] = output_format.strip().lower()
     eff_sens = sensitivity if sensitivity in ("normal", "missed_fatiha", "clipped_surah", "kept_takbeer") else "normal"
 
     job = app_store.create_job(
@@ -1696,11 +1722,13 @@ async def create_upload_job(
 def init_chunked_upload(body: UploadInitIn, user: dict = Depends(get_active_user)):
     """Initialize a chunked upload so large audio files bypass Vercel's 4.5MB per-request limit."""
     clean_src = body.source_type if body.source_type in ("file", "youtube_local", "url_local") else "file"
+    req_fmt = (body.output_format or user["settings"].get("output_format") or "mp3").strip().lower()
     _enforce_job_gates(
         user,
         is_youtube=(clean_src in ("youtube_local", "url_local")),
         commit_rate=False,
         requested_quality=body.quality or user["settings"].get("quality"),
+        requested_output_format=req_fmt,
     )
     cfg = app_store.get_all_config()
     max_mb = int(cfg.get("max_upload_mb", 120))
@@ -1719,6 +1747,8 @@ def init_chunked_upload(body: UploadInitIn, user: dict = Depends(get_active_user
         eff_settings["quality"] = body.quality
     if body.silence_gap is not None:
         eff_settings["silence_gap"] = max(0.2, min(3.0, float(body.silence_gap)))
+    if body.output_format and body.output_format.strip().lower() in OUTPUT_FORMAT_PRESETS:
+        eff_settings["output_format"] = body.output_format.strip().lower()
     eff_sens = body.sensitivity if body.sensitivity in ("normal", "missed_fatiha", "clipped_surah", "kept_takbeer") else "normal"
 
     meta = {
@@ -1878,11 +1908,13 @@ def create_url_job(
     background_tasks: BackgroundTasks,
     user: dict = Depends(get_active_user),
 ):
+    req_fmt = (body.output_format or user["settings"].get("output_format") or "mp3").strip().lower()
     _enforce_job_gates(
         user,
         is_youtube=True,
         commit_rate=False,
         requested_quality=body.quality or user["settings"].get("quality"),
+        requested_output_format=req_fmt,
     )
     url = _validate_public_http_url(body.url)
 
@@ -1896,6 +1928,8 @@ def create_url_job(
         eff_settings["quality"] = body.quality
     if body.silence_gap is not None:
         eff_settings["silence_gap"] = max(0.2, min(3.0, float(body.silence_gap)))
+    if body.output_format and body.output_format.strip().lower() in OUTPUT_FORMAT_PRESETS:
+        eff_settings["output_format"] = body.output_format.strip().lower()
     eff_sens = body.sensitivity if body.sensitivity in ("normal", "missed_fatiha", "clipped_surah", "kept_takbeer") else "normal"
 
     job = app_store.create_job(job_id, user["user_id"], clean_title, body.mode, source_type="url", source_url=url)
@@ -1973,6 +2007,8 @@ def _serve_verified_job_file(job_id: str, filename: str, request: Request, downl
     file_size = os.path.getsize(path)
     range_header = request.headers.get("range")
     disposition = _content_disposition(filename, download)
+    ext_key = os.path.splitext(filename)[1].lower().lstrip(".")
+    mime_type = (OUTPUT_FORMAT_PRESETS.get(ext_key) or {}).get("mime") or "audio/mpeg"
 
     if range_header and range_header.startswith("bytes="):
         try:
@@ -1997,7 +2033,7 @@ def _serve_verified_job_file(job_id: str, filename: str, request: Request, downl
             return StreamingResponse(
                 _iter_file(),
                 status_code=206,
-                media_type="audio/mpeg",
+                media_type=mime_type,
                 headers={
                     "Content-Range": f"bytes {start}-{end}/{file_size}",
                     "Accept-Ranges": "bytes",
@@ -2010,7 +2046,7 @@ def _serve_verified_job_file(job_id: str, filename: str, request: Request, downl
 
     return FileResponse(
         path,
-        media_type="audio/mpeg",
+        media_type=mime_type,
         headers={"Accept-Ranges": "bytes", "Content-Disposition": disposition},
     )
 
@@ -2072,7 +2108,7 @@ def admin_test_email(body: AdminEmailTestIn, admin_user: dict = Depends(require_
     if not delivery.get("configured"):
         raise HTTPException(
             status_code=503,
-            detail="خدمة البريد غير مفعلة بعد. أضف RESEND_API_KEY أو إعدادات SMTP في Vercel.",
+            detail="خدمة البريد غير مفعلة على الخادم حالياً.",
         )
     ok, send_err = send_verification_email(
         clean_email,
@@ -2130,7 +2166,7 @@ def admin_delete_announcement(ann_id: str, _admin: dict = Depends(require_admin)
 def _send_telegram_bot_message(chat_id: int, html_text: str) -> tuple[bool, str]:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
-        return False, "لم يتم ضبط TELEGRAM_BOT_TOKEN في متغيرات البيئة."
+        return False, "خدمة تيليجرام غير مهيأة على الخادم."
     try:
         resp = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
@@ -2139,9 +2175,9 @@ def _send_telegram_bot_message(chat_id: int, html_text: str) -> tuple[bool, str]
         )
         if resp.status_code == 200 and resp.json().get("ok"):
             return True, ""
-        return False, f"Telegram API HTTP {resp.status_code}"
+        return False, f"تعذر الإرسال عبر بوابة تيليجرام (HTTP {resp.status_code})."
     except Exception as exc:
-        return False, str(exc)
+        return False, sanitize_public_error(exc, "تعذر الاتصال بخدمة تيليجرام.")
 
 
 @app.post("/api/v1/admin/telegram/broadcast")
@@ -2149,7 +2185,7 @@ def admin_telegram_broadcast(body: TelegramBroadcastIn, _admin: dict = Depends(r
     if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
         raise HTTPException(
             status_code=503,
-            detail="لإرسال إذاعة تيليجرام من اللوحة الموحدة، أضف TELEGRAM_BOT_TOKEN في إعدادات بيئة Vercel.",
+            detail="بوت تيليجرام غير مربوط بعد في إعدادات بيئة السيرفر.",
         )
     tg_ids = app_store.list_telegram_active_ids()
     msg_html = f"📢 <b>{html.escape(body.title.strip())}</b>\n\n{html.escape(body.body.strip())}"
@@ -2169,7 +2205,7 @@ def admin_telegram_dm(user_id: str, body: TelegramDmIn, _admin: dict = Depends(r
     if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
         raise HTTPException(
             status_code=503,
-            detail="لم يتم ضبط TELEGRAM_BOT_TOKEN في متغيرات البيئة.",
+            detail="بوت تيليجرام غير مربوط بعد في إعدادات بيئة السيرفر.",
         )
     user = app_store.get_user(user_id)
     if not user:
@@ -2740,7 +2776,10 @@ def admin_sync_github_release(body: SyncReleaseIn, _admin: dict = Depends(requir
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"خطأ أثناء الاتصال بـ GitHub: {exc}")
+        raise HTTPException(
+            status_code=502,
+            detail=sanitize_public_error(exc, "تعذر الاتصال بـ GitHub لجلب أحدث الإصدارات."),
+        )
 
     version = _clean_semver(str(rel.get("tag_name") or rel.get("name") or "1.0.0"))
     html_url = str(rel.get("html_url") or f"https://github.com/{repo}/releases/latest")
@@ -2782,3 +2821,237 @@ def github_release_webhook(
         updates["min_app_version"] = version
     updated_cfg = app_store.update_config(updates)
     return {"ok": True, "config": updated_cfg}
+
+
+def _mask_secret_hint(raw: str, prefix_len: int = 8, suffix_len: int = 4) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if len(val) <= prefix_len + suffix_len:
+        return "••••••••"
+    return f"{val[:prefix_len]}••••{val[-suffix_len:]}"
+
+
+def _load_platform_hosting_cfg() -> dict:
+    raw = app_store.get_system_kv("platform_hosting_cfg")
+    stored = raw if isinstance(raw, dict) else {}
+    return {
+        "active_provider": stored.get("active_provider") or _detect_hosting_platform(),
+        "standby_provider": stored.get("standby_provider") or "railway",
+        "standby_api_base_url": stored.get("standby_api_base_url") or "",
+        "vercel_project_id": stored.get("vercel_project_id") or os.getenv("VERCEL_PROJECT_ID", ""),
+        "vercel_team_id": stored.get("vercel_team_id") or os.getenv("VERCEL_ORG_ID", ""),
+        "vercel_token": stored.get("vercel_token") or os.getenv("VERCEL_TOKEN", ""),
+        "vercel_deploy_hook_url": stored.get("vercel_deploy_hook_url") or os.getenv("VERCEL_DEPLOY_HOOK_URL", ""),
+        "auto_sync_on_deploy": stored.get("auto_sync_on_deploy", True),
+    }
+
+
+def _masked_platform_response(cfg: dict) -> dict:
+    st_info = get_storage_status()
+    detected = _detect_hosting_platform()
+    ephemeral_warn = (detected in ("vercel", "render") and not app_store.is_postgres)
+    env_readiness = [
+        {
+            "key": "STORAGE_DATABASE",
+            "label": "قاعدة البيانات الدائمة (PostgreSQL)",
+            "configured": app_store.is_postgres,
+            "required": True,
+        },
+        {
+            "key": "OBJECT_STORAGE",
+            "label": "التخزين السحابي للصوتيات (Vercel Blob / S3 R2)",
+            "configured": bool(st_info["vercel_blob_configured"] or st_info["s3_configured"]),
+            "required": True,
+        },
+        {
+            "key": "JWT_SIGNING",
+            "label": "مفتاح توقيع الجلسات والروابط",
+            "configured": bool(os.getenv("JWT_SECRET", "").strip()),
+            "required": True,
+        },
+        {
+            "key": "FFMPEG_AUDIO",
+            "label": "محرك FFmpeg لمعالجة الصيغ (MP3/M4A/FLAC/OPUS/WAV)",
+            "configured": bool(shutil.which("ffmpeg")),
+            "required": True,
+        },
+        {
+            "key": "HYBRID_WHISPER_AI",
+            "label": "محرك الذكاء الصوتي الهجين (Groq Whisper)",
+            "configured": bool(os.getenv("GROQ_API_KEY", "").strip()),
+            "required": False,
+        },
+        {
+            "key": "EMAIL_DELIVERY",
+            "label": "خدمة التحقق بالبريد الإلكتروني",
+            "configured": bool(get_email_delivery_status().get("configured")),
+            "required": False,
+        },
+        {
+            "key": "TELEGRAM_BOT",
+            "label": "تكامل بوت تيليجرام الموحّد",
+            "configured": bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip()),
+            "required": False,
+        },
+        {
+            "key": "VERCEL_DEPLOY_CONTROL",
+            "label": "ربط النشر التلقائي مع Vercel (Token / Deploy Hook)",
+            "configured": bool(cfg.get("vercel_token") or cfg.get("vercel_deploy_hook_url")),
+            "required": False,
+        },
+    ]
+
+    deployments = []
+    if cfg.get("vercel_token") and cfg.get("vercel_project_id"):
+        try:
+            q_url = f"https://api.vercel.com/v6/deployments?projectId={quote(cfg['vercel_project_id'])}&limit=5"
+            if cfg.get("vercel_team_id"):
+                q_url += f"&teamId={quote(cfg['vercel_team_id'])}"
+            r_v = requests.get(
+                q_url,
+                headers={"Authorization": f"Bearer {cfg['vercel_token']}"},
+                timeout=6,
+            )
+            if r_v.ok:
+                for dep in (r_v.json().get("deployments") or [])[:5]:
+                    deployments.append({
+                        "uid": dep.get("uid", ""),
+                        "url": dep.get("url", ""),
+                        "state": dep.get("state", ""),
+                        "target": dep.get("target") or "preview",
+                        "created_at": (dep.get("created") or 0) / 1000.0,
+                        "commit_msg": ((dep.get("meta") or {}).get("githubCommitMessage") or "")[:100],
+                    })
+        except Exception:
+            pass
+
+    return {
+        "config": {
+            "active_provider": cfg["active_provider"],
+            "standby_provider": cfg["standby_provider"],
+            "standby_api_base_url": cfg["standby_api_base_url"],
+            "vercel_project_id": cfg["vercel_project_id"],
+            "vercel_team_id": cfg["vercel_team_id"],
+            "auto_sync_on_deploy": bool(cfg["auto_sync_on_deploy"]),
+            "has_vercel_token": bool(cfg.get("vercel_token")),
+            "vercel_token_masked": _mask_secret_hint(cfg.get("vercel_token", "")),
+            "has_deploy_hook": bool(cfg.get("vercel_deploy_hook_url")),
+            "deploy_hook_masked": _mask_secret_hint(cfg.get("vercel_deploy_hook_url", ""), prefix_len=28, suffix_len=6),
+        },
+        "diagnostics": {
+            "detected_provider": detected,
+            "storage_provider": st_info["provider"],
+            "db_engine": "postgres" if app_store.is_postgres else "sqlite",
+            "vercel_env": os.getenv("VERCEL_ENV") or ("production" if detected == "vercel" else "local"),
+            "region": os.getenv("VERCEL_REGION") or "default",
+            "ephemeral_warning": ephemeral_warn,
+            "env_readiness": env_readiness,
+            "supported_output_formats": list(OUTPUT_FORMAT_PRESETS.keys()),
+        },
+        "vercel_deployments": deployments,
+    }
+
+
+@app.get("/api/v1/admin/platform")
+def admin_get_platform_status(_admin: dict = Depends(require_admin)):
+    return _masked_platform_response(_load_platform_hosting_cfg())
+
+
+@app.patch("/api/v1/admin/platform")
+def admin_patch_platform_status(
+    body: PlatformConfigPatchIn,
+    request: Request,
+    admin_user: dict = Depends(require_admin),
+):
+    allowed_providers = {"vercel", "railway", "render", "fly.io", "docker", "cloudflare", "local"}
+    raw = app_store.get_system_kv("platform_hosting_cfg")
+    stored = dict(raw) if isinstance(raw, dict) else {}
+
+    if body.active_provider is not None and body.active_provider in allowed_providers:
+        stored["active_provider"] = body.active_provider
+    if body.standby_provider is not None and body.standby_provider in allowed_providers:
+        stored["standby_provider"] = body.standby_provider
+    if body.standby_api_base_url is not None:
+        clean_sb = body.standby_api_base_url.strip()
+        stored["standby_api_base_url"] = _validate_public_http_url(clean_sb) if clean_sb else ""
+    if body.vercel_project_id is not None:
+        stored["vercel_project_id"] = body.vercel_project_id.strip()[:80]
+    if body.vercel_team_id is not None:
+        stored["vercel_team_id"] = body.vercel_team_id.strip()[:80]
+    if body.auto_sync_on_deploy is not None:
+        stored["auto_sync_on_deploy"] = bool(body.auto_sync_on_deploy)
+    if body.vercel_token is not None and body.vercel_token.strip():
+        stored["vercel_token"] = body.vercel_token.strip()[:256]
+    if body.vercel_deploy_hook_url is not None and body.vercel_deploy_hook_url.strip():
+        hook = body.vercel_deploy_hook_url.strip()
+        if not hook.startswith("https://api.vercel.com/v1/integrations/deploy/"):
+            raise HTTPException(
+                status_code=400,
+                detail="يجب أن يبدأ رابط Deploy Hook بـ https://api.vercel.com/v1/integrations/deploy/",
+            )
+        stored["vercel_deploy_hook_url"] = hook[:320]
+
+    app_store.set_system_kv("platform_hosting_cfg", stored)
+    app_store.record_audit_log(
+        "admin_platform_update",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target="platform_hosting",
+        details={"active_provider": stored.get("active_provider"), "standby_provider": stored.get("standby_provider")},
+        ip_addr=_client_ip(request),
+    )
+    return _masked_platform_response(_load_platform_hosting_cfg())
+
+
+@app.post("/api/v1/admin/platform/deploy")
+def admin_trigger_vercel_deploy(request: Request, admin_user: dict = Depends(require_admin)):
+    cfg = _load_platform_hosting_cfg()
+    hook = (cfg.get("vercel_deploy_hook_url") or "").strip()
+    if not hook or not hook.startswith("https://api.vercel.com/v1/integrations/deploy/"):
+        raise HTTPException(
+            status_code=400,
+            detail="يرجى حفظ رابط Vercel Deploy Hook الصحيح أولاً في إعدادات المنصة.",
+        )
+    try:
+        resp = requests.post(hook, timeout=10)
+        if not resp.ok:
+            raise HTTPException(status_code=502, detail=f"تعذر تشغيل إعادة النشر على Vercel (HTTP {resp.status_code}).")
+        data = resp.json() if resp.content else {}
+        job_obj = data.get("job") if isinstance(data, dict) else {}
+        job_id = str((job_obj or {}).get("id") or "queued")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=sanitize_public_error(exc, "تعذر الاتصال بواجهة Vercel Deploy Hook."))
+
+    app_store.record_audit_log(
+        "admin_trigger_deploy",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target="vercel_deploy",
+        details={"job_id": job_id},
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "job_id": job_id}
+
+
+@app.post("/api/v1/admin/panic-lock")
+def admin_panic_safe_store_lock(request: Request, admin_user: dict = Depends(require_admin)):
+    """One-click emergency lock: closes all store/web payments & locks monetization safely."""
+    updated = app_store.update_config({
+        "monetization_enabled": False,
+        "google_play_enabled": False,
+        "apple_iap_enabled": False,
+        "web_checkout_enabled": False,
+        "payments_frozen": True,
+    })
+    app_store.record_audit_log(
+        "admin_panic_store_lock",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target="app_config",
+        details={"safe_store_lock": True},
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "config": updated}
