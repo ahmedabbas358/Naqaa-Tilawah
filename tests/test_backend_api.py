@@ -704,6 +704,138 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         # Restore bot_enabled
         self.client.patch("/api/v1/admin/config", headers=adm_h, json={"bot_enabled": True, "bot_max_concurrent": 3})
 
+    def test_09_billing_security_webhooks_signed_urls_and_cloud_retention(self):
+        import hashlib
+        import hmac
+        import json
+        from store import app_store
+
+        adm_h = {"Authorization": f"Bearer {self.__class__.admin_token}"}
+        r_dev_a = self.client.post("/api/v1/auth/device", json={"device_id": "sec_device_alpha_01"})
+        r_dev_b = self.client.post("/api/v1/auth/device", json={"device_id": "sec_device_beta_02"})
+        self.assertEqual(r_dev_a.status_code, 200)
+        self.assertEqual(r_dev_b.status_code, 200)
+        usr_a_h = {"Authorization": f"Bearer {r_dev_a.json()['access_token']}"}
+        usr_b_h = {"Authorization": f"Bearer {r_dev_b.json()['access_token']}"}
+
+        # 1. Signed audio streaming blocks anonymous/other-user scraping
+        ar = os.path.join(_TMP, "output", "sec_signed_test.mp3")
+        os.makedirs(os.path.dirname(ar), exist_ok=True)
+        with open(ar, "wb") as fh:
+            fh.write(b"ID3" + b"\x00" * 1024)
+        wav_bytes = _make_wav_bytes()
+        with patch("worker.PrayerProcessor.process_clean", return_value=[ar]), \
+             patch("worker.PrayerProcessor._get_duration_ms", return_value=10000.0):
+            r_job_up = self.client.post(
+                "/api/v1/jobs/upload",
+                headers=usr_a_h,
+                files={"file": ("sec.wav", wav_bytes, "audio/wav")},
+                data={"mode": "clean", "quality": "medium"},
+            )
+        self.assertEqual(r_job_up.status_code, 200)
+        jid = r_job_up.json()["job"]["job_id"]
+        job = self.client.get(f"/api/v1/jobs/{jid}", headers=usr_a_h).json()["job"]
+        fname = job["output_files"][0]["filename"]
+
+        # Anonymous request to raw path is rejected (401), wrong user rejected (403)
+        self.assertEqual(self.client.get(f"/api/v1/files/{jid}/{fname}").status_code, 401)
+        self.assertEqual(self.client.get(f"/api/v1/files/{jid}/{fname}", headers=usr_b_h).status_code, 403)
+        # Signed stream_path and owner Bearer succeed (200)
+        self.assertEqual(self.client.get(job["output_files"][0]["stream_path"]).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/v1/files/{jid}/{fname}", headers=usr_a_h).status_code, 200)
+
+        # 2. License key brute-force lockout (after 6 bad attempts -> 429)
+        for _ in range(6):
+            r_bad = self.client.post(
+                "/api/v1/billing/redeem-license",
+                headers=usr_b_h,
+                json={"license_key": "NQ-PRO-WRONG-9999"},
+            )
+            self.assertEqual(r_bad.status_code, 400)
+        r_lock = self.client.post(
+            "/api/v1/billing/redeem-license",
+            headers=usr_b_h,
+            json={"license_key": "NQ-PRO-WRONG-9999"},
+        )
+        self.assertEqual(r_lock.status_code, 429)
+
+        # 3. Payment webhook HMAC verification + idempotent VIP provisioning
+        raw_evt = json.dumps({
+            "order_id": "ORD-SEC-001",
+            "custom_data": {"device_id": "sec_device_alpha_01", "plan": "yearly"},
+        }).encode("utf-8")
+
+        with patch.dict(os.environ, {"BILLING_WEBHOOK_SECRET": ""}):
+            self.assertEqual(
+                self.client.post("/api/v1/webhooks/payment", content=raw_evt).status_code,
+                503,
+            )
+
+        wh_secret = "whsec_naqaa_super_secret_987"
+        bad_sig = "0" * 64
+        good_sig = hmac.new(wh_secret.encode("utf-8"), raw_evt, hashlib.sha256).hexdigest()
+        with patch.dict(os.environ, {"BILLING_WEBHOOK_SECRET": wh_secret}):
+            self.assertEqual(
+                self.client.post(
+                    "/api/v1/webhooks/payment",
+                    content=raw_evt,
+                    headers={"X-Signature": bad_sig},
+                ).status_code,
+                401,
+            )
+            r_wh1 = self.client.post(
+                "/api/v1/webhooks/payment",
+                content=raw_evt,
+                headers={"X-Signature": f"sha256={good_sig}"},
+            )
+            self.assertEqual(r_wh1.status_code, 200, msg=r_wh1.text)
+            self.assertTrue(r_wh1.json()["license"].startswith("NQ-PRO-"))
+            self.assertEqual(r_wh1.json()["upgraded_user_id"], r_dev_a.json()["user"]["user_id"])
+
+            # Replay with same order_id is idempotent
+            r_wh2 = self.client.post(
+                "/api/v1/webhooks/payment",
+                content=raw_evt,
+                headers={"X-Signature": good_sig},
+            )
+            self.assertEqual(r_wh2.status_code, 200)
+            self.assertTrue(r_wh2.json().get("idempotent"))
+            self.assertEqual(r_wh2.json()["license"], r_wh1.json()["license"])
+
+        # 4. IAP verify endpoint fails closed without store secrets
+        r_iap = self.client.post(
+            "/api/v1/billing/verify-iap",
+            headers=usr_a_h,
+            json={"platform": "android", "product_id": "naqaa_pro_yearly", "purchase_token": "fake"},
+        )
+        self.assertEqual(r_iap.status_code, 501)
+
+        # 5. Free-tier expired cloud retention purge removes old non-VIP files only
+        app_store._exec(
+            "UPDATE app_jobs SET completed_at=?, created_at=? WHERE job_id=?",
+            (time.time() - 10 * 86400, time.time() - 10 * 86400, jid),
+        )
+        # Re-create an old completed free user job directly
+        free_uid = r_dev_b.json()["user"]["user_id"]
+        old_free_job = "oldfree999"
+        app_store.create_job(old_free_job, free_uid, "تلاوة قديمة", "clean")
+        app_store.complete_job(
+            old_free_job, 12.0, 1, [], 90, {},
+            [{"filename": "old.mp3", "size_bytes": 100, "blob_url": "", "stream_path": "/api/v1/files/oldfree999/old.mp3"}],
+            {}, "dsp", 10,
+        )
+        app_store._exec(
+            "UPDATE app_jobs SET completed_at=?, created_at=? WHERE job_id=?",
+            (time.time() - 10 * 86400, time.time() - 10 * 86400, old_free_job),
+        )
+        self.client.patch("/api/v1/admin/config", headers=adm_h, json={"free_retention_days": 7})
+        r_purge = self.client.post("/api/v1/admin/storage/purge-expired", headers=adm_h)
+        self.assertEqual(r_purge.status_code, 200)
+        self.assertGreaterEqual(r_purge.json()["purged_jobs"], 1)
+        # Pro job output_files intact, old free job cleared
+        self.assertEqual(len(self.client.get(f"/api/v1/jobs/{jid}", headers=usr_a_h).json()["job"]["output_files"]), 1)
+        self.assertEqual(len(self.client.get(f"/api/v1/jobs/{old_free_job}", headers=usr_b_h).json()["job"]["output_files"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

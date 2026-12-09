@@ -4,6 +4,7 @@ import '../core/models.dart';
 import '../core/theme.dart';
 import '../widgets/cinematic_effects.dart';
 import '../widgets/islamic_patterns.dart';
+import '../widgets/pro_paywall_sheet.dart';
 import '../widgets/waveform_view.dart';
 
 class PlayerScreen extends StatelessWidget {
@@ -98,7 +99,13 @@ class PlayerScreen extends StatelessWidget {
                     if (isCached) {
                       await state.removeJobOffline(job.jobId);
                     } else {
-                      await state.saveJobOffline(job);
+                      try {
+                        await state.saveJobOffline(job);
+                      } on OfflineQuotaExceededException {
+                        if (context.mounted) {
+                          showProPaywallSheet(context, state);
+                        }
+                      }
                     }
                   },
             icon: dlProg != null

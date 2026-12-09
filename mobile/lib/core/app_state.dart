@@ -10,10 +10,17 @@ import 'api_client.dart';
 import 'models.dart';
 import 'offline_cache.dart';
 
+class OfflineQuotaExceededException implements Exception {
+  final int limit;
+  const OfflineQuotaExceededException(this.limit);
+  @override
+  String toString() => 'تجاوزت الحد المجاني للحفظ بدون إنترنت ($limit تلاوات). رقِّ لباقة نقاء برو للحفظ غير المحدود.';
+}
+
 class NaqaaAppState extends ChangeNotifier {
   static const String appVersion = String.fromEnvironment(
     'NAQAA_APP_VERSION',
-    defaultValue: '1.3.0',
+    defaultValue: '1.3.1',
   );
   static const String defaultApiBase = String.fromEnvironment(
     'NAQAA_API_BASE',
@@ -554,6 +561,13 @@ class NaqaaAppState extends ChangeNotifier {
   Future<void> saveJobOffline(JobRecord job) async {
     if (!OfflineAudioCache.isSupported || job.outputFiles.isEmpty) return;
     if (cacheDownloadProgress.containsKey(job.jobId)) return;
+    if (remoteConfig.monetizationEnabled &&
+        user?.isPro != true &&
+        !cachedJobIds.contains(job.jobId) &&
+        remoteConfig.freeOfflineLimit >= 0 &&
+        cachedJobIds.length >= remoteConfig.freeOfflineLimit) {
+      throw OfflineQuotaExceededException(remoteConfig.freeOfflineLimit);
+    }
     cacheDownloadProgress[job.jobId] = 0.02;
     notifyListeners();
     try {

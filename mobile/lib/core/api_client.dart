@@ -404,6 +404,7 @@ class NaqaaApiClient {
       final sep = file.blobUrl.contains('?') ? '&' : '?';
       return '${file.blobUrl}${sep}download=1';
     }
-    return '$cleanBase${file.streamPath}?download=true';
+    final sep = file.streamPath.contains('?') ? '&' : '?';
+    return '$cleanBase${file.streamPath}${sep}download=true';
   }
 }

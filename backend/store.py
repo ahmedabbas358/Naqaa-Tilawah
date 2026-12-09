@@ -41,6 +41,9 @@ DEFAULT_REMOTE_CONFIG = {
     "rate_limit_sec": 10,
     "default_daily_quota": 50,
     "free_daily_quota": 5,
+    "free_offline_limit": 5,
+    "free_retention_days": 7,
+    "pro_retention_days": 0,
     "monetization_enabled": False,
     "pro_price_monthly_label": "$2.99 / شهر",
     "pro_price_yearly_label": "$19.99 / سنة",
@@ -383,11 +386,12 @@ class AppControlStore:
         exp = d.get("vip_expires_at")
         role = d.get("role", "user")
         if role == "vip" and exp is not None and float(exp) <= time.time():
-            # Auto-revert expired timed VIP subscription back to free tier
-            self._exec("UPDATE app_users SET role='device', vip_expires_at=NULL WHERE user_id=?", (d["user_id"],))
-            d["role"] = "device"
+            # Auto-revert expired timed VIP subscription back to free tier for that platform
+            revert_role = "user" if (d.get("platform") == "telegram" or str(d.get("user_id", "")).startswith("tg_")) else "device"
+            self._exec("UPDATE app_users SET role=?, vip_expires_at=NULL WHERE user_id=?", (revert_role, d["user_id"]))
+            d["role"] = revert_role
             d["vip_expires_at"] = None
-            role = "device"
+            role = revert_role
         d["is_pro"] = bool(role == "admin" or (role == "vip" and (d.get("vip_expires_at") is None or float(d["vip_expires_at"]) > time.time())))
         uid_str = str(d.get("user_id", ""))
         if not d.get("platform"):
@@ -703,43 +707,119 @@ class AppControlStore:
 
     def redeem_license_key(self, key_code: str, user_id: str) -> tuple[Optional[dict], str]:
         clean_code = (key_code or "").strip().upper()
-        if not clean_code or len(clean_code) < 6:
-            return None, "يرجى إدخال رمز ترخيص صحيح."
-        lic = self.get_license_key(clean_code)
-        if not lic:
-            return None, "رمز الترخيص غير موجود."
-        if not lic.get("active", False):
-            return None, "رمز الترخيص هذا تم تعطيله من الإدارة."
+        if (
+            not clean_code
+            or len(clean_code) < 6
+            or len(clean_code) > 48
+            or not all(ch.isalnum() or ch == "-" for ch in clean_code)
+        ):
+            return None, "صيغة رمز الترخيص غير صالحة."
 
+        def _tx():
+            if self.is_postgres:
+                cur = self._conn.cursor()
+                cur.execute(
+                    "SELECT * FROM license_keys WHERE key_code=%s FOR UPDATE",
+                    (clean_code,),
+                )
+                row = cur.fetchone()
+                lic_row = dict(row) if row else None
+            else:
+                lic_row = self._conn.execute(
+                    "SELECT * FROM license_keys WHERE key_code=?",
+                    (clean_code,),
+                ).fetchone()
+                lic_row = dict(lic_row) if lic_row else None
+
+            if not lic_row:
+                return None, "رمز الترخيص غير موجود."
+            if not bool(lic_row.get("active", 1)):
+                return None, "رمز الترخيص هذا تم تعطيله من الإدارة."
+
+            user = self.get_user(user_id)
+            if not user:
+                return None, "تعذر العثور على جلسة الجهاز."
+
+            redeemed = list(_safe_json_loads(lic_row.get("redeemed_users_json", "[]"), []))
+            if user_id not in redeemed:
+                if len(redeemed) >= int(lic_row.get("max_devices", 1)):
+                    return None, "تم استهلاك الحد الأقصى للأجهزة المسموح بها لهذا المفتاح."
+                redeemed.append(user_id)
+                self._exec(
+                    "UPDATE license_keys SET redeemed_count=?, redeemed_users_json=? WHERE key_code=?",
+                    (len(redeemed), json.dumps(redeemed), clean_code),
+                )
+
+            dur_days = int(lic_row.get("duration_days", 365))
+            if dur_days <= 0:
+                new_exp = None
+            else:
+                now = time.time()
+                cur_exp = user.get("vip_expires_at")
+                base = max(now, float(cur_exp)) if (cur_exp is not None and float(cur_exp) > now) else now
+                new_exp = base + dur_days * 86400
+
+            if user.get("role") != "admin":
+                self._exec(
+                    "UPDATE app_users SET role='vip', vip_expires_at=? WHERE user_id=?",
+                    (new_exp, user_id),
+                )
+            return self.get_user(user_id), ""
+
+        return self._run_with_retry(_tx)
+
+    def grant_vip_subscription(
+        self, user_id: str, duration_days: int = 365
+    ) -> Optional[dict]:
+        """Grant or extend VIP membership for an existing user (e.g. verified billing webhook/IAP)."""
         user = self.get_user(user_id)
         if not user:
-            return None, "تعذر العثور على جلسة الجهاز."
-
-        redeemed = list(lic.get("redeemed_users") or [])
-        if user_id not in redeemed:
-            if len(redeemed) >= int(lic.get("max_devices", 1)):
-                return None, "تم استهلاك الحد الأقصى للأجهزة المسموح بها لهذا المفتاح."
-            redeemed.append(user_id)
-            self._exec(
-                "UPDATE license_keys SET redeemed_count=?, redeemed_users_json=? WHERE key_code=?",
-                (len(redeemed), json.dumps(redeemed), clean_code),
-            )
-
-        dur_days = int(lic.get("duration_days", 365))
-        if dur_days <= 0:
+            return None
+        if int(duration_days) <= 0:
             new_exp = None
         else:
             now = time.time()
             cur_exp = user.get("vip_expires_at")
             base = max(now, float(cur_exp)) if (cur_exp is not None and float(cur_exp) > now) else now
-            new_exp = base + dur_days * 86400
-
+            new_exp = base + int(duration_days) * 86400
         if user.get("role") != "admin":
             self._exec(
                 "UPDATE app_users SET role='vip', vip_expires_at=? WHERE user_id=?",
                 (new_exp, user_id),
             )
-        return self.get_user(user_id), ""
+        return self.get_user(user_id)
+
+    def get_user_by_device_id(self, device_id: str) -> Optional[dict]:
+        clean = (device_id or "").strip()
+        if not clean:
+            return None
+        return self._hydrate_user(self._fetchone("SELECT * FROM app_users WHERE device_id=?", (clean,)))
+
+    def list_expired_free_jobs(self, older_than_days: int, limit: int = 100) -> list:
+        """Return completed jobs owned by non-Pro users whose cloud audio outputs expired."""
+        if older_than_days <= 0:
+            return []
+        cutoff = time.time() - int(older_than_days) * 86400
+        rows = self._fetchall(
+            """
+            SELECT j.* FROM app_jobs j
+            LEFT JOIN app_users u ON j.user_id = u.user_id
+            WHERE j.status='completed'
+              AND j.output_files_json != '[]'
+              AND COALESCE(j.completed_at, j.created_at) < ?
+              AND (u.role IS NULL OR u.role NOT IN ('vip', 'admin'))
+            ORDER BY j.created_at ASC
+            LIMIT ?
+            """,
+            (cutoff, int(limit)),
+        )
+        return [self._hydrate_job(r) for r in rows]
+
+    def mark_job_cloud_expired(self, job_id: str):
+        self._exec(
+            "UPDATE app_jobs SET output_files_json='[]', stage_msg='انتهت مدة الحفظ السحابي للباقة المجانية (تتوفر الأرشفة الدائمة في نقاء برو VIP)' WHERE job_id=?",
+            (job_id,),
+        )
 
     def list_telegram_active_ids(self) -> list:
         rows = self._fetchall(
@@ -986,6 +1066,9 @@ class AppControlStore:
         dur_row = self._fetchone("SELECT COALESCE(SUM(duration_sec), 0.0) AS s FROM app_jobs WHERE status='completed'")
         pur_row = self._fetchone("SELECT COALESCE(AVG(purity_score), 0.0) AS p FROM app_jobs WHERE status='completed' AND purity_score>0")
 
+        lic_active = int(self._fetchone("SELECT COUNT(*) AS c FROM license_keys WHERE active=1")["c"])
+        lic_redemptions = int(self._fetchone("SELECT COALESCE(SUM(redeemed_count), 0) AS s FROM license_keys")["s"])
+
         modes = {}
         for r in self._fetchall("SELECT mode, COUNT(*) AS c FROM app_jobs GROUP BY mode"):
             modes[r["mode"]] = int(r["c"])
@@ -997,6 +1080,8 @@ class AppControlStore:
             "users_banned": u_banned,
             "users_app": u_app,
             "users_telegram": u_telegram,
+            "licenses_active": lic_active,
+            "licenses_redeemptions": lic_redemptions,
             "jobs_total": j_total,
             "jobs_completed": j_ok,
             "jobs_failed": j_fail,

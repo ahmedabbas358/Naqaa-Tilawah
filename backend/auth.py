@@ -122,3 +122,28 @@ def decode_access_token(token: str) -> Optional[dict]:
         return payload
     except Exception:
         return None
+
+
+def create_file_signature(job_id: str, filename: str, ttl_sec: int = 604800) -> str:
+    """Mint a compact URL-safe HMAC signature bound to job_id, filename, and expiry."""
+    exp = int(time.time()) + max(60, int(ttl_sec))
+    msg = f"{job_id}:{filename}:{exp}".encode("utf-8")
+    mac = hmac.new(_JWT_SECRET, msg, hashlib.sha256).digest()
+    return f"{exp}.{_b64url_encode(mac)}"
+
+
+def verify_file_signature(job_id: str, filename: str, sig_token: str) -> bool:
+    """Verify time-bound HMAC signature on streamed/downloaded audio URLs."""
+    try:
+        if not sig_token or "." not in sig_token:
+            return False
+        exp_str, mac_b64 = sig_token.split(".", 1)
+        exp = int(exp_str)
+        if exp < int(time.time()):
+            return False
+        msg = f"{job_id}:{filename}:{exp}".encode("utf-8")
+        expected = hmac.new(_JWT_SECRET, msg, hashlib.sha256).digest()
+        actual = _b64url_decode(mac_b64)
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False

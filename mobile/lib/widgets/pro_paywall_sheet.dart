@@ -119,11 +119,19 @@ class _ProPaywallSheetState extends State<_ProPaywallSheet> {
                 ],
               ),
               const SizedBox(height: 16),
-              for (final f in const [
-                ('معالجات يومية غير محدودة بلا حدود', Icons.all_inclusive_rounded),
+              for (final f in [
+                (
+                  'معالجات يومية غير محدودة (بدل ${cfg.freeDailyQuota}/يوم)',
+                  Icons.all_inclusive_rounded
+                ),
                 ('تصدير جودة الاستوديو الفائقة 320 kbps', Icons.high_quality_rounded),
                 ('تسمية السور وعزل الفاتحة بالذكاء الهجين AI', Icons.auto_awesome_rounded),
-                ('أولوية قصوى على الخادم + دعم التلاوات الطويلة', Icons.bolt_rounded),
+                (
+                  cfg.freeRetentionDays > 0
+                      ? 'أرشفة سحابية طويلة + حفظ أوفلاين بلا حد (المجاني ${cfg.freeOfflineLimit})'
+                      : 'أولوية قصوى على الخادم وحفظ أوفلاين بلا حد',
+                  Icons.cloud_done_rounded
+                ),
               ])
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 5),

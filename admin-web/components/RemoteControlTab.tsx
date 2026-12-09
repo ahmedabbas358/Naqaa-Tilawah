@@ -23,6 +23,7 @@ export default function RemoteControlTab({
   const [saving, setSaving] = useState(false);
   const [syncingGh, setSyncingGh] = useState(false);
   const [testingEmail, setTestingEmail] = useState(false);
+  const [purgingStorage, setPurgingStorage] = useState(false);
   const [forceSyncMin, setForceSyncMin] = useState(false);
   const [savedBanner, setSavedBanner] = useState("");
   const [errorBanner, setErrorBanner] = useState("");
@@ -84,6 +85,20 @@ export default function RemoteControlTab({
       setErrorBanner(err instanceof Error ? err.message : "تعذر إرسال البريد التجريبي.");
     } finally {
       setTestingEmail(false);
+    }
+  }
+
+  async function purgeExpiredCloud() {
+    setPurgingStorage(true);
+    setSavedBanner("");
+    setErrorBanner("");
+    try {
+      const res = await adminApi.purgeExpiredStorage();
+      setSavedBanner(`تم تطهير ${res.purged_jobs} عملية منتهية الصلاحية للباقة المجانية من التخزين السحابي.`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "تعذر تنظيف التخزين السحابي.");
+    } finally {
+      setPurgingStorage(false);
     }
   }
 
@@ -433,6 +448,39 @@ export default function RemoteControlTab({
                 className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
               />
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs items-end pt-1">
+            <div>
+              <label className="block text-[#8fb8a4] mb-1">حد الحفظ أوفلاين للمجاني (ملفات)</label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={draft.free_offline_limit ?? 5}
+                onChange={(e) => setDraft({ ...draft, free_offline_limit: Number(e.target.value) })}
+                className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
+              />
+            </div>
+            <div>
+              <label className="block text-[#8fb8a4] mb-1">بقاء ملفات المجاني بالسحابة (أيام · 0=دائم)</label>
+              <input
+                type="number"
+                min={0}
+                max={365}
+                value={draft.free_retention_days ?? 7}
+                onChange={(e) => setDraft({ ...draft, free_retention_days: Number(e.target.value) })}
+                className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={purgeExpiredCloud}
+              disabled={purgingStorage}
+              className="rounded-xl bg-[#0b3828] border border-[#dfb953]/35 px-3.5 py-2 text-xs font-bold text-[#f4df9b] hover:bg-[#104934] disabled:opacity-50"
+            >
+              {purgingStorage ? "جاري التطهير..." : "تطهير الأرشيف المنتهي (Blob Cleanup)"}
+            </button>
           </div>
         </div>
 

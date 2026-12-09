@@ -4,6 +4,7 @@ import '../core/models.dart';
 import '../core/theme.dart';
 import '../widgets/cinematic_effects.dart';
 import '../widgets/islamic_patterns.dart';
+import '../widgets/pro_paywall_sheet.dart';
 
 class LibraryScreen extends StatefulWidget {
   final NaqaaAppState state;
@@ -261,11 +262,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                         ),
                                   onPressed: dlProg != null
                                       ? null
-                                      : () {
+                                      : () async {
                                           if (isCached) {
-                                            widget.state.removeJobOffline(j.jobId);
+                                            await widget.state.removeJobOffline(j.jobId);
                                           } else {
-                                            widget.state.saveJobOffline(j);
+                                            try {
+                                              await widget.state.saveJobOffline(j);
+                                            } on OfflineQuotaExceededException {
+                                              if (context.mounted) {
+                                                showProPaywallSheet(context, widget.state);
+                                              }
+                                            }
                                           }
                                         },
                                 ),

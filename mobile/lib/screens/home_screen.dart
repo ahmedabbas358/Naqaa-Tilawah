@@ -5,6 +5,7 @@ import '../core/models.dart';
 import '../core/theme.dart';
 import '../widgets/cinematic_effects.dart';
 import '../widgets/islamic_patterns.dart';
+import '../widgets/pro_paywall_sheet.dart';
 
 class HomeScreen extends StatelessWidget {
   final NaqaaAppState state;
@@ -146,31 +147,33 @@ class HomeScreen extends StatelessWidget {
                                           color: Colors.white,
                                         ),
                                       ),
-                                      Row(
-                                        children: [
-                                          if (user?.role == 'vip')
-                                            const Padding(
-                                              padding: EdgeInsets.only(left: 5),
-                                              child: Icon(Icons.workspace_premium,
-                                                  color: NaqaaColors.goldSoft, size: 15),
-                                            ),
-                                          Expanded(
-                                            child: Text(
-                                              user?.role == 'vip'
-                                                  ? (s.en
-                                                      ? 'VIP Membership · Priority Audio Engine'
-                                                      : 'عضوية VIP · أولوية فائقة للمعالجة')
-                                                  : s.tagline,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                fontSize: 12,
-                                                color: NaqaaColors.textMutedDark,
+                                        Row(
+                                          children: [
+                                            if (user?.isPro == true)
+                                              const Padding(
+                                                padding: EdgeInsets.only(left: 5),
+                                                child: Icon(Icons.workspace_premium,
+                                                    color: NaqaaColors.goldSoft, size: 15),
+                                              ),
+                                            Expanded(
+                                              child: Text(
+                                                user?.isPro == true
+                                                    ? (user?.vipDaysRemaining != null
+                                                        ? 'عضوية نقاء برو VIP · متبقي ${user!.vipDaysRemaining} يوم'
+                                                        : (s.en
+                                                            ? 'VIP Membership · Priority Studio Engine'
+                                                            : 'عضوية نقاء برو VIP · أولوية فائقة للمعالجة'))
+                                                    : s.tagline,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                  color: NaqaaColors.textMutedDark,
+                                                ),
                                               ),
                                             ),
-                                          ),
-                                        ],
-                                      ),
+                                          ],
+                                        ),
                                     ],
                                   ),
                                 ),
@@ -223,21 +226,32 @@ class HomeScreen extends StatelessWidget {
                             Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
                               children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 10, vertical: 4),
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(20),
-                                    color: NaqaaColors.emerald.withValues(alpha: 0.14),
-                                  ),
-                                  child: Text(
-                                    state.dailyLimit != null
-                                        ? 'المتبقي اليوم: ${(state.dailyLimit! - state.usedToday).clamp(0, 999)} / ${state.dailyLimit}'
-                                        : (s.en ? 'Unlimited Quota' : 'حصة غير محدودة'),
-                                    style: const TextStyle(
-                                      color: NaqaaColors.emeraldBright,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
+                                GestureDetector(
+                                  onTap: state.remoteConfig.monetizationEnabled && user?.isPro != true
+                                      ? () => showProPaywallSheet(context, state)
+                                      : null,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 10, vertical: 4),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(20),
+                                      color: user?.isPro == true
+                                          ? NaqaaColors.gold.withValues(alpha: 0.16)
+                                          : NaqaaColors.emerald.withValues(alpha: 0.14),
+                                    ),
+                                    child: Text(
+                                      user?.isPro == true
+                                          ? 'نقاء برو VIP ★ بلا حدود'
+                                          : (state.dailyLimit != null
+                                              ? 'المتبقي اليوم: ${(state.dailyLimit! - state.usedToday).clamp(0, 999)} / ${state.dailyLimit}${state.remoteConfig.monetizationEnabled ? ' · ترقية ↗' : ''}'
+                                              : (s.en ? 'Unlimited Quota' : 'حصة غير محدودة')),
+                                      style: TextStyle(
+                                        color: user?.isPro == true
+                                            ? NaqaaColors.gold
+                                            : NaqaaColors.emeraldBright,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                      ),
                                     ),
                                   ),
                                 ),

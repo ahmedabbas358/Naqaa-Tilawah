@@ -277,4 +277,51 @@ void main() {
     expect(find.text('تفعيل مفتاح الترخيص'), findsOneWidget);
     expect(find.text('29 \$ / سنة'), findsOneWidget);
   });
+
+  test('saveJobOffline enforces freeOfflineLimit for non-Pro users when monetization is enabled', () async {
+    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
+    final state = NaqaaAppState();
+    await state.init(skipRemoteFetch: true);
+    state.updateRemoteConfig(
+      const RemoteAppConfig(
+        monetizationEnabled: true,
+        freeOfflineLimit: 1,
+      ),
+    );
+    state.user = const UserProfile(userId: 'u_free', displayName: 'قارئ', role: 'device');
+    state.cachedJobIds = {'job_existing_1'};
+
+    const secondJob = JobRecord(
+      jobId: 'job_second_2',
+      title: 'العشاء',
+      mode: 'clean',
+      sourceType: 'file',
+      status: 'completed',
+      progress: 100,
+      stage: 'completed',
+      stageMsg: 'ok',
+      durationSec: 12,
+      rakahsDetected: 0,
+      surahs: [],
+      purityScore: 95,
+      analysis: AnalysisReport(),
+      outputFiles: [
+        OutputAudioFile(
+          filename: 'isha.mp3',
+          sizeBytes: 10240,
+          durationSec: 12,
+          blobUrl: '',
+          streamPath: '/api/v1/files/s/sig/job_second_2/isha.mp3',
+        ),
+      ],
+      feedback: '',
+      errorMsg: '',
+      createdAt: 0,
+    );
+
+    expect(
+      () => state.saveJobOffline(secondJob),
+      throwsA(isA<OfflineQuotaExceededException>()),
+    );
+  });
 }

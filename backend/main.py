@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import html
+import json
 import os
 import shutil
 import sys
@@ -44,7 +45,14 @@ for _p in (ROOT_DIR, BACKEND_DIR, SRC_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from auth import create_access_token, decode_access_token, hash_password, verify_password
+from auth import (
+    create_access_token,
+    create_file_signature,
+    decode_access_token,
+    hash_password,
+    verify_file_signature,
+    verify_password,
+)
 from config import DOWNLOADS_DIR
 from emailer import get_email_delivery_status, send_verification_email, validate_real_email
 from ml_benchmark import run_ml_benchmark
@@ -99,7 +107,7 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-    if request.url.path.startswith(("/api/v1/auth/", "/api/v1/admin/")):
+    if request.url.path.startswith(("/api/v1/auth/", "/api/v1/admin/", "/api/v1/billing/", "/api/v1/webhooks/")):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -219,6 +227,48 @@ def _enforce_job_gates(
                 _rate_map[user["user_id"]] = now
 
 
+def _decorate_job_urls(job: Optional[dict]) -> Optional[dict]:
+    """Attach time-bound HMAC signatures to each job audio stream path."""
+    if not job:
+        return job
+    jid = job.get("job_id", "")
+    outs = job.get("output_files") or []
+    for item in outs:
+        fname = item.get("filename") or ""
+        if jid and fname:
+            sig = create_file_signature(jid, fname)
+            item["stream_path"] = f"/api/v1/files/s/{sig}/{jid}/{quote(fname, safe='')}"
+    return job
+
+
+def _purge_expired_free_cloud_jobs(limit: int = 100) -> int:
+    """Clean expired cloud/disk audio outputs of free-tier jobs older than free_retention_days."""
+    cfg = app_store.get_all_config()
+    days = int(cfg.get("free_retention_days", 0) or 0)
+    if days <= 0:
+        return 0
+    expired = app_store.list_expired_free_jobs(days, limit=limit)
+    purged = 0
+    for j in expired:
+        try:
+            delete_job_files(j["job_id"], j.get("output_files", []))
+            app_store.mark_job_cloud_expired(j["job_id"])
+            purged += 1
+        except Exception:
+            pass
+    return purged
+
+
+def _maybe_auto_purge_cloud_files():
+    try:
+        last_ts = float(app_store.get_system_kv("last_cloud_purge_at", 0) or 0)
+        if time.time() - last_ts >= 21600:
+            app_store.set_system_kv("last_cloud_purge_at", time.time())
+            _purge_expired_free_cloud_jobs(limit=40)
+    except Exception:
+        pass
+
+
 def _commit_rate_hit(user: dict):
     if user.get("role") != "admin":
         with _rate_lock:
@@ -286,6 +336,14 @@ class AdminCreateAdminIn(BaseModel):
 
 class RedeemLicenseIn(BaseModel):
     license_key: str = Field(min_length=6, max_length=64)
+
+
+class VerifyIapIn(BaseModel):
+    platform: str = Field(pattern="^(android|ios)$")
+    product_id: str = Field(min_length=2, max_length=120)
+    receipt_data: str = ""
+    purchase_token: str = ""
+    transaction_id: str = ""
 
 
 class CreateLicenseIn(BaseModel):
@@ -649,14 +707,130 @@ def get_me(user: dict = Depends(get_current_user)):
 
 
 @app.post("/api/v1/billing/redeem-license")
-def redeem_license_key(body: RedeemLicenseIn, user: dict = Depends(get_active_user)):
+def redeem_license_key(body: RedeemLicenseIn, request: Request, user: dict = Depends(get_active_user)):
+    rl_key = f"{user['user_id']}:{_client_ip(request)}"
+    allowed, retry_s = app_store.check_auth_rate_limit("license_redeem", rl_key, max_attempts=6, window_sec=900)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"محاولات متكررة لإدخال رموز الترخيص. يرجى الانتظار {retry_s} ثانية.",
+        )
     updated, err = app_store.redeem_license_key(body.license_key, user["user_id"])
     if not updated:
+        app_store.record_auth_failure("license_redeem", rl_key)
         raise HTTPException(status_code=400, detail=err or "تعذر تفعيل رمز الترخيص.")
+    app_store.clear_auth_failures("license_redeem", rl_key)
     return {
         "ok": True,
         "user": updated,
         "message": "تم تفعيل باقة نقاء برو (VIP) بنجاح!",
+    }
+
+
+@app.post("/api/v1/billing/verify-iap")
+def verify_store_iap(body: VerifyIapIn, user: dict = Depends(get_active_user)):
+    """Verify Google Play / Apple App Store receipt server-side with replay protection."""
+    tx_id = (body.transaction_id or "").strip()[:120]
+    if tx_id:
+        existing_tx = app_store.get_system_kv(f"iap_tx:{body.platform}:{tx_id}")
+        if isinstance(existing_tx, dict) and existing_tx.get("user_id") != user["user_id"]:
+            raise HTTPException(status_code=409, detail="هذا الإيصال مستخدم بالفعل على جهاز آخر.")
+
+    dur_days = 0 if "lifetime" in body.product_id.lower() else (365 if "year" in body.product_id.lower() else 30)
+
+    if body.platform == "ios":
+        apple_secret = os.getenv("APPLE_SHARED_SECRET", "").strip()
+        if not apple_secret:
+            raise HTTPException(
+                status_code=501,
+                detail="التحقق المباشر من متجر Apple غير مفعّل بعد؛ أضف APPLE_SHARED_SECRET أو استخدم رمز ترخيص NQ-PRO.",
+            )
+        if not body.receipt_data.strip():
+            raise HTTPException(status_code=400, detail="بيانات الإيصال مفقودة.")
+        for endpoint in ("https://buy.itunes.apple.com/verifyReceipt", "https://sandbox.itunes.apple.com/verifyReceipt"):
+            resp = requests.post(
+                endpoint,
+                json={"receipt-data": body.receipt_data.strip(), "password": apple_secret, "exclude-old-transactions": True},
+                timeout=12,
+            )
+            data = resp.json() if resp.ok else {}
+            status = int(data.get("status", -1))
+            if status == 21007:
+                continue
+            if status != 0:
+                raise HTTPException(status_code=402, detail=f"تعذر التحقق من إيصال App Store (رمز {status}).")
+            if tx_id:
+                app_store.set_system_kv(f"iap_tx:{body.platform}:{tx_id}", {"user_id": user["user_id"], "at": time.time()})
+            updated = app_store.grant_vip_subscription(user["user_id"], duration_days=dur_days)
+            return {"ok": True, "user": updated, "message": "تم التحقق من الشراء وتفعيل باقة نقاء برو ✓"}
+        raise HTTPException(status_code=402, detail="فشل التحقق من إيصال App Store.")
+
+    raise HTTPException(
+        status_code=501,
+        detail="التحقق التلقائي من فواتير Google Play يتطلب ربط GOOGLE_PLAY_SERVICE_ACCOUNT_JSON؛ يمكنك التفعيل عبر رمز ترخيص NQ-PRO.",
+    )
+
+
+@app.post("/api/v1/webhooks/payment")
+async def billing_payment_webhook(
+    request: Request,
+    x_signature: Optional[str] = Header(default=None),
+):
+    """Cryptographically verified HMAC-SHA256 webhook for LemonSqueezy / Paddle / Paymob automation."""
+    secret = os.getenv("BILLING_WEBHOOK_SECRET", "").strip()
+    if not secret:
+        raise HTTPException(status_code=503, detail="BILLING_WEBHOOK_SECRET غير مضبوط في الخادم.")
+
+    raw_body = await request.body()
+    expected_hex = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    provided = (x_signature or "").strip().lower().removeprefix("sha256=")
+    if not provided or not hmac.compare_digest(provided, expected_hex.lower()):
+        raise HTTPException(status_code=401, detail="توقيع إشعار الدفع غير صالح.")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="صيغة JSON غير صالحة.")
+
+    meta_custom = (payload.get("meta") or {}).get("custom_data") or payload.get("custom_data") or {}
+    attrs = (payload.get("data") or {}).get("attributes") or payload
+    order_id = str(payload.get("order_id") or (payload.get("data") or {}).get("id") or attrs.get("identifier") or "").strip()
+    if not order_id:
+        raise HTTPException(status_code=400, detail="معرّف الطلب order_id مفقود.")
+
+    existing = app_store.get_system_kv(f"billing_order:{order_id}")
+    if isinstance(existing, dict) and existing.get("processed"):
+        return {"ok": True, "idempotent": True, "license": existing.get("license"), "order_id": order_id}
+
+    plan = str(meta_custom.get("plan") or attrs.get("variant_name") or "yearly").lower()
+    dur_days = 0 if ("lifetime" in plan or "permanent" in plan) else (30 if "month" in plan else 365)
+    max_devices = int(meta_custom.get("max_devices") or (5 if "mosque" in plan or "b2b" in plan else 3))
+
+    lic = app_store.create_license_key(
+        plan_name=plan[:32] or "pro",
+        duration_days=dur_days,
+        max_devices=max(1, min(100, max_devices)),
+        note=f"Webhook Order #{order_id[:40]}",
+    )
+    upgraded_user = None
+    target_uid = str(meta_custom.get("user_id") or "").strip()
+    target_did = str(meta_custom.get("device_id") or "").strip()
+    if not target_uid and target_did:
+        u_by_dev = app_store.get_user_by_device_id(target_did)
+        if u_by_dev:
+            target_uid = u_by_dev["user_id"]
+    if target_uid:
+        upgraded_user, _ = app_store.redeem_license_key(lic["key_code"], target_uid)
+
+    app_store.set_system_kv(
+        f"billing_order:{order_id}",
+        {"processed": True, "license": lic["key_code"], "user_id": target_uid, "at": time.time()},
+    )
+    return {
+        "ok": True,
+        "order_id": order_id,
+        "license": lic["key_code"],
+        "upgraded_user_id": upgraded_user["user_id"] if upgraded_user else None,
     }
 
 
@@ -838,6 +1012,8 @@ def complete_chunked_upload(
     meta = app_store.get_system_kv(f"upload:{safe_uid}")
     if not meta or meta.get("user_id") != user["user_id"]:
         raise HTTPException(status_code=404, detail="جلسة الرفع غير موجودة.")
+    if meta.get("completed"):
+        raise HTTPException(status_code=409, detail="تم إتمام جلسة الرفع هذه مسبقاً.")
 
     clean_src = meta.get("source_type") if meta.get("source_type") in ("file", "youtube_local", "url_local") else "file"
     _enforce_job_gates(
@@ -846,6 +1022,9 @@ def complete_chunked_upload(
         commit_rate=True,
         requested_quality=(meta.get("settings") or {}).get("quality"),
     )
+    meta["completed"] = True
+    app_store.set_system_kv(f"upload:{safe_uid}", meta)
+    _maybe_auto_purge_cloud_files()
     raw_name = meta.get("filename", "audio.mp3")
     ext = os.path.splitext(raw_name)[1].lower() or ".mp3"
     job_id = uuid.uuid4().hex[:10]
@@ -943,7 +1122,7 @@ def create_url_job(
 
 @app.get("/api/v1/jobs")
 def list_my_jobs(status: str = "all", limit: int = 40, user: dict = Depends(get_active_user)):
-    jobs = app_store.list_jobs(user_id=user["user_id"], status=status, limit=min(100, limit))
+    jobs = [_decorate_job_urls(j) for j in app_store.list_jobs(user_id=user["user_id"], status=status, limit=min(100, limit))]
     return {"jobs": jobs}
 
 
@@ -952,7 +1131,7 @@ def get_my_job(job_id: str, user: dict = Depends(get_active_user)):
     job = app_store.get_job(job_id)
     if not job or (job["user_id"] != user["user_id"] and user.get("role") != "admin"):
         raise HTTPException(status_code=404, detail="المهمة غير موجودة.")
-    return {"job": job}
+    return {"job": _decorate_job_urls(job)}
 
 
 @app.post("/api/v1/jobs/{job_id}/cancel")
@@ -991,9 +1170,7 @@ def get_my_analytics(user: dict = Depends(get_active_user)):
     return {"analytics": app_store.get_user_analytics(user["user_id"])}
 
 
-@app.get("/api/v1/files/{job_id}/{filename}")
-def stream_output_file(job_id: str, filename: str, request: Request, download: bool = False):
-    """Serve processed audio with Range support or redirect to Vercel Blob CDN."""
+def _serve_verified_job_file(job_id: str, filename: str, request: Request, download: bool = False):
     job = app_store.get_job(job_id)
     if job:
         for item in job.get("output_files", []):
@@ -1051,6 +1228,38 @@ def stream_output_file(job_id: str, filename: str, request: Request, download: b
         media_type="audio/mpeg",
         headers={"Accept-Ranges": "bytes", "Content-Disposition": disposition},
     )
+
+
+@app.get("/api/v1/files/s/{sig}/{job_id}/{filename}")
+def stream_signed_output_file(sig: str, job_id: str, filename: str, request: Request, download: bool = False):
+    """Serve processed audio via time-bound HMAC signed URL."""
+    if not verify_file_signature(job_id, filename, sig):
+        raise HTTPException(status_code=403, detail="رابط الصوت منتهي الصلاحية أو غير صالح.")
+    return _serve_verified_job_file(job_id, filename, request, download=download)
+
+
+@app.get("/api/v1/files/{job_id}/{filename}")
+def stream_output_file(
+    job_id: str,
+    filename: str,
+    request: Request,
+    download: bool = False,
+    sig: Optional[str] = None,
+    authorization: Optional[str] = Header(default=None),
+):
+    """Serve processed audio only to verified job owner, admin, or valid HMAC signature."""
+    authorized = bool(sig and verify_file_signature(job_id, filename, sig))
+    if not authorized:
+        payload = _extract_bearer(authorization)
+        if not payload:
+            raise HTTPException(status_code=401, detail="يلزم تفويض صالح أو توقيع وقتي للوصول إلى الملف.")
+        req_user = app_store.get_user(payload["sub"])
+        job = app_store.get_job(job_id)
+        if not req_user or req_user.get("is_banned"):
+            raise HTTPException(status_code=403, detail="غير مصرح بالوصول.")
+        if req_user.get("role") != "admin" and (not job or job.get("user_id") != req_user["user_id"]):
+            raise HTTPException(status_code=403, detail="لا تملك صلاحية الوصول إلى هذا الملف.")
+    return _serve_verified_job_file(job_id, filename, request, download=download)
 
 
 # ═══════════════════════════════════════
@@ -1258,7 +1467,14 @@ def admin_delete_license(key_code: str, _admin: dict = Depends(require_admin)):
 
 @app.get("/api/v1/admin/jobs")
 def admin_list_jobs(status: str = "all", limit: int = 50, _admin: dict = Depends(require_admin)):
-    return {"jobs": app_store.list_jobs(user_id=None, status=status, limit=min(100, limit))}
+    return {"jobs": [_decorate_job_urls(j) for j in app_store.list_jobs(user_id=None, status=status, limit=min(100, limit))]}
+
+
+@app.post("/api/v1/admin/storage/purge-expired")
+def admin_purge_expired_storage(_admin: dict = Depends(require_admin)):
+    """Delete expired cloud/disk files of free-tier jobs older than free_retention_days."""
+    purged = _purge_expired_free_cloud_jobs(limit=250)
+    return {"ok": True, "purged_jobs": purged}
 
 
 @app.delete("/api/v1/admin/jobs/{job_id}")

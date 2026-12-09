@@ -17,6 +17,8 @@ class RemoteAppConfig {
   final int rateLimitSec;
   final int defaultDailyQuota;
   final int freeDailyQuota;
+  final int freeOfflineLimit;
+  final int freeRetentionDays;
   final bool monetizationEnabled;
   final String proPriceMonthlyLabel;
   final String proPriceYearlyLabel;
@@ -44,6 +46,8 @@ class RemoteAppConfig {
     this.rateLimitSec = 10,
     this.defaultDailyQuota = 50,
     this.freeDailyQuota = 5,
+    this.freeOfflineLimit = 5,
+    this.freeRetentionDays = 7,
     this.monetizationEnabled = false,
     this.proPriceMonthlyLabel = r'$2.99 / شهر',
     this.proPriceYearlyLabel = r'$19.99 / سنة',
@@ -96,6 +100,8 @@ class RemoteAppConfig {
       rateLimitSec: (cfg['rate_limit_sec'] as num?)?.toInt() ?? 10,
       defaultDailyQuota: (cfg['default_daily_quota'] as num?)?.toInt() ?? 50,
       freeDailyQuota: (cfg['free_daily_quota'] as num?)?.toInt() ?? 5,
+      freeOfflineLimit: (cfg['free_offline_limit'] as num?)?.toInt() ?? 5,
+      freeRetentionDays: (cfg['free_retention_days'] as num?)?.toInt() ?? 7,
       monetizationEnabled: cfg['monetization_enabled'] == true,
       proPriceMonthlyLabel: (cfg['pro_price_monthly_label'] ?? r'$2.99 / شهر').toString(),
       proPriceYearlyLabel: (cfg['pro_price_yearly_label'] ?? r'$19.99 / سنة').toString(),
@@ -191,6 +197,13 @@ class UserProfile {
       return vipExpiresAt! * 1000 > DateTime.now().millisecondsSinceEpoch;
     }
     return false;
+  }
+
+  int? get vipDaysRemaining {
+    if (!isPro || role == 'admin' || vipExpiresAt == null) return null;
+    final ms = (vipExpiresAt! * 1000).round() - DateTime.now().millisecondsSinceEpoch;
+    if (ms <= 0) return 0;
+    return (ms / 86400000).ceil();
   }
 
   factory UserProfile.fromJson(Map<String, dynamic> json) {

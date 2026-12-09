@@ -42,6 +42,9 @@ export interface RemoteConfig {
   rate_limit_sec: number;
   default_daily_quota: number;
   free_daily_quota?: number;
+  free_offline_limit?: number;
+  free_retention_days?: number;
+  pro_retention_days?: number;
   monetization_enabled?: boolean;
   pro_price_monthly_label?: string;
   pro_price_yearly_label?: string;
@@ -116,6 +119,8 @@ export interface OverviewStats {
   users_banned: number;
   users_app?: number;
   users_telegram?: number;
+  licenses_active?: number;
+  licenses_redeemptions?: number;
   jobs_total: number;
   jobs_completed: number;
   jobs_failed: number;
@@ -335,5 +340,10 @@ export const adminApi = {
     req<{ ok: boolean }>(`/api/v1/admin/telegram/dm/${encodeURIComponent(userId)}`, {
       method: "POST",
       body: JSON.stringify({ message }),
+    }),
+
+  purgeExpiredStorage: () =>
+    req<{ ok: boolean; purged_jobs: number }>("/api/v1/admin/storage/purge-expired", {
+      method: "POST",
     }),
 };

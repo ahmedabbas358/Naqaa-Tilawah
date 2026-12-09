@@ -4,6 +4,7 @@ import '../core/app_state.dart';
 import '../core/models.dart';
 import '../core/theme.dart';
 import '../widgets/cinematic_effects.dart';
+import '../widgets/pro_paywall_sheet.dart';
 import '../widgets/waveform_view.dart';
 
 class ResultsScreen extends StatefulWidget {
@@ -343,7 +344,13 @@ class _ResultsScreenState extends State<ResultsScreen> {
                                         if (cached) {
                                           await widget.state.removeJobOffline(job.jobId);
                                         } else {
-                                          await widget.state.saveJobOffline(job);
+                                          try {
+                                            await widget.state.saveJobOffline(job);
+                                          } on OfflineQuotaExceededException {
+                                            if (context.mounted) {
+                                              showProPaywallSheet(context, widget.state);
+                                            }
+                                          }
                                         }
                                       },
                                 icon: prog != null

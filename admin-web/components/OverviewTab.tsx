@@ -28,7 +28,7 @@ export default function OverviewTab({
     {
       label: "إجمالي المستخدمين",
       value: overview.users_total,
-      sub: `تطبيق: ${overview.users_app ?? overview.users_total} · تيليجرام: ${overview.users_telegram ?? 0} · VIP: ${overview.users_vip}`,
+      sub: `تطبيق: ${overview.users_app ?? overview.users_total} · تيليجرام: ${overview.users_telegram ?? 0} · VIP: ${overview.users_vip} (تراخيص: ${overview.licenses_redeemptions ?? 0})`,
       icon: Users,
       accent: "from-[#1db983] to-[#0f7751]",
     },
