@@ -3,7 +3,7 @@ export interface AdminUser {
   email: string | null;
   email_verified?: boolean;
   display_name: string;
-  role: "guest" | "user" | "vip" | "admin";
+  role: "device" | "guest" | "user" | "vip" | "admin";
   is_banned: boolean;
   ban_reason: string;
   custom_rate_sec: number | null;
@@ -37,6 +37,7 @@ export interface RemoteConfig {
   rate_limit_sec: number;
   default_daily_quota: number;
   guest_enabled: boolean;
+  user_accounts_enabled?: boolean;
   email_verification_required?: boolean;
 }
 
@@ -132,6 +133,15 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
     data = {};
   }
   if (!res.ok) {
+    if (
+      res.status === 401 &&
+      typeof window !== "undefined" &&
+      !path.includes("/auth/login") &&
+      !path.includes("/auth/admin-setup")
+    ) {
+      setStoredToken("");
+      window.dispatchEvent(new CustomEvent("naqaa-admin-unauthorized"));
+    }
     const msg = typeof data.detail === "string" ? data.detail : `خطأ (${res.status})`;
     throw new Error(msg);
   }
@@ -142,6 +152,7 @@ export const adminApi = {
   getAppInitStatus: () =>
     req<{
       admin_initialized: boolean;
+      accounts_enabled?: boolean;
       config: RemoteConfig;
       email_verification?: { required: boolean; delivery_configured: boolean; provider: string };
     }>("/api/v1/app-config"),
@@ -224,6 +235,12 @@ export const adminApi = {
     req<{ user: AdminUser }>(`/api/v1/admin/users/${userId}`, {
       method: "PATCH",
       body: JSON.stringify(updates),
+    }),
+
+  createAdmin: (body: { display_name: string; email: string; password: string }) =>
+    req<{ user: AdminUser }>("/api/v1/admin/users/admin", {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
 
   listJobs: (status = "all") =>

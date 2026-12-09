@@ -76,90 +76,27 @@ class NaqaaApiClient {
     return (config: RemoteAppConfig.fromPayload(data), announcements: anns);
   }
 
-  Future<String> sendEmailCode({
-    required String email,
-    String purpose = 'register',
-    String displayName = '',
+  Future<({String token, UserProfile user, String deviceSecret})> authenticateDevice({
+    required String deviceId,
+    String deviceSecret = '',
+    String displayName = 'قارئ',
   }) async {
     final res = await _client
         .post(
-          Uri.parse('$cleanBase/api/v1/auth/email/send-code'),
+          Uri.parse('$cleanBase/api/v1/auth/device'),
           headers: _headers(),
           body: jsonEncode({
-            'email': email,
-            'purpose': purpose,
+            'device_id': deviceId,
+            'device_secret': deviceSecret,
             'display_name': displayName,
           }),
         )
         .timeout(_timeout);
     final data = await _handle(res);
-    return (data['message'] ?? 'تم إرسال رمز التحقق إلى بريدك الإلكتروني.').toString();
-  }
-
-  Future<UserProfile> verifyCurrentEmail(String code) async {
-    final res = await _client
-        .post(
-          Uri.parse('$cleanBase/api/v1/auth/email/verify'),
-          headers: _headers(),
-          body: jsonEncode({'verification_code': code}),
-        )
-        .timeout(_timeout);
-    final data = await _handle(res);
-    return UserProfile.fromJson(data['user'] as Map<String, dynamic>);
-  }
-
-  Future<({String token, UserProfile user})> login(String email, String password) async {
-    final res = await _client
-        .post(
-          Uri.parse('$cleanBase/api/v1/auth/login'),
-          headers: _headers(),
-          body: jsonEncode({'email': email, 'password': password}),
-        )
-        .timeout(_timeout);
-    final data = await _handle(res);
     return (
       token: data['access_token'].toString(),
       user: UserProfile.fromJson(data['user'] as Map<String, dynamic>),
-    );
-  }
-
-  Future<({String token, UserProfile user})> register(
-    String displayName,
-    String email,
-    String password, {
-    String verificationCode = '',
-  }) async {
-    final res = await _client
-        .post(
-          Uri.parse('$cleanBase/api/v1/auth/register'),
-          headers: _headers(),
-          body: jsonEncode({
-            'display_name': displayName,
-            'email': email,
-            'password': password,
-            'verification_code': verificationCode,
-          }),
-        )
-        .timeout(_timeout);
-    final data = await _handle(res);
-    return (
-      token: data['access_token'].toString(),
-      user: UserProfile.fromJson(data['user'] as Map<String, dynamic>),
-    );
-  }
-
-  Future<({String token, UserProfile user})> guestLogin({String displayName = 'زائر كريم'}) async {
-    final res = await _client
-        .post(
-          Uri.parse('$cleanBase/api/v1/auth/guest'),
-          headers: _headers(),
-          body: jsonEncode({'display_name': displayName}),
-        )
-        .timeout(_timeout);
-    final data = await _handle(res);
-    return (
-      token: data['access_token'].toString(),
-      user: UserProfile.fromJson(data['user'] as Map<String, dynamic>),
+      deviceSecret: (data['device_secret'] ?? '').toString(),
     );
   }
 
@@ -202,6 +139,8 @@ class NaqaaApiClient {
     required String filename,
     required String mode,
     String title = '',
+    String sourceType = 'file',
+    String sourceUrl = '',
     bool removeFatiha = true,
     String quality = 'medium',
     String sensitivity = 'normal',
@@ -214,6 +153,8 @@ class NaqaaApiClient {
         filename: filename,
         mode: mode,
         title: title,
+        sourceType: sourceType,
+        sourceUrl: sourceUrl,
         removeFatiha: removeFatiha,
         quality: quality,
         sensitivity: sensitivity,
@@ -225,6 +166,8 @@ class NaqaaApiClient {
     if (token.isNotEmpty) req.headers['Authorization'] = 'Bearer $token';
     req.fields['mode'] = mode;
     req.fields['title'] = title;
+    req.fields['source_type'] = sourceType;
+    req.fields['source_url'] = sourceUrl;
     req.fields['remove_fatiha'] = removeFatiha.toString();
     req.fields['quality'] = quality;
     req.fields['sensitivity'] = sensitivity;
@@ -238,6 +181,8 @@ class NaqaaApiClient {
         filename: filename,
         mode: mode,
         title: title,
+        sourceType: sourceType,
+        sourceUrl: sourceUrl,
         removeFatiha: removeFatiha,
         quality: quality,
         sensitivity: sensitivity,
@@ -255,6 +200,8 @@ class NaqaaApiClient {
     required String filename,
     required String mode,
     String title = '',
+    String sourceType = 'file',
+    String sourceUrl = '',
     bool removeFatiha = true,
     String quality = 'medium',
     String sensitivity = 'normal',
@@ -273,6 +220,8 @@ class NaqaaApiClient {
             'total_chunks': totalChunks,
             'mode': mode,
             'title': title,
+            'source_type': sourceType,
+            'source_url': sourceUrl,
             'remove_fatiha': removeFatiha,
             'quality': quality,
             'sensitivity': sensitivity,

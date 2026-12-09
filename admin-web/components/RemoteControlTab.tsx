@@ -262,8 +262,8 @@ export default function RemoteControlTab({
             { key: "allow_youtube", label: "استيراد يوتيوب والروابط" },
             { key: "ml_enabled", label: "محرك التعلم الآلي ML" },
             { key: "allow_ai", label: "التسمية الذكية AI" },
-            { key: "guest_enabled", label: "السماح بدخول الزوار" },
-            { key: "email_verification_required", label: "التحقق الحقيقي للبريد (OTP)" },
+            { key: "user_accounts_enabled", label: "تفعيل حسابات المستخدمين (اختياري)" },
+            { key: "email_verification_required", label: "التحقق بالبريد لإعداد الإدارة (OTP)" },
           ].map((item) => (
             <label
               key={item.key}

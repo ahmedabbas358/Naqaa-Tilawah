@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 import 'dart:typed_data';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
@@ -11,13 +12,17 @@ import 'models.dart';
 class NaqaaAppState extends ChangeNotifier {
   static const String appVersion = String.fromEnvironment(
     'NAQAA_APP_VERSION',
-    defaultValue: '1.1.0',
+    defaultValue: '1.2.0',
   );
   static const String defaultApiBase = String.fromEnvironment(
     'NAQAA_API_BASE',
     defaultValue: 'http://127.0.0.1:8000',
   );
   static const String _kToken = 'naqaa_jwt_v1';
+  static const String _kDeviceId = 'naqaa_device_id_v1';
+  static const String _kDeviceSecret = 'naqaa_device_secret_v1';
+  static const String _kQuality = 'naqaa_quality_v1';
+  static const String _kRemoveFatiha = 'naqaa_remove_fatiha_v1';
   static const String _kServer = 'naqaa_server_v1';
   static const String _kOnboarded = 'naqaa_onboarded_v1';
   static const String _kDark = 'naqaa_dark_v1';
@@ -38,6 +43,9 @@ class NaqaaAppState extends ChangeNotifier {
   RemoteAppConfig remoteConfig = const RemoteAppConfig();
   List<AppAnnouncement> announcements = const [];
   UserProfile? user;
+  UserSettings localSettings = const UserSettings();
+  String _deviceId = '';
+  String _deviceSecret = '';
   int usedToday = 0;
   int? dailyLimit;
   List<JobRecord> jobs = const [];
@@ -84,6 +92,15 @@ class NaqaaAppState extends ChangeNotifier {
     });
   }
 
+  static String _generateDeviceId() {
+    final rng = Random.secure();
+    final bytes = List<int>.generate(12, (_) => rng.nextInt(256));
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    return 'dev_$hex';
+  }
+
+  UserSettings get effectiveSettings => user?.settings ?? localSettings;
+
   Future<void> init({bool skipRemoteFetch = false}) async {
     final prefs = await SharedPreferences.getInstance();
     seenOnboarding = prefs.getBool(_kOnboarded) ?? false;
@@ -91,6 +108,16 @@ class NaqaaAppState extends ChangeNotifier {
     languageCode = prefs.getString(_kLang) ?? 'ar';
     notificationsEnabled = prefs.getBool(_kNotif) ?? true;
     favoriteJobIds = (prefs.getStringList(_kFavs) ?? const []).toSet();
+    localSettings = UserSettings(
+      quality: prefs.getString(_kQuality) ?? 'medium',
+      removeFatiha: prefs.getBool(_kRemoveFatiha) ?? true,
+    );
+    _deviceId = prefs.getString(_kDeviceId) ?? '';
+    if (_deviceId.isEmpty) {
+      _deviceId = _generateDeviceId();
+      await prefs.setString(_kDeviceId, _deviceId);
+    }
+    _deviceSecret = prefs.getString(_kDeviceSecret) ?? '';
     final savedUrl = prefs.getString(_kServer);
     if (savedUrl != null && savedUrl.isNotEmpty) {
       api.baseUrl = savedUrl;
@@ -164,9 +191,7 @@ class NaqaaAppState extends ChangeNotifier {
       final remote = await api.fetchAppConfig(appVersion: appVersion);
       remoteConfig = remote.config;
       announcements = remote.announcements;
-    } catch (_) {
-      // Offline / server unreachable will still let user update server URL if unauthenticated
-    }
+    } catch (_) {}
 
     if (api.token.isNotEmpty) {
       try {
@@ -177,72 +202,62 @@ class NaqaaAppState extends ChangeNotifier {
         await refreshJobsAndAnalytics();
       } on ApiException catch (e) {
         if (e.statusCode == 401) {
-          await logout();
+          api.token = '';
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.remove(_kToken);
         }
+      } catch (_) {}
+    }
+
+    if (api.token.isEmpty) {
+      try {
+        await ensureDeviceSession();
       } catch (_) {}
     }
     notifyListeners();
   }
 
-  Future<void> _saveAuth(String tok, UserProfile profile) async {
+  Future<void> ensureDeviceSession() async {
+    if (_deviceId.isEmpty) {
+      _deviceId = _generateDeviceId();
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kDeviceId, _deviceId);
+
+    try {
+      final res = await api.authenticateDevice(
+        deviceId: _deviceId,
+        deviceSecret: _deviceSecret,
+        displayName: 'قارئ',
+      );
+      await _saveDeviceAuth(res.token, res.user, res.deviceSecret);
+    } on ApiException catch (e) {
+      if (e.statusCode == 403) {
+        _deviceId = _generateDeviceId();
+        _deviceSecret = '';
+        await prefs.setString(_kDeviceId, _deviceId);
+        await prefs.remove(_kDeviceSecret);
+        final res = await api.authenticateDevice(
+          deviceId: _deviceId,
+          displayName: 'قارئ',
+        );
+        await _saveDeviceAuth(res.token, res.user, res.deviceSecret);
+      } else {
+        rethrow;
+      }
+    }
+  }
+
+  Future<void> _saveDeviceAuth(String tok, UserProfile profile, String issuedSecret) async {
     api.token = tok;
     user = profile;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kToken, tok);
-    await syncRemoteAndSession();
-  }
-
-  Future<void> login(String email, String password) async {
-    final res = await api.login(email, password);
-    await _saveAuth(res.token, res.user);
-  }
-
-  Future<String> sendEmailVerificationCode({
-    required String email,
-    String purpose = 'register',
-    String displayName = '',
-  }) {
-    return api.sendEmailCode(
-      email: email,
-      purpose: purpose,
-      displayName: displayName,
-    );
-  }
-
-  Future<void> verifyCurrentEmail(String code) async {
-    user = await api.verifyCurrentEmail(code);
-    notifyListeners();
-  }
-
-  Future<void> register(
-    String name,
-    String email,
-    String password, {
-    String verificationCode = '',
-  }) async {
-    final res = await api.register(
-      name,
-      email,
-      password,
-      verificationCode: verificationCode,
-    );
-    await _saveAuth(res.token, res.user);
-  }
-
-  Future<void> loginAsGuest() async {
-    final res = await api.guestLogin();
-    await _saveAuth(res.token, res.user);
-  }
-
-  Future<void> logout() async {
-    _pollTimer?.cancel();
-    api.token = '';
-    user = null;
-    jobs = const [];
-    activeJob = null;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_kToken);
-    notifyListeners();
+    if (issuedSecret.isNotEmpty) {
+      _deviceSecret = issuedSecret;
+      await prefs.setString(_kDeviceSecret, issuedSecret);
+    }
+    await refreshJobsAndAnalytics();
   }
 
   Future<void> refreshJobsAndAnalytics() async {
@@ -255,9 +270,19 @@ class NaqaaAppState extends ChangeNotifier {
   }
 
   Future<void> updateUserSettings({String? quality, bool? removeFatiha}) async {
-    if (user == null) return;
-    user = await api.updateSettings(quality: quality, removeFatiha: removeFatiha);
+    final prefs = await SharedPreferences.getInstance();
+    final nextQ = quality ?? localSettings.quality;
+    final nextF = removeFatiha ?? localSettings.removeFatiha;
+    localSettings = UserSettings(quality: nextQ, removeFatiha: nextF);
+    await prefs.setString(_kQuality, nextQ);
+    await prefs.setBool(_kRemoveFatiha, nextF);
     notifyListeners();
+    if (api.token.isNotEmpty) {
+      try {
+        user = await api.updateSettings(quality: quality, removeFatiha: removeFatiha);
+        notifyListeners();
+      } catch (_) {}
+    }
   }
 
   static List<int> _verParts(String v) {
@@ -314,11 +339,16 @@ class NaqaaAppState extends ChangeNotifier {
     required String filename,
     required String mode,
     String title = '',
+    String sourceType = 'file',
+    String sourceUrl = '',
     bool removeFatiha = true,
     String quality = 'medium',
     String sensitivity = 'normal',
     void Function(double fraction)? onProgress,
   }) async {
+    if (api.token.isEmpty) {
+      await ensureDeviceSession();
+    }
     uploadProgress = 0.0;
     notifyListeners();
 
@@ -330,6 +360,8 @@ class NaqaaAppState extends ChangeNotifier {
         filename: filename,
         mode: mode,
         title: title,
+        sourceType: sourceType,
+        sourceUrl: sourceUrl,
         removeFatiha: removeFatiha,
         quality: quality,
         sensitivity: sensitivity,
@@ -353,6 +385,8 @@ class NaqaaAppState extends ChangeNotifier {
         filename: filename,
         mode: mode,
         title: title,
+        sourceType: sourceType,
+        sourceUrl: sourceUrl,
         removeFatiha: removeFatiha,
         quality: quality,
         sensitivity: sensitivity,
@@ -379,6 +413,9 @@ class NaqaaAppState extends ChangeNotifier {
     String quality = 'medium',
     String sensitivity = 'normal',
   }) async {
+    if (api.token.isEmpty) {
+      await ensureDeviceSession();
+    }
     final job = await api.submitUrlJob(
       url: url,
       mode: mode,

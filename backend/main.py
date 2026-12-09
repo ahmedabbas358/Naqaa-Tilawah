@@ -90,6 +90,29 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.url.path.startswith(("/api/v1/auth/", "/api/v1/admin/")):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _client_ip(request: Optional[Request]) -> str:
+    if request is None:
+        return "local"
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()[:64]
+    if request.client and request.client.host:
+        return request.client.host[:64]
+    return "local"
+
 _rate_lock = threading.Lock()
 _rate_map: dict = {}
 
@@ -219,6 +242,18 @@ class GuestIn(BaseModel):
     display_name: str = "زائر كريم"
 
 
+class DeviceAuthIn(BaseModel):
+    device_id: str = Field(min_length=8, max_length=64)
+    device_secret: str = ""
+    display_name: str = "قارئ"
+
+
+class AdminCreateAdminIn(BaseModel):
+    display_name: str = Field(min_length=2, max_length=60)
+    email: str = Field(min_length=4, max_length=120)
+    password: str = Field(min_length=10, max_length=128)
+
+
 class AdminSetupIn(BaseModel):
     display_name: str = Field(min_length=2, max_length=60)
     email: str = Field(min_length=4, max_length=120)
@@ -250,6 +285,8 @@ class UploadInitIn(BaseModel):
     total_chunks: int = Field(ge=1, le=500)
     mode: str = "merged"
     title: str = ""
+    source_type: str = "file"
+    source_url: str = ""
     remove_fatiha: Optional[bool] = None
     quality: Optional[str] = None
     sensitivity: Optional[str] = None
@@ -331,6 +368,7 @@ def get_app_config(app_version: str = "1.0.0"):
         "update_required": update_required,
         "announcements": announcements,
         "admin_initialized": app_store.count_admins() > 0,
+        "accounts_enabled": bool(cfg.get("user_accounts_enabled", False)),
         "email_verification": {
             "required": bool(cfg.get("email_verification_required", True)),
             "delivery_configured": bool(delivery.get("configured")),
@@ -350,8 +388,12 @@ def send_email_verification_code(body: SendEmailCodeIn):
     if not valid:
         raise HTTPException(status_code=400, detail=err)
 
-    if purpose == "register" and app_store.get_user_with_secret_by_email(clean_email):
-        raise HTTPException(status_code=409, detail="البريد الإلكتروني مستخدم بالفعل.")
+    if purpose == "register":
+        cfg = app_store.get_all_config()
+        if not cfg.get("user_accounts_enabled", False):
+            raise HTTPException(status_code=403, detail="تم إلغاء إنشاء حسابات المستخدمين؛ التطبيق يعمل مباشرة دون حساب.")
+        if app_store.get_user_with_secret_by_email(clean_email):
+            raise HTTPException(status_code=409, detail="البريد الإلكتروني مستخدم بالفعل.")
     if purpose == "admin_setup" and app_store.count_admins() > 0:
         raise HTTPException(status_code=403, detail="تم إعداد حساب الإدارة مسبقاً.")
 
@@ -399,12 +441,17 @@ def verify_current_user_email(body: VerifyEmailCodeIn, user: dict = Depends(get_
 
 
 @app.post("/api/v1/auth/admin-setup")
-def admin_first_setup(body: AdminSetupIn):
+def admin_first_setup(body: AdminSetupIn, request: Request):
     """One-time secure initialization for the first admin account when none exist."""
     if app_store.count_admins() > 0:
         raise HTTPException(status_code=403, detail="تم إعداد حساب الإدارة مسبقاً.")
+    ip = _client_ip(request)
+    allowed, retry_s = app_store.check_auth_rate_limit("admin_setup", ip, max_attempts=5, window_sec=900)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=f"تم تجاوز عدد المحاولات المسموح بها؛ حاول بعد {retry_s} ثانية.")
     env_token = os.getenv("ADMIN_SETUP_TOKEN", "").strip()
-    if env_token and body.setup_token != env_token:
+    if env_token and not hmac.compare_digest(body.setup_token.strip(), env_token):
+        app_store.record_auth_failure("admin_setup", ip)
         raise HTTPException(status_code=403, detail="رمز التهيئة الأولية غير صحيح.")
     valid, clean_email, err = validate_real_email(body.email, check_mx=True)
     if not valid:
@@ -418,9 +465,11 @@ def admin_first_setup(body: AdminSetupIn):
     if cfg.get("email_verification_required", True) and delivery.get("configured"):
         ok, otp_err = app_store.verify_email_otp(clean_email, "admin_setup", body.verification_code)
         if not ok:
+            app_store.record_auth_failure("admin_setup", ip)
             raise HTTPException(status_code=400, detail=otp_err)
         email_verified = True
 
+    app_store.clear_auth_failures("admin_setup", ip)
     user = app_store.create_user(
         display_name=body.display_name,
         email=clean_email,
@@ -434,13 +483,15 @@ def admin_first_setup(body: AdminSetupIn):
 
 @app.post("/api/v1/auth/register")
 def register(body: RegisterIn):
+    cfg = app_store.get_all_config()
+    if not cfg.get("user_accounts_enabled", False):
+        raise HTTPException(status_code=403, detail="تم إلغاء حسابات المستخدمين في التطبيق؛ التطبيق يعمل مباشرة دون تسجيل.")
     valid, clean_email, err = validate_real_email(body.email, check_mx=True)
     if not valid:
         raise HTTPException(status_code=400, detail=err)
     if app_store.get_user_with_secret_by_email(clean_email):
         raise HTTPException(status_code=409, detail="البريد الإلكتروني مستخدم بالفعل.")
 
-    cfg = app_store.get_all_config()
     need_verify = bool(cfg.get("email_verification_required", True))
     email_verified = False
     if need_verify:
@@ -448,7 +499,7 @@ def register(body: RegisterIn):
         if not delivery.get("configured"):
             raise HTTPException(
                 status_code=503,
-                detail="التسجيل يتطلب تفعيل خدمة التحقق بالبريد على الخادم أولاً (RESEND_API_KEY أو SMTP). يمكنك المتابعة كزائر أو تواصل مع الإدارة.",
+                detail="التسجيل يتطلب تفعيل خدمة التحقق بالبريد على الخادم أولاً (RESEND_API_KEY أو SMTP).",
             )
         ok, otp_err = app_store.verify_email_otp(clean_email, "register", body.verification_code)
         if not ok:
@@ -466,22 +517,59 @@ def register(body: RegisterIn):
     return {"access_token": token, "user": user}
 
 
+_DUMMY_HASH = hash_password("NaqaaConstantTimeDummy!9")
+
+
 @app.post("/api/v1/auth/login")
-def login(body: LoginIn):
-    row = app_store.get_user_with_secret_by_email(body.email)
-    if not row or not verify_password(body.password, row.get("password_hash", "")):
+def login(body: LoginIn, request: Request):
+    norm_email = (body.email or "").strip().lower()
+    ip = _client_ip(request)
+    rl_key = f"{ip}|{norm_email}"
+    allowed, retry_s = app_store.check_auth_rate_limit("login", rl_key, max_attempts=6, window_sec=900)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"تم تعليق محاولات الدخول مؤقتاً لكثرة الأخطاء؛ يرجى المحاولة بعد {retry_s} ثانية.",
+        )
+
+    row = app_store.get_user_with_secret_by_email(norm_email)
+    pw_ok = verify_password(body.password, (row.get("password_hash") or _DUMMY_HASH) if row else _DUMMY_HASH)
+    if not row or not pw_ok:
+        app_store.record_auth_failure("login", rl_key)
         raise HTTPException(status_code=401, detail="البريد الإلكتروني أو كلمة المرور غير صحيحة.")
+
+    app_store.clear_auth_failures("login", rl_key)
     user = app_store.get_user(row["user_id"])
+    cfg = app_store.get_all_config()
+    if user.get("role") != "admin" and not cfg.get("user_accounts_enabled", False):
+        raise HTTPException(
+            status_code=403,
+            detail="تم إلغاء تسجيل دخول الحسابات في التطبيق؛ التطبيق يعمل مباشرة دون حساب.",
+        )
+    if user.get("is_banned") and user.get("role") == "admin":
+        raise HTTPException(status_code=403, detail="تم إيقاف حساب الإدارة هذا.")
+
     app_store.touch_user(user["user_id"])
     token = create_access_token(user["user_id"], user["role"])
     return {"access_token": token, "user": user}
 
 
+@app.post("/api/v1/auth/device")
+def device_session(body: DeviceAuthIn):
+    """Accountless seamless device authentication so users enter the app directly."""
+    user, issued_secret, err = app_store.get_or_create_device_user(
+        device_id=body.device_id,
+        device_secret=body.device_secret,
+        display_name=body.display_name,
+    )
+    if not user:
+        raise HTTPException(status_code=403, detail=err or "تعذر مصادقة الجهاز.")
+    token = create_access_token(user["user_id"], user["role"])
+    return {"access_token": token, "user": user, "device_secret": issued_secret}
+
+
 @app.post("/api/v1/auth/guest")
 def guest_login(body: GuestIn):
-    cfg = app_store.get_all_config()
-    if not cfg.get("guest_enabled", True):
-        raise HTTPException(status_code=403, detail="الدخول كزائر معطل من الإدارة؛ يرجى إنشاء حساب.")
     user = app_store.create_user(display_name=body.display_name, role="guest")
     token = create_access_token(user["user_id"], user["role"])
     return {"access_token": token, "user": user}
@@ -519,13 +607,16 @@ async def create_upload_job(
     file: UploadFile = File(...),
     mode: str = Form("merged"),
     title: str = Form(""),
+    source_type: str = Form("file"),
+    source_url: str = Form(""),
     remove_fatiha: Optional[str] = Form(default=None),
     quality: Optional[str] = Form(default=None),
     sensitivity: str = Form("normal"),
     silence_gap: Optional[float] = Form(default=None),
     user: dict = Depends(get_active_user),
 ):
-    _enforce_job_gates(user, is_youtube=False, commit_rate=False)
+    clean_src = source_type if source_type in ("file", "youtube_local", "url_local") else "file"
+    _enforce_job_gates(user, is_youtube=(clean_src in ("youtube_local", "url_local")), commit_rate=False)
     cfg = app_store.get_all_config()
     max_mb = int(cfg.get("max_upload_mb", 120))
 
@@ -566,7 +657,14 @@ async def create_upload_job(
         eff_settings["silence_gap"] = max(0.2, min(3.0, float(silence_gap)))
     eff_sens = sensitivity if sensitivity in ("normal", "missed_fatiha", "clipped_surah", "kept_takbeer") else "normal"
 
-    job = app_store.create_job(job_id, user["user_id"], clean_title, mode, source_type="file")
+    job = app_store.create_job(
+        job_id,
+        user["user_id"],
+        clean_title,
+        mode,
+        source_type=clean_src,
+        source_url=(source_url or "")[:400],
+    )
     background_tasks.add_task(
         run_audio_job, job_id, input_path, clean_title, mode, "file", "", eff_settings, eff_sens
     )
@@ -576,7 +674,8 @@ async def create_upload_job(
 @app.post("/api/v1/jobs/upload/init")
 def init_chunked_upload(body: UploadInitIn, user: dict = Depends(get_active_user)):
     """Initialize a chunked upload so large audio files bypass Vercel's 4.5MB per-request limit."""
-    _enforce_job_gates(user, is_youtube=False, commit_rate=False)
+    clean_src = body.source_type if body.source_type in ("file", "youtube_local", "url_local") else "file"
+    _enforce_job_gates(user, is_youtube=(clean_src in ("youtube_local", "url_local")), commit_rate=False)
     cfg = app_store.get_all_config()
     max_mb = int(cfg.get("max_upload_mb", 120))
     if body.total_bytes > max_mb * 1024 * 1024:
@@ -603,6 +702,8 @@ def init_chunked_upload(body: UploadInitIn, user: dict = Depends(get_active_user
         "total_chunks": int(body.total_chunks),
         "mode": body.mode,
         "title": (body.title or os.path.splitext(raw_name)[0]).strip()[:80] or "تلاوة صلاة",
+        "source_type": clean_src,
+        "source_url": (body.source_url or "")[:400],
         "settings": eff_settings,
         "sensitivity": eff_sens,
         "blob_urls": {},
@@ -658,7 +759,8 @@ def complete_chunked_upload(
     if not meta or meta.get("user_id") != user["user_id"]:
         raise HTTPException(status_code=404, detail="جلسة الرفع غير موجودة.")
 
-    _enforce_job_gates(user, is_youtube=False, commit_rate=True)
+    clean_src = meta.get("source_type") if meta.get("source_type") in ("file", "youtube_local", "url_local") else "file"
+    _enforce_job_gates(user, is_youtube=(clean_src in ("youtube_local", "url_local")), commit_rate=True)
     raw_name = meta.get("filename", "audio.mp3")
     ext = os.path.splitext(raw_name)[1].lower() or ".mp3"
     job_id = uuid.uuid4().hex[:10]
@@ -697,7 +799,14 @@ def complete_chunked_upload(
         app_store.set_system_kv(f"upload:{safe_uid}", {})
 
     clean_title = meta.get("title") or "تلاوة صلاة"
-    job = app_store.create_job(job_id, user["user_id"], clean_title, meta.get("mode", "merged"), source_type="file")
+    job = app_store.create_job(
+        job_id,
+        user["user_id"],
+        clean_title,
+        meta.get("mode", "merged"),
+        source_type=clean_src,
+        source_url=meta.get("source_url", ""),
+    )
     background_tasks.add_task(
         run_audio_job,
         job_id,
@@ -941,6 +1050,24 @@ def admin_patch_user(user_id: str, body: AdminUserPatchIn, admin_user: dict = De
     if not updated:
         raise HTTPException(status_code=404, detail="المستخدم غير موجود.")
     return {"user": updated}
+
+
+@app.post("/api/v1/admin/users/admin")
+def admin_create_colleague(body: AdminCreateAdminIn, _admin: dict = Depends(require_admin)):
+    """Securely provision an additional verified admin operator from the dashboard."""
+    valid, clean_email, err = validate_real_email(body.email, check_mx=True)
+    if not valid:
+        raise HTTPException(status_code=400, detail=err)
+    if app_store.get_user_with_secret_by_email(clean_email):
+        raise HTTPException(status_code=409, detail="البريد الإلكتروني مسجل بالفعل.")
+    created = app_store.create_user(
+        display_name=body.display_name,
+        email=clean_email,
+        password_hash=hash_password(body.password),
+        role="admin",
+        email_verified=True,
+    )
+    return {"user": created}
 
 
 @app.get("/api/v1/admin/jobs")

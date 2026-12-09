@@ -30,7 +30,6 @@ class AppStrings {
   String get serverLabel => en ? 'Control Server (Vercel / Local)' : 'خادم التحكم (Vercel / محلي)';
   String get aboutLabel => en ? 'About Naqaa Tilawah' : 'حول التطبيق';
   String get supportLabel => en ? 'Help & Support' : 'المساعدة والدعم';
-  String get logoutLabel => en ? 'Sign Out' : 'تسجيل الخروج';
 
   String modeName(String mode) {
     switch (mode) {

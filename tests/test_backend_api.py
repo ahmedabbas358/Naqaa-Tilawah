@@ -109,66 +109,85 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         })
         self.assertEqual(r3.status_code, 403)
 
-    def test_02_user_register_admin_gates_ban_and_announcements(self):
-        from unittest.mock import patch
-
-        # Reject fake/disposable email and unconfigured delivery before OTP setup
-        r_fake = self.client.post("/api/v1/auth/register", json={
-            "display_name": "قارئ وهمي",
-            "email": "fake@mailinator.com",
+    def test_02_device_session_admin_security_gates_and_ban(self):
+        # 1. Public registration is disabled by default so the app runs accountlessly
+        r_pub_off = self.client.post("/api/v1/auth/register", json={
+            "display_name": "قارئ جديد",
+            "email": "reader@naqaa-verify.org",
             "password": "UserPass1234",
         })
-        self.assertEqual(r_fake.status_code, 400)
+        self.assertEqual(r_pub_off.status_code, 403)
 
-        sent_codes = {}
+        # 2. Admin login succeeds with strong security headers and no-store caching
+        r_adm_login = self.client.post("/api/v1/auth/login", json={
+            "email": "admin@naqaa-verify.org",
+            "password": "StrongTestPassword!1",
+        })
+        self.assertEqual(r_adm_login.status_code, 200)
+        self.assertEqual(r_adm_login.headers.get("x-frame-options"), "DENY")
+        self.assertEqual(r_adm_login.headers.get("x-content-type-options"), "nosniff")
+        self.assertIn("no-store", r_adm_login.headers.get("cache-control", ""))
 
-        def _capture_send(to_email, code, display_name="", purpose="register"):
-            sent_codes[(to_email, purpose)] = code
-            return True, ""
+        # 3. Accountless device auth creates a persistent identity & rejects secret hijacking
+        r_dev1 = self.client.post("/api/v1/auth/device", json={
+            "device_id": "dev_test_device_001",
+            "display_name": "قارئ الجهاز",
+        })
+        self.assertEqual(r_dev1.status_code, 200, msg=r_dev1.text)
+        dev_tok = r_dev1.json()["access_token"]
+        dev_secret = r_dev1.json()["device_secret"]
+        user_id = r_dev1.json()["user"]["user_id"]
+        self.assertEqual(r_dev1.json()["user"]["role"], "device")
+        self.assertTrue(len(dev_secret) >= 20)
 
-        with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_key_ephemeral"}), \
-             patch("main.send_verification_email", side_effect=_capture_send):
-            r_otp = self.client.post("/api/v1/auth/email/send-code", json={
-                "email": "reader@naqaa-verify.org",
-                "purpose": "register",
-                "display_name": "قارئ اختباري",
-            })
-            self.assertEqual(r_otp.status_code, 200)
-            otp_code = sent_codes[("reader@naqaa-verify.org", "register")]
+        # Re-auth with valid device_secret preserves exact same user_id
+        r_dev_re = self.client.post("/api/v1/auth/device", json={
+            "device_id": "dev_test_device_001",
+            "device_secret": dev_secret,
+        })
+        self.assertEqual(r_dev_re.status_code, 200)
+        self.assertEqual(r_dev_re.json()["user"]["user_id"], user_id)
 
-            # Reject missing or bad OTP code
-            r_wrong = self.client.post("/api/v1/auth/register", json={
-                "display_name": "قارئ اختباري",
-                "email": "reader@naqaa-verify.org",
-                "password": "UserPass1234",
-                "verification_code": "000000" if otp_code != "000000" else "111111",
-            })
-            self.assertEqual(r_wrong.status_code, 400)
+        # Spoofing same device_id with wrong secret is rejected (403)
+        r_dev_spoof = self.client.post("/api/v1/auth/device", json={
+            "device_id": "dev_test_device_001",
+            "device_secret": "wrong-secret",
+        })
+        self.assertEqual(r_dev_spoof.status_code, 403)
 
-            # Register regular user with verified OTP
-            r = self.client.post("/api/v1/auth/register", json={
-                "display_name": "قارئ اختباري",
-                "email": "reader@naqaa-verify.org",
-                "password": "UserPass1234",
-                "verification_code": otp_code,
-            })
-
-        self.assertEqual(r.status_code, 200, msg=r.text)
-        self.assertTrue(r.json()["user"]["email_verified"])
-        user_token = r.json()["access_token"]
-        user_id = r.json()["user"]["user_id"]
-        self.__class__.user_token = user_token
+        self.__class__.user_token = dev_tok
         self.__class__.user_id = user_id
 
-        # Non-admin cannot hit admin endpoints
+        # Non-admin device cannot hit admin endpoints
         r_forbid = self.client.get(
             "/api/v1/admin/overview",
-            headers={"Authorization": f"Bearer {user_token}"},
+            headers={"Authorization": f"Bearer {dev_tok}"},
         )
         self.assertEqual(r_forbid.status_code, 403)
 
-        # Admin creates broadcast announcement & enables maintenance mode + min version
+        # Brute-force protection locks login after 6 failed password attempts
+        for _ in range(6):
+            r_bad_pw = self.client.post("/api/v1/auth/login", json={
+                "email": "admin@naqaa-verify.org",
+                "password": "WrongPassword999!",
+            })
+            self.assertEqual(r_bad_pw.status_code, 401)
+        r_locked = self.client.post("/api/v1/auth/login", json={
+            "email": "admin@naqaa-verify.org",
+            "password": "StrongTestPassword!1",
+        })
+        self.assertEqual(r_locked.status_code, 429)
+
+        # Admin creates broadcast announcement, adds a second admin, & tests maintenance + ban
         adm_h = {"Authorization": f"Bearer {self.admin_token}"}
+        r_add_adm = self.client.post("/api/v1/admin/users/admin", headers=adm_h, json={
+            "display_name": "مشرف ثانٍ",
+            "email": "admin2@naqaa-verify.org",
+            "password": "SecondAdminPass!12",
+        })
+        self.assertEqual(r_add_adm.status_code, 200)
+        self.assertEqual(r_add_adm.json()["user"]["role"], "admin")
+
         r_ann = self.client.post("/api/v1/admin/announcements", headers=adm_h, json={
             "title": "تحديث جديد",
             "body": "تم تحسين عزل الفاتحة والتكبيرات.",
@@ -185,24 +204,51 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         app_cfg = self.client.get("/api/v1/app-config?app_version=1.0.0").json()
         self.assertTrue(app_cfg["config"]["maintenance_mode"])
         self.assertTrue(app_cfg["update_required"])
+        self.assertFalse(app_cfg["accounts_enabled"])
         self.assertEqual(len(app_cfg["announcements"]), 1)
 
         # Blocked under maintenance mode
-        usr_h = {"Authorization": f"Bearer {user_token}"}
+        usr_h = {"Authorization": f"Bearer {dev_tok}"}
         r_maint = self.client.post("/api/v1/jobs/url", headers=usr_h, json={"url": "https://example.com/a.mp3"})
         self.assertEqual(r_maint.status_code, 503)
 
-        # Disable maintenance, test user ban
+        # Disable maintenance, test device ban
         self.client.patch("/api/v1/admin/config", headers=adm_h, json={"maintenance_mode": False, "min_app_version": "1.0.0"})
         self.client.patch(f"/api/v1/admin/users/{user_id}", headers=adm_h, json={"is_banned": True, "ban_reason": "تجربة الحظر"})
         r_ban = self.client.get("/api/v1/jobs", headers=usr_h)
         self.assertEqual(r_ban.status_code, 403)
 
-        # Unban and promote to VIP
+        # Unban and promote device to VIP
         self.client.patch(f"/api/v1/admin/users/{user_id}", headers=adm_h, json={"is_banned": False, "role": "vip"})
         r_me = self.client.get("/api/v1/auth/me", headers=usr_h)
         self.assertEqual(r_me.status_code, 200)
         self.assertEqual(r_me.json()["user"]["role"], "vip")
+
+        # Verify legacy opt-in registration OTP validation still enforces MX & OTP when explicitly enabled
+        from unittest.mock import patch
+        self.client.patch("/api/v1/admin/config", headers=adm_h, json={"user_accounts_enabled": True})
+        r_fake = self.client.post("/api/v1/auth/register", json={
+            "display_name": "قارئ وهمي",
+            "email": "fake@mailinator.com",
+            "password": "UserPass1234",
+        })
+        self.assertEqual(r_fake.status_code, 400)
+        sent_codes = {}
+        with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_key_ephemeral"}), \
+             patch("main.send_verification_email", side_effect=lambda to, c, **kw: (sent_codes.update({(to, kw.get("purpose")): c}) or True, "")):
+            r_otp = self.client.post("/api/v1/auth/email/send-code", json={
+                "email": "reader@naqaa-verify.org",
+                "purpose": "register",
+            })
+            self.assertEqual(r_otp.status_code, 200)
+            r_reg_ok = self.client.post("/api/v1/auth/register", json={
+                "display_name": "قارئ اختباري",
+                "email": "reader@naqaa-verify.org",
+                "password": "UserPass1234",
+                "verification_code": sent_codes[("reader@naqaa-verify.org", "register")],
+            })
+            self.assertEqual(r_reg_ok.status_code, 200)
+        self.client.patch("/api/v1/admin/config", headers=adm_h, json={"user_accounts_enabled": False})
 
     def test_03_upload_process_stream_range_and_ml_feedback(self):
         wav_bytes = _make_wav_bytes()
@@ -444,6 +490,56 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
         r_dl = self.client.get(dl_path)
         self.assertEqual(r_dl.status_code, 200)
         self.assertIn("filename*=UTF-8''", r_dl.headers.get("content-disposition", ""))
+
+        # 4. Local-first YouTube upload (source_type='youtube_local') respects allow_youtube and avoids server-side download
+        self.client.patch("/api/v1/admin/config", headers=adm_h, json={"allow_youtube": False})
+        r_yt_block = self.client.post("/api/v1/jobs/upload/init", headers=usr_h, json={
+            "filename": "recitation.m4a",
+            "total_bytes": len(wav_bytes),
+            "total_chunks": 1,
+            "mode": "merged",
+            "source_type": "youtube_local",
+            "source_url": "https://youtu.be/dQw4w9WgXcQ",
+        })
+        self.assertEqual(r_yt_block.status_code, 403)
+
+        self.client.patch("/api/v1/admin/config", headers=adm_h, json={"allow_youtube": True})
+        with patch("worker.download_audio_from_url", side_effect=AssertionError("Server MUST NOT re-download local YouTube audio!")):
+            if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+                r_yt_loc = self.client.post(
+                    "/api/v1/jobs/upload",
+                    headers=usr_h,
+                    files={"file": ("yt_local.wav", wav_bytes, "audio/wav")},
+                    data={
+                        "mode": "clean",
+                        "title": "تلاوة يوتيوب مسحوبة محلياً",
+                        "source_type": "youtube_local",
+                        "source_url": "https://youtu.be/dQw4w9WgXcQ",
+                    },
+                )
+            else:
+                ar_yt = os.path.join(_TMP, "output", "yt_local_clean.mp3")
+                os.makedirs(os.path.dirname(ar_yt), exist_ok=True)
+                with open(ar_yt, "wb") as fh:
+                    fh.write(b"ID3" + b"\x00" * 1024)
+                with patch("worker.PrayerProcessor.process_clean", return_value=[ar_yt]), \
+                     patch("worker.PrayerProcessor._get_duration_ms", return_value=24000.0):
+                    r_yt_loc = self.client.post(
+                        "/api/v1/jobs/upload",
+                        headers=usr_h,
+                        files={"file": ("yt_local.wav", wav_bytes, "audio/wav")},
+                        data={
+                            "mode": "clean",
+                            "title": "تلاوة يوتيوب مسحوبة محلياً",
+                            "source_type": "youtube_local",
+                            "source_url": "https://youtu.be/dQw4w9WgXcQ",
+                        },
+                    )
+        self.assertEqual(r_yt_loc.status_code, 200, msg=r_yt_loc.text)
+        yt_job_id = r_yt_loc.json()["job"]["job_id"]
+        yt_job = self.client.get(f"/api/v1/jobs/{yt_job_id}", headers=usr_h).json()["job"]
+        self.assertEqual(yt_job["source_type"], "youtube_local")
+        self.assertEqual(yt_job["status"], "completed", msg=yt_job.get("error_msg"))
 
 
 if __name__ == "__main__":

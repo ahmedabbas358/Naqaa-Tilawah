@@ -37,7 +37,22 @@ def _resolve_jwt_secret() -> bytes:
 
 
 _JWT_SECRET = _resolve_jwt_secret()
-TOKEN_TTL_SEC = 60 * 60 * 24 * 30  # 30 days
+TOKEN_TTL_SEC = 60 * 60 * 24 * 30  # 30 days for device sessions
+ADMIN_TOKEN_TTL_SEC = 60 * 60 * 24 * 7  # 7 days for admin dashboard sessions
+
+
+def set_runtime_jwt_secret(secret_str: str):
+    """Synchronize runtime signing secret from persistent DB when JWT_SECRET env var is unset."""
+    global _JWT_SECRET
+    if os.getenv("JWT_SECRET", "").strip():
+        return
+    clean = (secret_str or "").strip()
+    if len(clean) >= 24:
+        _JWT_SECRET = clean.encode("utf-8")
+
+
+def get_jwt_secret_bytes() -> bytes:
+    return _JWT_SECRET
 
 
 def hash_password(password: str) -> str:
@@ -68,11 +83,21 @@ def _b64url_decode(s: str) -> bytes:
     return base64.urlsafe_b64decode((s + pad).encode("ascii"))
 
 
-def create_access_token(user_id: str, role: str, ttl_sec: int = TOKEN_TTL_SEC) -> str:
+def create_access_token(user_id: str, role: str, ttl_sec: Optional[int] = None) -> str:
     now = int(time.time())
+    effective_ttl = ttl_sec if ttl_sec is not None else (ADMIN_TOKEN_TTL_SEC if role == "admin" else TOKEN_TTL_SEC)
     header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
     payload = _b64url_encode(
-        json.dumps({"sub": user_id, "role": role, "iat": now, "exp": now + ttl_sec}, separators=(",", ":")).encode()
+        json.dumps(
+            {
+                "iss": "naqaa-tilawah-api",
+                "sub": user_id,
+                "role": role,
+                "iat": now,
+                "exp": now + effective_ttl,
+            },
+            separators=(",", ":"),
+        ).encode()
     )
     signing_input = f"{header}.{payload}".encode("ascii")
     sig = hmac.new(_JWT_SECRET, signing_input, hashlib.sha256).digest()
@@ -91,6 +116,8 @@ def decode_access_token(token: str) -> Optional[dict]:
             return None
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
         if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        if not payload.get("sub"):
             return None
         return payload
     except Exception:

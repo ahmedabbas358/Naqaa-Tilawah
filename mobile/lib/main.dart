@@ -5,7 +5,6 @@ import 'core/l10n.dart';
 import 'core/models.dart';
 import 'core/theme.dart';
 import 'screens/analysis_screen.dart';
-import 'screens/auth_screen.dart';
 import 'screens/gate_screens.dart';
 import 'screens/history_screen.dart';
 import 'screens/home_screen.dart';
@@ -227,19 +226,13 @@ class _RootRouterState extends State<_RootRouter> {
       return RemoteGateScreen(
         icon: Icons.block_rounded,
         iconColor: NaqaaColors.danger,
-        title: 'تم إيقاف الحساب',
+        title: 'تم إيقاف الوصول لهذا الجهاز',
         message: s.user!.banReason.isNotEmpty
             ? 'السبب: ${s.user!.banReason}'
-            : 'يرجى التواصل مع إدارة التطبيق لمراجعة الحساب.',
-        buttonLabel: 'تسجيل الخروج',
-        onAction: () => s.logout(),
-        onSecondary: () => s.syncRemoteAndSession(),
-        secondaryLabel: 'تحديث الحالة',
+            : 'يرجى التواصل مع إدارة التطبيق لمراجعة الحالة.',
+        buttonLabel: 'تحديث الحالة',
+        onAction: () => s.syncRemoteAndSession(),
       );
-    }
-
-    if (s.user == null) {
-      return AuthScreen(state: s);
     }
 
     final pages = [

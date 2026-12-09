@@ -1,8 +1,10 @@
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
 import '../core/models.dart';
 import '../core/theme.dart';
+import '../core/youtube_local_puller.dart';
 import '../widgets/cinematic_effects.dart';
 
 class ProcessScreen extends StatefulWidget {
@@ -30,6 +32,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
   bool _showAdvanced = false;
   bool _submitting = false;
   double _uploadFraction = 0.0;
+  String _submitStatus = '';
   String _error = '';
 
   PlatformFile? _pickedFile;
@@ -53,10 +56,10 @@ class _ProcessScreenState extends State<ProcessScreen> {
   @override
   void initState() {
     super.initState();
-    final s = widget.state.user?.settings;
+    final s = widget.state.effectiveSettings;
     _selectedMode = widget.initialMode ?? 'merged';
-    _removeFatiha = s?.removeFatiha ?? true;
-    _quality = s?.quality ?? 'medium';
+    _removeFatiha = s.removeFatiha;
+    _quality = s.quality;
   }
 
   @override
@@ -97,7 +100,9 @@ class _ProcessScreenState extends State<ProcessScreen> {
       _error = '';
       _submitting = true;
       _uploadFraction = 0.0;
+      _submitStatus = '';
     });
+    PulledYoutubeAudio? pulledYt;
     try {
       JobRecord job;
       if (_sourceTab > 0) {
@@ -105,14 +110,73 @@ class _ProcessScreenState extends State<ProcessScreen> {
         if (u.isEmpty || !u.startsWith(RegExp(r'https?://'))) {
           throw Exception('أدخل رابطاً صحيحاً يبدأ بـ http:// أو https://.');
         }
-        job = await widget.state.startUrlJob(
-          url: u,
-          mode: _selectedMode,
-          title: _titleCtrl.text.trim(),
-          removeFatiha: _removeFatiha,
-          quality: _quality,
-          sensitivity: _sensitivity,
-        );
+
+        final shouldPullLocally =
+            YoutubeLocalPuller.supportsLocalPull &&
+                (YoutubeUrlHelper.isYoutubeUrl(u) || _sourceTab == 2);
+
+        if (shouldPullLocally) {
+          if (!YoutubeUrlHelper.isYoutubeUrl(u) && _sourceTab == 2) {
+            throw Exception('يرجى إدخال رابط يوتيوب صحيح (youtube.com أو youtu.be).');
+          }
+          final maxBytes = widget.state.remoteConfig.maxUploadMb * 1024 * 1024;
+          pulledYt = await YoutubeLocalPuller.pullAudio(
+            url: u,
+            maxBytes: maxBytes,
+            onStatus: (msg) {
+              if (mounted) setState(() => _submitStatus = msg);
+            },
+            onProgress: (p) {
+              if (mounted) {
+                setState(() => _uploadFraction = (p * 0.5).clamp(0.01, 0.5));
+              }
+            },
+          );
+
+          final pulled = pulledYt;
+          if (mounted) {
+            setState(() {
+              _submitStatus = 'تم سحب الصوت محلياً · جاري الرفع للمعالجة...';
+              _uploadFraction = 0.5;
+            });
+          }
+          final titleToUse = _titleCtrl.text.trim().isNotEmpty
+              ? _titleCtrl.text.trim()
+              : pulled.title;
+
+          job = await widget.state.startUploadJob(
+            byteStream: pulled.openStream(),
+            totalBytes: pulled.totalBytes,
+            filename: pulled.filename,
+            mode: _selectedMode,
+            title: titleToUse,
+            sourceType: 'youtube_local',
+            sourceUrl: u,
+            removeFatiha: _removeFatiha,
+            quality: _quality,
+            sensitivity: _sensitivity,
+            onProgress: (p) {
+              if (mounted) {
+                setState(() => _uploadFraction = (0.5 + p * 0.5).clamp(0.5, 1.0));
+              }
+            },
+          );
+        } else {
+          if (!kIsWeb && _sourceTab == 2) {
+            throw Exception('يرجى استخدام تطبيق الجهاز لسحب روابط يوتيوب محلياً.');
+          }
+          if (mounted) {
+            setState(() => _submitStatus = 'جاري إرسال الرابط للتجهيز...');
+          }
+          job = await widget.state.startUrlJob(
+            url: u,
+            mode: _selectedMode,
+            title: _titleCtrl.text.trim(),
+            removeFatiha: _removeFatiha,
+            quality: _quality,
+            sensitivity: _sensitivity,
+          );
+        }
       } else {
         final pf = _pickedFile;
         if (pf == null) throw Exception('اختر ملفاً صوتياً أولاً.');
@@ -148,9 +212,19 @@ class _ProcessScreenState extends State<ProcessScreen> {
       }
       widget.onJobStarted(job);
     } catch (e) {
-      setState(() => _error = e.toString());
+      setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
     } finally {
-      if (mounted) setState(() => _submitting = false);
+      if (pulledYt != null) {
+        try {
+          await pulledYt.cleanup();
+        } catch (_) {}
+      }
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _submitStatus = '';
+        });
+      }
     }
   }
 
@@ -291,6 +365,34 @@ class _ProcessScreenState extends State<ProcessScreen> {
                                 prefixIcon: Icon(Icons.link),
                               ),
                             ),
+                            if (_sourceTab == 2) ...[
+                              const SizedBox(height: 10),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(12),
+                                  color: NaqaaColors.emerald.withValues(alpha: 0.12),
+                                  border: Border.all(
+                                    color: NaqaaColors.gold.withValues(alpha: 0.28),
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    const Icon(Icons.security_rounded,
+                                        size: 16, color: NaqaaColors.emeraldMint),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        YoutubeLocalPuller.supportsLocalPull
+                                            ? 'يُسحب المقطع محلياً عبر yt-dlp من جهازك أولاً، ولا يُمرَّر للخادم إلا كملف صوتي جاهز للمعالجة.'
+                                            : 'في المتصفح يُعالج عبر الخادم؛ للسحب المحلي المباشر عبر yt-dlp يُنصح بتطبيق ويندوز أو أندرويد.',
+                                        style: const TextStyle(fontSize: 11, height: 1.4),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -432,6 +534,39 @@ class _ProcessScreenState extends State<ProcessScreen> {
             ),
           ],
 
+          if (_submitting && (_submitStatus.isNotEmpty || _uploadFraction > 0)) ...[
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(14),
+                color: NaqaaColors.emerald.withValues(alpha: 0.12),
+                border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.3)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    _submitStatus.isNotEmpty
+                        ? _submitStatus
+                        : 'جاري رفع الصوت (${(_uploadFraction * 100).round()}%)...',
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(999),
+                    child: LinearProgressIndicator(
+                      value: _uploadFraction > 0 ? _uploadFraction : null,
+                      minHeight: 6,
+                      backgroundColor: Colors.black26,
+                      valueColor: const AlwaysStoppedAnimation<Color>(NaqaaColors.emeraldBright),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
           const SizedBox(height: 18),
           StaggeredReveal(
             index: 4,
@@ -459,9 +594,9 @@ class _ProcessScreenState extends State<ProcessScreen> {
                     const SizedBox(width: 8),
                     Text(
                       _submitting
-                          ? (_sourceTab == 0 && _uploadFraction > 0 && _uploadFraction < 1.0
-                              ? 'جاري رفع الصوت (${(_uploadFraction * 100).round()}%)...'
-                              : 'جاري الرفع والتجهيز...')
+                          ? (_uploadFraction > 0 && _uploadFraction < 1.0
+                              ? '${_submitStatus.isNotEmpty && _uploadFraction < 0.5 ? "سحب محلي" : "رفع الصوت"} (${(_uploadFraction * 100).round()}%)...'
+                              : 'جاري السحب والتجهيز...')
                           : 'بدء المعالجة الآن',
                       style: const TextStyle(
                         fontSize: 16,

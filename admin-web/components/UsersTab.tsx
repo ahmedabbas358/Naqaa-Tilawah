@@ -1,8 +1,16 @@
 "use client";
 
 import { useState } from "react";
-import { Ban, CheckCircle, Crown, Search, Shield, Sliders } from "lucide-react";
+import { Ban, CheckCircle, Crown, PlusCircle, Search, Shield, Sliders } from "lucide-react";
 import { adminApi, AdminUser } from "@/lib/api";
+
+const ROLE_LABELS: Record<string, string> = {
+  device: "جهاز تلقائي",
+  guest: "زائر",
+  user: "مستخدم",
+  vip: "VIP",
+  admin: "مدير",
+};
 
 export default function UsersTab({
   users,
@@ -23,6 +31,10 @@ export default function UsersTab({
   const [banReason, setBanReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  const [addingAdmin, setAddingAdmin] = useState(false);
+  const [newAdminName, setNewAdminName] = useState("");
+  const [newAdminEmail, setNewAdminEmail] = useState("");
+  const [newAdminPass, setNewAdminPass] = useState("");
 
   async function patchUser(userId: string, body: Record<string, unknown>) {
     setBusy(true);
@@ -52,10 +64,10 @@ export default function UsersTab({
         <div className="flex flex-wrap gap-2">
           {[
             { id: "all", label: "الكل" },
+            { id: "guest", label: "الأجهزة" },
             { id: "vip", label: "VIP" },
             { id: "admin", label: "الإدارة" },
             { id: "banned", label: "المحظورون" },
-            { id: "guest", label: "الزوار" },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -69,6 +81,17 @@ export default function UsersTab({
               {tab.label}
             </button>
           ))}
+          <button
+            type="button"
+            onClick={() => {
+              setErrorMsg("");
+              setAddingAdmin(true);
+            }}
+            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-[#0d2f23] border border-[#dfb953]/45 text-[#f4df9b] hover:border-[#dfb953] inline-flex items-center gap-1"
+          >
+            <PlusCircle className="w-3.5 h-3.5" />
+            إضافة مدير
+          </button>
         </div>
       </div>
 
@@ -121,7 +144,7 @@ export default function UsersTab({
                     }`}
                   >
                     {u.role === "admin" ? <Shield className="w-3 h-3" /> : u.role === "vip" ? <Crown className="w-3 h-3" /> : null}
-                    {u.role.toUpperCase()}
+                    {ROLE_LABELS[u.role] || u.role.toUpperCase()}
                   </span>
                 </td>
                 <td className="p-3.5 text-[#cce3d8]">
@@ -197,9 +220,10 @@ export default function UsersTab({
                   onChange={(e) => setEditing({ ...editing, role: e.target.value as AdminUser["role"] })}
                   className="w-full rounded-xl bg-[#072017] border border-[#1ca675]/30 px-3 py-2 text-[#f6f3ea]"
                 >
-                  <option value="user">user</option>
+                  <option value="device">device (جهاز)</option>
                   <option value="vip">vip</option>
                   <option value="admin">admin</option>
+                  <option value="user">user</option>
                   <option value="guest">guest</option>
                 </select>
               </div>
@@ -257,6 +281,90 @@ export default function UsersTab({
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {addingAdmin && (
+        <div className="fixed inset-0 bg-black/65 flex items-center justify-center p-4 z-50">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setBusy(true);
+              setErrorMsg("");
+              try {
+                await adminApi.createAdmin({
+                  display_name: newAdminName.trim(),
+                  email: newAdminEmail.trim(),
+                  password: newAdminPass,
+                });
+                setAddingAdmin(false);
+                setNewAdminName("");
+                setNewAdminEmail("");
+                setNewAdminPass("");
+                onReload();
+              } catch (err) {
+                setErrorMsg(err instanceof Error ? err.message : "تعذر إنشاء حساب الإدارة.");
+              } finally {
+                setBusy(false);
+              }
+            }}
+            className="card-glass gold-border rounded-2xl max-w-md w-full p-6 space-y-4"
+          >
+            <h3 className="text-base font-bold text-[#f6f3ea]">إضافة حساب مدير جديد للوحة التحكم</h3>
+            <p className="text-xs text-[#8fb8a4]">
+              تم إلغاء الحسابات العامة في التطبيق؛ يمكن إضافة مشرفي الإدارة هنا فقط بصلاحيات كاملة.
+            </p>
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block text-[#8fb8a4] mb-1">اسم المشرف</label>
+                <input
+                  required
+                  minLength={2}
+                  value={newAdminName}
+                  onChange={(e) => setNewAdminName(e.target.value)}
+                  className="w-full rounded-xl bg-[#072017] border border-[#1ca675]/30 px-3 py-2 text-[#f6f3ea]"
+                />
+              </div>
+              <div>
+                <label className="block text-[#8fb8a4] mb-1">البريد الإلكتروني الحقيقي</label>
+                <input
+                  type="email"
+                  required
+                  dir="ltr"
+                  value={newAdminEmail}
+                  onChange={(e) => setNewAdminEmail(e.target.value)}
+                  className="w-full rounded-xl bg-[#072017] border border-[#1ca675]/30 px-3 py-2 text-[#f6f3ea]"
+                />
+              </div>
+              <div>
+                <label className="block text-[#8fb8a4] mb-1">كلمة المرور (10 أحرف على الأقل)</label>
+                <input
+                  type="password"
+                  required
+                  minLength={10}
+                  dir="ltr"
+                  value={newAdminPass}
+                  onChange={(e) => setNewAdminPass(e.target.value)}
+                  className="w-full rounded-xl bg-[#072017] border border-[#1ca675]/30 px-3 py-2 text-[#f6f3ea]"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setAddingAdmin(false)}
+                className="px-4 py-2 rounded-xl bg-[#072017] text-xs text-[#9ec4b2]"
+              >
+                إلغاء
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-2 rounded-xl bg-[#1ca675] text-xs font-bold text-white disabled:opacity-50"
+              >
+                {busy ? "جاري الإنشاء..." : "إنشاء المدير"}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

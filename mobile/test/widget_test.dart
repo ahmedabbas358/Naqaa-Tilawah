@@ -2,11 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:naqaa_tilawah/core/app_state.dart';
 import 'package:naqaa_tilawah/core/models.dart';
+import 'package:naqaa_tilawah/core/youtube_local_puller_types.dart';
 import 'package:naqaa_tilawah/main.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
-  testWidgets('Onboarding transitions to Auth and Remote Maintenance Gate locks app',
+  testWidgets('Onboarding opens Home directly without login and Maintenance Gate locks app',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     final state = NaqaaAppState();
@@ -21,7 +22,9 @@ void main() {
     await tester.tap(find.text('تخطي'));
     await tester.pumpAndSettle();
 
-    expect(find.text('مرحباً بك في نقاء التلاوة'), findsOneWidget);
+    // Opens directly into Home without any login/account screen
+    expect(find.text('ابدأ المعالجة الآن'), findsOneWidget);
+    expect(find.text('تسجيل الدخول'), findsNothing);
 
     state.updateRemoteConfig(
       const RemoteAppConfig(
@@ -35,7 +38,7 @@ void main() {
     expect(find.text('تحديث جاري الآن'), findsOneWidget);
   });
 
-  testWidgets('Signed-in user navigates tabs, toggles language/theme, and sees banned gate',
+  testWidgets('Accountless user navigates tabs, toggles language/theme, and sees banned device gate',
       (tester) async {
     SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
     final state = NaqaaAppState();
@@ -63,13 +66,12 @@ void main() {
     expect(find.textContaining('تم تفعيل المشغّل المطور'), findsOneWidget);
     expect(find.text('ابدأ المعالجة الآن'), findsOneWidget);
 
-    // Navigate to Home & test Update Banner + Hero uniqueness when Library also has same job
     state.jobs = const [
       JobRecord(
         jobId: 'job_hero_1',
         title: 'صلاة الفجر',
         mode: 'merged',
-        sourceType: 'file',
+        sourceType: 'youtube_local',
         status: 'completed',
         progress: 100,
         stage: 'completed',
@@ -95,19 +97,24 @@ void main() {
     ];
     state.updateRemoteConfig(
       const RemoteAppConfig(
-        latestAppVersion: '1.2.0',
+        latestAppVersion: '1.3.0',
         forceUpdateUrl: 'https://github.com/ahmedabbas358/Naqaa-Tilawah/releases/latest',
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.textContaining('v1.2.0'), findsOneWidget);
+    expect(find.textContaining('v1.3.0'), findsOneWidget);
 
-    // Navigate to Process screen and check 3 source tabs + 4 modes
+    // Navigate to Process screen and check local-first YouTube tab info & 4 modes
     await tester.tap(find.text('ابدأ المعالجة الآن'));
     await tester.pumpAndSettle();
     expect(find.text('ملف من الجهاز'), findsOneWidget);
     expect(find.text('رابط مباشر'), findsOneWidget);
     expect(find.text('يوتيوب'), findsOneWidget);
+
+    await tester.tap(find.text('يوتيوب'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('يُسحب المقطع محلياً عبر yt-dlp'), findsOneWidget);
+
     expect(find.text('تلاوة مدمجة'), findsWidgets);
     expect(find.text('تلاوات منفصلة'), findsOneWidget);
     expect(find.text('كل ركعة كاملة'), findsWidgets);
@@ -125,13 +132,15 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
 
-    // Switch to Library & Settings tabs, inspect About page, toggle theme & language
+    // Switch to Library & Settings tabs, verify accountless card & no login/logout buttons
     await tester.tap(find.text('مكتبتي'));
     await tester.pumpAndSettle();
     expect(find.text('مكتبتي'), findsWidgets);
 
     await tester.tap(find.text('الإعدادات'));
     await tester.pumpAndSettle();
+    expect(find.text('وصول مباشر بلا حساب'), findsOneWidget);
+    expect(find.text('تسجيل الخروج'), findsNothing);
     expect(find.text('الوضع الليلي الزمردي'), findsOneWidget);
 
     await tester.ensureVisible(find.text('حول التطبيق'));
@@ -171,7 +180,7 @@ void main() {
     expect(find.textContaining('يتوفر تحديث ضروري للتطبيق'), findsOneWidget);
     expect(find.text('تنزيل التحديث الآن'), findsOneWidget);
 
-    // Admin suspends user -> App immediately switches to Suspended Gate
+    // Admin bans device -> App immediately switches to Suspended Gate without Sign Out
     state.user = const UserProfile(
       userId: 'u_test',
       displayName: 'قارئ',
@@ -180,11 +189,11 @@ void main() {
     );
     state.updateRemoteConfig(const RemoteAppConfig());
     await tester.pumpAndSettle();
-    expect(find.text('تم إيقاف الحساب'), findsOneWidget);
+    expect(find.text('تم إيقاف الوصول لهذا الجهاز'), findsOneWidget);
     expect(find.textContaining('مخالفة السياسة'), findsOneWidget);
   });
 
-  testWidgets('Wide tablet/desktop viewport renders responsive NavigationRail',
+  testWidgets('Wide tablet/desktop viewport renders responsive NavigationRail with brand title',
       (tester) async {
     tester.view.physicalSize = const Size(1200, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -193,68 +202,29 @@ void main() {
     SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
     final state = NaqaaAppState();
     await state.init(skipRemoteFetch: true);
-    state.user = const UserProfile(userId: 'u_wide', displayName: 'قارئ');
 
     await tester.pumpWidget(NaqaaTilawahApp(state: state));
     await tester.pumpAndSettle();
 
     expect(find.byType(NavigationRail), findsOneWidget);
     expect(find.byType(NavigationBar), findsNothing);
+    expect(find.text('Naqaa Studio'), findsOneWidget);
   });
 
-  testWidgets('Registration enables Email OTP flow and Settings shows unverified badge',
-      (tester) async {
-    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
-    final state = NaqaaAppState();
-    await state.init(skipRemoteFetch: true);
-    state.updateRemoteConfig(
-      const RemoteAppConfig(emailVerificationRequired: true),
+  test('YoutubeUrlHelper accurately identifies URLs and extracts video IDs', () {
+    expect(YoutubeUrlHelper.isYoutubeUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), isTrue);
+    expect(YoutubeUrlHelper.isYoutubeUrl('https://youtu.be/dQw4w9WgXcQ?si=123'), isTrue);
+    expect(YoutubeUrlHelper.isYoutubeUrl('https://youtube.com/shorts/abcdefghijk'), isTrue);
+    expect(YoutubeUrlHelper.isYoutubeUrl('https://archive.org/download/tilawah.mp3'), isFalse);
+
+    expect(
+      YoutubeUrlHelper.extractVideoId('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42'),
+      'dQw4w9WgXcQ',
     );
-
-    await tester.pumpWidget(NaqaaTilawahApp(state: state));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.text('جديد هنا؟ إنشاء حساب مجاني'));
-    await tester.pumpAndSettle();
-    expect(find.text('إرسال رمز التحقق للبريد'), findsOneWidget);
-
-    state.user = const UserProfile(
-      userId: 'u_unverified',
-      email: 'qari@gmail.com',
-      emailVerified: false,
-      displayName: 'قارئ غير موثق',
+    expect(YoutubeUrlHelper.extractVideoId('https://youtu.be/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+    expect(
+      YoutubeUrlHelper.extractVideoId('https://www.youtube.com/live/abcdefghijk?feature=share'),
+      'abcdefghijk',
     );
-    state.updateRemoteConfig(const RemoteAppConfig());
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.text('الإعدادات'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('البريد غير موثّق'), findsOneWidget);
-  });
-
-  testWidgets('Upgraded AuthScreen tabs, password toggle, and Sanctuary branding render',
-      (tester) async {
-    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
-    final state = NaqaaAppState();
-    await state.init(skipRemoteFetch: true);
-
-    await tester.pumpWidget(NaqaaTilawahApp(state: state));
-    await tester.pumpAndSettle();
-
-    expect(find.text('الدخول'), findsOneWidget);
-    expect(find.text('حساب جديد'), findsOneWidget);
-    final eyeBtn = find.byIcon(Icons.visibility_outlined);
-    expect(eyeBtn, findsOneWidget);
-
-    await tester.ensureVisible(eyeBtn);
-    await tester.tap(eyeBtn);
-    await tester.pumpAndSettle();
-    expect(find.byIcon(Icons.visibility_off_outlined), findsOneWidget);
-
-    final regTab = find.text('حساب جديد');
-    await tester.ensureVisible(regTab);
-    await tester.tap(regTab);
-    await tester.pumpAndSettle();
-    expect(find.text('الاسم'), findsOneWidget);
   });
 }

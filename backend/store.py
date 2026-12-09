@@ -17,7 +17,7 @@ import time
 import uuid
 from typing import Any, Optional
 
-from auth import _JWT_SECRET
+from auth import get_jwt_secret_bytes, set_runtime_jwt_secret
 from config import DEFAULT_SETTINGS, SETTINGS_DIR
 
 DEFAULT_APP_DB_PATH = os.getenv(
@@ -41,6 +41,7 @@ DEFAULT_REMOTE_CONFIG = {
     "rate_limit_sec": 10,
     "default_daily_quota": 50,
     "guest_enabled": True,
+    "user_accounts_enabled": False,
     "email_verification_required": True,
 }
 
@@ -136,6 +137,8 @@ class AppControlStore:
                 email_verified INTEGER DEFAULT 0,
                 email_verified_at DOUBLE PRECISION DEFAULT NULL,
                 password_hash TEXT DEFAULT '',
+                device_id TEXT UNIQUE DEFAULT NULL,
+                device_secret_hash TEXT DEFAULT '',
                 display_name TEXT DEFAULT '',
                 role TEXT DEFAULT 'user',
                 is_banned INTEGER DEFAULT 0,
@@ -225,14 +228,30 @@ class AppControlStore:
         if self.is_postgres:
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS email_verified INTEGER DEFAULT 0")
             self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS email_verified_at DOUBLE PRECISION DEFAULT NULL")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS device_id TEXT DEFAULT NULL")
+            self._exec("ALTER TABLE app_users ADD COLUMN IF NOT EXISTS device_secret_hash TEXT DEFAULT ''")
+            self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_device_id ON app_users(device_id)")
         else:
             cols = {r["name"] for r in self._fetchall("PRAGMA table_info(app_users)")}
             if "email_verified" not in cols:
                 self._exec("ALTER TABLE app_users ADD COLUMN email_verified INTEGER DEFAULT 0")
             if "email_verified_at" not in cols:
                 self._exec("ALTER TABLE app_users ADD COLUMN email_verified_at DOUBLE PRECISION DEFAULT NULL")
+            if "device_id" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN device_id TEXT DEFAULT NULL")
+            if "device_secret_hash" not in cols:
+                self._exec("ALTER TABLE app_users ADD COLUMN device_secret_hash TEXT DEFAULT ''")
+            self._exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_device_id ON app_users(device_id)")
 
     def _seed_defaults(self):
+        if not os.getenv("JWT_SECRET", "").strip():
+            existing_secret = self.get_system_kv("jwt_signing_secret")
+            if isinstance(existing_secret, str) and len(existing_secret) >= 24:
+                set_runtime_jwt_secret(existing_secret)
+            else:
+                new_secret = secrets.token_urlsafe(48)
+                self.set_system_kv("jwt_signing_secret", new_secret)
+                set_runtime_jwt_secret(new_secret)
         now = time.time()
         for k, v in DEFAULT_REMOTE_CONFIG.items():
             existing = self._fetchone("SELECT key FROM app_config WHERE key=?", (k,))
@@ -301,10 +320,83 @@ class AppControlStore:
             return None
         d = dict(row)
         d.pop("password_hash", None)
+        d.pop("device_secret_hash", None)
         d["settings"] = {**DEFAULT_SETTINGS, **_safe_json_loads(d.pop("settings_json", "{}"), {})}
         d["is_banned"] = bool(d.get("is_banned", 0))
         d["email_verified"] = bool(d.get("email_verified", 0))
         return d
+
+    @staticmethod
+    def _hash_device_secret(secret: str) -> str:
+        return hashlib.sha256((secret or "").encode("utf-8")).hexdigest()
+
+    def get_or_create_device_user(
+        self,
+        device_id: str,
+        device_secret: str = "",
+        display_name: str = "قارئ",
+    ) -> tuple[Optional[dict], str, str]:
+        """Bind or authenticate an accountless app device session safely."""
+        clean_id = "".join(ch for ch in (device_id or "").strip() if ch.isalnum() or ch in "-_")[:64]
+        if len(clean_id) < 8:
+            return None, "", "معرّف الجهاز غير صالح."
+        row = self._fetchone("SELECT * FROM app_users WHERE device_id=?", (clean_id,))
+        now = time.time()
+        if row:
+            stored_hash = row.get("device_secret_hash") or ""
+            provided_hash = self._hash_device_secret(device_secret) if device_secret else ""
+            if not stored_hash or not provided_hash or not hmac.compare_digest(provided_hash, stored_hash):
+                return None, "", "تعذر التحقق من جلسة هذا الجهاز."
+            self.touch_user(row["user_id"])
+            return self._hydrate_user(row), "", ""
+
+        raw_secret = secrets.token_urlsafe(32)
+        uid = uuid.uuid4().hex[:16]
+        self._exec(
+            """
+            INSERT INTO app_users
+            (user_id, device_id, device_secret_hash, display_name, role, settings_json, created_at, last_seen)
+            VALUES (?, ?, ?, ?, 'device', ?, ?, ?)
+            """,
+            (
+                uid,
+                clean_id,
+                self._hash_device_secret(raw_secret),
+                (display_name or "").strip()[:40] or "قارئ",
+                json.dumps(DEFAULT_SETTINGS, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        return self.get_user(uid), raw_secret, ""
+
+    def check_auth_rate_limit(self, bucket: str, identifier: str,
+                              max_attempts: int = 6, window_sec: int = 900) -> tuple[bool, int]:
+        """Return (allowed, retry_after_sec) for brute-force auth protection."""
+        key = f"auth_rl:{bucket}:{hashlib.sha256(identifier.encode('utf-8')).hexdigest()[:24]}"
+        rec = self.get_system_kv(key)
+        if not isinstance(rec, dict):
+            return True, 0
+        now = time.time()
+        attempts = [float(t) for t in rec.get("ts", []) if now - float(t) < window_sec]
+        if len(attempts) >= max_attempts:
+            oldest = min(attempts)
+            retry = max(1, int(window_sec - (now - oldest)))
+            return False, retry
+        return True, 0
+
+    def record_auth_failure(self, bucket: str, identifier: str, window_sec: int = 900):
+        key = f"auth_rl:{bucket}:{hashlib.sha256(identifier.encode('utf-8')).hexdigest()[:24]}"
+        rec = self.get_system_kv(key)
+        now = time.time()
+        attempts = [float(t) for t in (rec.get("ts", []) if isinstance(rec, dict) else []) if now - float(t) < window_sec]
+        attempts.append(now)
+        self.set_system_kv(key, {"ts": attempts[-20:]})
+
+    def clear_auth_failures(self, bucket: str, identifier: str):
+        key = f"auth_rl:{bucket}:{hashlib.sha256(identifier.encode('utf-8')).hexdigest()[:24]}"
+        if self.get_system_kv(key) is not None:
+            self.set_system_kv(key, {})
 
     def count_admins(self) -> int:
         row = self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE role='admin'")
@@ -350,7 +442,7 @@ class AppControlStore:
     @staticmethod
     def _hash_email_otp(email: str, purpose: str, code: str) -> str:
         msg = f"{email.strip().lower()}:{purpose.strip()}:{code.strip()}".encode("utf-8")
-        return hmac.new(_JWT_SECRET, msg, hashlib.sha256).hexdigest()
+        return hmac.new(get_jwt_secret_bytes(), msg, hashlib.sha256).hexdigest()
 
     def create_email_otp(self, email: str, purpose: str = "register",
                          ttl_sec: int = 600, cooldown_sec: int = 45) -> tuple[Optional[str], str]:
@@ -489,7 +581,9 @@ class AppControlStore:
         params = []
         if filter_type == "banned":
             clauses.append("is_banned=1")
-        elif filter_type in ("vip", "admin", "guest", "user"):
+        elif filter_type == "guest":
+            clauses.append("role IN ('guest', 'device')")
+        elif filter_type in ("vip", "admin", "user", "device"):
             clauses.append("role=?")
             params.append(filter_type)
         if search.strip():

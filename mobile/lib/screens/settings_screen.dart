@@ -44,108 +44,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  void _openVerifyEmailDialog(String email) {
-    final otpCtrl = TextEditingController();
-    String msg = '';
-    String err = '';
-    bool busy = false;
-    bool sent = false;
-
-    showDialog(
-      context: context,
-      builder: (dCtx) => StatefulBuilder(
-        builder: (ctx, setD) => AlertDialog(
-          title: const Text('توثيق البريد الإلكتروني'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text('البريد: $email', style: const TextStyle(fontSize: 12)),
-              const SizedBox(height: 10),
-              OutlinedButton.icon(
-                onPressed: busy
-                    ? null
-                    : () async {
-                        setD(() {
-                          busy = true;
-                          err = '';
-                          msg = '';
-                        });
-                        try {
-                          final m = await widget.state.sendEmailVerificationCode(
-                            email: email,
-                            purpose: 'verify_account',
-                            displayName: widget.state.user?.displayName ?? '',
-                          );
-                          setD(() {
-                            sent = true;
-                            msg = m;
-                          });
-                        } catch (e) {
-                          setD(() => err = e.toString());
-                        } finally {
-                          setD(() => busy = false);
-                        }
-                      },
-                icon: const Icon(Icons.mark_email_read_outlined, size: 18),
-                label: Text(sent ? 'إعادة إرسال الرمز' : 'إرسال رمز التحقق الآن'),
-              ),
-              if (sent) ...[
-                const SizedBox(height: 10),
-                TextField(
-                  controller: otpCtrl,
-                  keyboardType: TextInputType.number,
-                  maxLength: 6,
-                  textAlign: TextAlign.center,
-                  decoration: const InputDecoration(
-                    labelText: 'أدخل الرمز (6 أرقام)',
-                    counterText: '',
-                  ),
-                ),
-              ],
-              if (msg.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(msg, style: const TextStyle(color: NaqaaColors.emeraldBright, fontSize: 12)),
-              ],
-              if (err.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(err, style: const TextStyle(color: NaqaaColors.danger, fontSize: 12)),
-              ],
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(dCtx), child: const Text('إغلاق')),
-            if (sent)
-              FilledButton(
-                onPressed: busy
-                    ? null
-                    : () async {
-                        setD(() {
-                          busy = true;
-                          err = '';
-                        });
-                        try {
-                          await widget.state.verifyCurrentEmail(otpCtrl.text.trim());
-                          if (dCtx.mounted) Navigator.pop(dCtx);
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('تم توثيق البريد الإلكتروني بنجاح.')),
-                            );
-                          }
-                        } catch (e) {
-                          setD(() => err = e.toString());
-                        } finally {
-                          setD(() => busy = false);
-                        }
-                      },
-                child: const Text('تأكيد'),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
   void _showSupportDialog() {
     showDialog(
       context: context,
@@ -255,8 +153,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final u = widget.state.user;
-    final s = u?.settings;
-    final quality = s?.quality ?? 'medium';
+    final s = widget.state.effectiveSettings;
+    final quality = s.quality;
+    final connected = widget.state.api.token.isNotEmpty;
     final str = AppStrings(widget.state.languageCode == 'en');
 
     return SafeArea(
@@ -280,62 +179,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     CircleAvatar(
                       radius: 26,
                       backgroundColor: NaqaaColors.emerald.withValues(alpha: 0.2),
-                      child: const Icon(Icons.person, color: NaqaaColors.emeraldBright),
+                      child: const Icon(Icons.auto_awesome_rounded,
+                          color: NaqaaColors.goldSoft),
                     ),
                     const SizedBox(width: 14),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(u?.displayName ?? 'مستخدم',
-                              style:
-                                  const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-                          Row(
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  u?.email ?? (str.en ? 'Quick Guest Account' : 'حساب سريع'),
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurface
-                                        .withValues(alpha: 0.65),
-                                  ),
-                                ),
-                              ),
-                              if (u?.email != null && u!.email!.isNotEmpty) ...[
-                                const SizedBox(width: 6),
-                                Icon(
-                                  u.emailVerified ? Icons.verified_rounded : Icons.warning_amber_rounded,
-                                  size: 14,
-                                  color: u.emailVerified ? NaqaaColors.emeraldBright : NaqaaColors.warning,
-                                ),
-                              ],
-                            ],
+                          Text(
+                            str.en ? 'Direct Sanctuary Access' : 'وصول مباشر بلا حساب',
+                            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15.5),
                           ),
-                          if (u?.email != null && u!.email!.isNotEmpty && !u.emailVerified)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 4),
-                              child: InkWell(
-                                onTap: () => _openVerifyEmailDialog(u.email!),
-                                child: const Text(
-                                  'البريد غير موثّق · اضغط لتوثيقه الآن',
-                                  style: TextStyle(
-                                    color: NaqaaColors.warning,
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
+                          const SizedBox(height: 2),
+                          Text(
+                            connected
+                                ? (str.en
+                                    ? 'Synced automatically with Naqaa Cloud'
+                                    : 'جلسة تلقائية مربوطة بالخادم لحفظ تلاواتك')
+                                : (str.en
+                                    ? 'Offline preferences saved locally'
+                                    : 'يعمل مباشرة دون تسجيل دخول أو كلمة مرور'),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurface
+                                  .withValues(alpha: 0.68),
                             ),
+                          ),
                         ],
                       ),
                     ),
                     Chip(
-                      label: Text((u?.role ?? 'user').toUpperCase(),
-                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800)),
+                      label: Text(
+                        u?.role == 'vip'
+                            ? 'VIP'
+                            : (connected ? (str.en ? 'SYNCED' : 'متصل') : (str.en ? 'LOCAL' : 'تلقائي')),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                          color: NaqaaColors.emeraldMint,
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -393,7 +279,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     secondary: const Icon(Icons.auto_fix_high_outlined,
                         color: NaqaaColors.emeraldBright),
                     title: Text(str.autoFatihaLabel),
-                    value: s?.removeFatiha ?? true,
+                    value: s.removeFatiha,
                     onChanged: (v) => widget.state.updateUserSettings(removeFatiha: v),
                   ),
                   const Divider(height: 1),
@@ -471,23 +357,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ],
               ),
-            ),
-          ),
-
-          const SizedBox(height: 18),
-
-          StaggeredReveal(
-            index: 4,
-            child: OutlinedButton.icon(
-              style: OutlinedButton.styleFrom(
-                foregroundColor: NaqaaColors.danger,
-                side: BorderSide(color: NaqaaColors.danger.withValues(alpha: 0.45)),
-                padding: const EdgeInsets.symmetric(vertical: 14),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-              ),
-              onPressed: () => widget.state.logout(),
-              icon: const Icon(Icons.logout_rounded),
-              label: Text(str.logoutLabel),
             ),
           ),
         ],

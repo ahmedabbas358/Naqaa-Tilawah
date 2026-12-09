@@ -68,7 +68,7 @@ export default function AdminDashboardPage() {
         const tok = getStoredToken();
         if (tok && init.admin_initialized) {
           const me = await adminApi.getMe();
-          if (me.user.role === "admin") {
+          if (me.user.role === "admin" && !me.user.is_banned) {
             setAdminUser(me.user);
             await loadAll();
           } else {
@@ -85,6 +85,15 @@ export default function AdminDashboardPage() {
       active = false;
     };
   }, [loadAll]);
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setStoredToken("");
+      setAdminUser(null);
+    };
+    window.addEventListener("naqaa-admin-unauthorized", onUnauthorized);
+    return () => window.removeEventListener("naqaa-admin-unauthorized", onUnauthorized);
+  }, []);
 
   if (booting) {
     return (
@@ -111,7 +120,7 @@ export default function AdminDashboardPage() {
   const navItems: Array<{ id: TabId; label: string; icon: typeof LayoutDashboard }> = [
     { id: "overview", label: "نظرة عامة", icon: LayoutDashboard },
     { id: "remote", label: "التحكم بالتطبيق", icon: Sliders },
-    { id: "users", label: "المستخدمون", icon: Users },
+    { id: "users", label: "الأجهزة والإدارة", icon: Users },
     { id: "jobs", label: "المعالجات", icon: ListMusic },
     { id: "ml", label: "التعلم الآلي", icon: Brain },
   ];
