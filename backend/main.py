@@ -108,6 +108,16 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(_request: Request, exc: Exception):
+    import logging
+    logging.getLogger("naqaa.api").exception("Unhandled API exception: %s", type(exc).__name__)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": sanitize_public_error(exc, "حدث خطأ داخلي في الخادم؛ يرجى المحاولة مجدداً.")},
+    )
+
 _DEFAULT_CORS_ORIGINS = [
     "https://naqaa-tilawah.vercel.app",
     "http://localhost:3000",

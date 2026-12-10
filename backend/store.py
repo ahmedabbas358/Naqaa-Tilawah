@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -126,7 +127,10 @@ class AppControlStore:
         )
 
     def _sql(self, query: str) -> str:
-        return query.replace("?", "%s") if self.is_postgres else query
+        if not self.is_postgres:
+            return query
+        # Escape literal '%' (e.g., inside SQL strings) while keeping '%s'/'%b'/'%t'/'%%' intact
+        return re.sub(r"%%|%(?![sbt]\b)", "%%", query).replace("?", "%s")
 
     def _run_with_retry(self, fn):
         with self._lock:
@@ -141,7 +145,11 @@ class AppControlStore:
     def _exec(self, query: str, params: tuple = ()):
         def _do():
             cur = self._conn.cursor()
-            cur.execute(self._sql(query), params)
+            sql_q = self._sql(query)
+            if params:
+                cur.execute(sql_q, params)
+            else:
+                cur.execute(sql_q)
             if not self.is_postgres:
                 self._conn.commit()
             return cur
@@ -150,7 +158,11 @@ class AppControlStore:
     def _fetchone(self, query: str, params: tuple = ()) -> Optional[dict]:
         def _do():
             cur = self._conn.cursor()
-            cur.execute(self._sql(query), params)
+            sql_q = self._sql(query)
+            if params:
+                cur.execute(sql_q, params)
+            else:
+                cur.execute(sql_q)
             row = cur.fetchone()
             return dict(row) if row is not None else None
         return self._run_with_retry(_do)
@@ -158,7 +170,11 @@ class AppControlStore:
     def _fetchall(self, query: str, params: tuple = ()) -> list:
         def _do():
             cur = self._conn.cursor()
-            cur.execute(self._sql(query), params)
+            sql_q = self._sql(query)
+            if params:
+                cur.execute(sql_q, params)
+            else:
+                cur.execute(sql_q)
             return [dict(r) for r in cur.fetchall()]
         return self._run_with_retry(_do)
 
@@ -1558,7 +1574,7 @@ class AppControlStore:
 
     def list_telegram_active_ids(self) -> list:
         rows = self._fetchall(
-            "SELECT telegram_id, user_id FROM app_users WHERE is_banned=0 AND (platform='telegram' OR user_id LIKE 'tg_%' OR (telegram_id IS NOT NULL AND telegram_id!=''))"
+            "SELECT telegram_id, user_id FROM app_users WHERE is_banned=0 AND (platform='telegram' OR SUBSTR(user_id, 1, 3)='tg_' OR (telegram_id IS NOT NULL AND telegram_id!=''))"
         )
         out = []
         for r in rows:
@@ -1578,9 +1594,9 @@ class AppControlStore:
         elif filter_type == "guest":
             clauses.append("role IN ('guest', 'device')")
         elif filter_type == "app":
-            clauses.append("(platform='app' OR (device_id IS NOT NULL AND user_id NOT LIKE 'tg_%'))")
+            clauses.append("(platform='app' OR (device_id IS NOT NULL AND SUBSTR(user_id, 1, 3) != 'tg_'))")
         elif filter_type == "telegram":
-            clauses.append("(platform='telegram' OR user_id LIKE 'tg_%' OR (telegram_id IS NOT NULL AND telegram_id!=''))")
+            clauses.append("(platform='telegram' OR SUBSTR(user_id, 1, 3)='tg_' OR (telegram_id IS NOT NULL AND telegram_id!=''))")
         elif filter_type in ("vip", "admin", "user", "device"):
             clauses.append("role=?")
             params.append(filter_type)
@@ -1790,14 +1806,14 @@ class AppControlStore:
         u_24h = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE last_seen>=?", (day_ago,))["c"])
         u_vip = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE role='vip'")["c"])
         u_banned = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE is_banned=1")["c"])
-        u_telegram = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE platform='telegram' OR user_id LIKE 'tg_%'")["c"])
-        u_app = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE (platform='app' OR device_id IS NOT NULL) AND user_id NOT LIKE 'tg_%' AND role!='admin'")["c"])
+        u_telegram = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE platform='telegram' OR SUBSTR(user_id, 1, 3)='tg_'")["c"])
+        u_app = int(self._fetchone("SELECT COUNT(*) AS c FROM app_users WHERE (platform='app' OR device_id IS NOT NULL) AND SUBSTR(user_id, 1, 3) != 'tg_' AND role!='admin'")["c"])
 
         j_total = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs")["c"])
         j_ok = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE status='completed'")["c"])
         j_fail = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE status='failed'")["c"])
         j_active = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE status IN ('queued','processing')")["c"])
-        j_tg = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE source_type LIKE 'telegram%' OR user_id LIKE 'tg_%'")["c"])
+        j_tg = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE SUBSTR(source_type, 1, 8)='telegram' OR SUBSTR(user_id, 1, 3)='tg_'")["c"])
         dur_row = self._fetchone("SELECT COALESCE(SUM(duration_sec), 0.0) AS s FROM app_jobs WHERE status='completed'")
         pur_row = self._fetchone("SELECT COALESCE(AVG(purity_score), 0.0) AS p FROM app_jobs WHERE status='completed' AND purity_score>0")
 

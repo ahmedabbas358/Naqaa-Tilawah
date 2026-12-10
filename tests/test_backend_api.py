@@ -1580,6 +1580,25 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
                 json={"filename": "rec.wav", "total_bytes": 4096, "total_chunks": 1, "mode": "clean", "output_format": "flac"},
             )
             self.assertEqual(r_flac_blocked.status_code, 402, msg=r_flac_blocked.text)
+
+            # 5. Admin user filters & overview/billing Postgres SQL compatibility (no raw LIKE '%'' error)
+            for flt in ("all", "app", "telegram", "vip", "admin", "banned"):
+                rf = c_adm.get(f"/api/v1/admin/users?filter_type={flt}", headers=adm_h)
+                self.assertEqual(rf.status_code, 200, msg=f"filter={flt}: {rf.text}")
+            self.assertEqual(c_adm.get("/api/v1/admin/overview", headers=adm_h).status_code, 200)
+            self.assertEqual(c_adm.get("/api/v1/admin/billing/dashboard", headers=adm_h).status_code, 200)
+
+            orig_pg = app_store.is_postgres
+            try:
+                app_store.is_postgres = True
+                self.assertIn("%%", app_store._sql("SELECT COUNT(*) FROM app_users WHERE user_id LIKE 'tg_%' AND role=?"))
+                self.assertIn("%s", app_store._sql("SELECT COUNT(*) FROM app_users WHERE user_id LIKE 'tg_%' AND role=?"))
+                self.assertEqual(
+                    app_store._sql("SELECT * FROM license_keys WHERE key_code=%s FOR UPDATE"),
+                    "SELECT * FROM license_keys WHERE key_code=%s FOR UPDATE",
+                )
+            finally:
+                app_store.is_postgres = orig_pg
         finally:
             c_adm.patch(
                 "/api/v1/admin/config",

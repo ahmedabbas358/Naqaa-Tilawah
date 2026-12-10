@@ -11,6 +11,7 @@ import glob
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -79,7 +80,9 @@ class BotDatabase:
         )
 
     def _sql(self, query: str) -> str:
-        return query.replace("?", "%s") if self.is_postgres else query
+        if not self.is_postgres:
+            return query
+        return re.sub(r"%%|%(?![sbt]\b)", "%%", query).replace("?", "%s")
 
     def _run_with_retry(self, fn):
         with self._lock:
@@ -94,7 +97,11 @@ class BotDatabase:
     def _exec(self, query: str, params: tuple = ()):
         def _do():
             cur = self._conn.cursor()
-            cur.execute(self._sql(query), params)
+            sql_q = self._sql(query)
+            if params:
+                cur.execute(sql_q, params)
+            else:
+                cur.execute(sql_q)
             if not self.is_postgres:
                 self._conn.commit()
             return cur
@@ -103,7 +110,11 @@ class BotDatabase:
     def _fetchone(self, query: str, params: tuple = ()) -> Optional[dict]:
         def _do():
             cur = self._conn.cursor()
-            cur.execute(self._sql(query), params)
+            sql_q = self._sql(query)
+            if params:
+                cur.execute(sql_q, params)
+            else:
+                cur.execute(sql_q)
             row = cur.fetchone()
             return dict(row) if row is not None else None
         return self._run_with_retry(_do)
@@ -111,7 +122,11 @@ class BotDatabase:
     def _fetchall(self, query: str, params: tuple = ()) -> list:
         def _do():
             cur = self._conn.cursor()
-            cur.execute(self._sql(query), params)
+            sql_q = self._sql(query)
+            if params:
+                cur.execute(sql_q, params)
+            else:
+                cur.execute(sql_q)
             return [dict(r) for r in cur.fetchall()]
         return self._run_with_retry(_do)
 
@@ -660,7 +675,7 @@ class BotDatabase:
         elif filter_type == "admin":
             clauses.append("role='admin'")
         elif filter_type == "telegram":
-            clauses.append("(platform='telegram' OR user_id LIKE 'tg_%')")
+            clauses.append("(platform='telegram' OR SUBSTR(user_id, 1, 3)='tg_')")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         total = int(self._fetchone(f"SELECT COUNT(*) AS c FROM app_users {where}")["c"])
         rows = self._fetchall(
@@ -671,7 +686,7 @@ class BotDatabase:
 
     def get_active_user_ids(self) -> list:
         rows = self._fetchall(
-            "SELECT telegram_id, user_id FROM app_users WHERE is_banned=0 AND (platform='telegram' OR user_id LIKE 'tg_%')"
+            "SELECT telegram_id, user_id FROM app_users WHERE is_banned=0 AND (platform='telegram' OR SUBSTR(user_id, 1, 3)='tg_')"
         )
         out = []
         for r in rows:
