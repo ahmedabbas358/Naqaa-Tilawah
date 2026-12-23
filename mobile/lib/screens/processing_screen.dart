@@ -126,23 +126,80 @@ class _ProcessingScreenState extends State<ProcessingScreen> {
                   showPlayhead: false,
                 ),
                 const Spacer(),
-                if (job?.status == 'failed' || job?.status == 'canceled')
+                if (widget.state.pollWarning.isNotEmpty &&
+                    job?.status != 'failed' &&
+                    job?.status != 'canceled') ...[
                   Container(
                     width: double.infinity,
-                    padding: const EdgeInsets.all(14),
+                    margin: const EdgeInsets.only(bottom: 12),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                     decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(16),
-                      color: NaqaaColors.danger.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(12),
+                      color: NaqaaColors.gold.withValues(alpha: 0.16),
+                      border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.45)),
                     ),
-                    child: Text(
-                      job?.status == 'canceled'
-                          ? 'تم إلغاء هذه المعالجة.'
-                          : (job!.errorMsg.isNotEmpty
-                              ? job.errorMsg
-                              : 'تعذرت معالجة هذا الملف؛ يرجى التحقق والمحاولة مجدداً.'),
-                      style: const TextStyle(color: Color(0xFFFFB4B0)),
-                      textAlign: TextAlign.center,
+                    child: Row(
+                      children: [
+                        const Icon(Icons.wifi_off_rounded, color: NaqaaColors.goldSoft, size: 17),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            widget.state.pollWarning,
+                            style: const TextStyle(color: NaqaaColors.goldSoft, fontSize: 11.5),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () => widget.state.retryPollActiveJob(),
+                          child: const Text('فحص الآن', style: TextStyle(color: Colors.white, fontSize: 11.5)),
+                        ),
+                      ],
                     ),
+                  ),
+                ],
+                if (job?.status == 'failed' || job?.status == 'canceled')
+                  Column(
+                    children: [
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(16),
+                          color: NaqaaColors.danger.withValues(alpha: 0.16),
+                        ),
+                        child: Text(
+                          job?.status == 'canceled'
+                              ? 'تم إلغاء هذه المعالجة.'
+                              : (job!.errorMsg.isNotEmpty
+                                  ? job.errorMsg
+                                  : 'تعذرت معالجة هذا الملف؛ يرجى التحقق والمحاولة مجدداً.'),
+                          style: const TextStyle(color: Color(0xFFFFB4B0)),
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      SizedBox(
+                        width: double.infinity,
+                        height: 48,
+                        child: FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: NaqaaColors.emeraldBright,
+                            foregroundColor: Colors.white,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                          ),
+                          onPressed: () {
+                            widget.state.clearActiveJob();
+                            widget.onCancel();
+                          },
+                          icon: const Icon(Icons.refresh_rounded),
+                          label: const Text(
+                            'إعادة المحاولة / تعديل الخيارات',
+                            style: TextStyle(fontWeight: FontWeight.w800),
+                          ),
+                        ),
+                      ),
+                    ],
                   )
                 else
                   Column(

@@ -649,10 +649,10 @@ class _BeforeAfterMetric extends StatelessWidget {
       children: [
         Text(
           value,
-          style: const TextStyle(
+          style: TextStyle(
             fontWeight: FontWeight.w800,
             fontSize: 12,
-            color: NaqaaColors.emeraldMint,
+            color: NaqaaColors.emeraldAdaptive(context),
           ),
         ),
         const SizedBox(height: 2),

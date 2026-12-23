@@ -413,8 +413,6 @@ class HomeScreen extends StatelessWidget {
                   const SizedBox(height: 12),
                 ],
 
-                  const SizedBox(height: 12),
-
                 if (state.resumableJob != null && state.currentPlayingJob == null) ...[
                   StaggeredReveal(
                     index: 3,

@@ -1327,8 +1327,6 @@ class AppControlStore:
         )
         return self.get_payment_transaction(tx_id)
 
-        return self._fetchone("SELECT * FROM payment_transactions WHERE tx_id=?", (tx_id,))
-
     def find_latest_transaction_by_token_hash(self, token_hash: str) -> Optional[dict]:
         clean = (token_hash or "").strip()
         if not clean:

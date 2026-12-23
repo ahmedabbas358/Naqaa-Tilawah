@@ -28,6 +28,32 @@ class YoutubeLocalPuller {
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36';
   static final RegExp _dlPctRe = RegExp(r'\[download\]\s+(\d+(?:\.\d+)?)%');
   static final Map<String, YoutubeVideoPreview> _previewCache = {};
+  static Process? _activeDesktopProc;
+  static bool _cancelRequested = false;
+
+  static Future<void> cancelMetadata() async {
+    if (Platform.isAndroid) {
+      try {
+        await _androidYtChannel.invokeMethod('cancelMeta');
+      } catch (_) {}
+    }
+  }
+
+  static Future<void> cancelPull() async {
+    _cancelRequested = true;
+    final proc = _activeDesktopProc;
+    _activeDesktopProc = null;
+    if (proc != null) {
+      try {
+        proc.kill();
+      } catch (_) {}
+    }
+    if (Platform.isAndroid) {
+      try {
+        await _androidYtChannel.invokeMethod('cancelPull');
+      } catch (_) {}
+    }
+  }
 
   static bool get _isDesktop =>
       Platform.isWindows || Platform.isLinux || Platform.isMacOS;
@@ -250,21 +276,41 @@ class YoutubeLocalPuller {
   }
 
   static String _sanitizeYtError(String raw) {
+    final up = raw.toUpperCase();
     final low = raw.toLowerCase();
-    if (low.contains('sign in') ||
+    if (up.contains('CANCELED')) {
+      return 'تم إلغاء سحب المقطع.';
+    }
+    if (up.contains('DISK_FULL') || low.contains('no space left')) {
+      return 'المساحة التخزينية في الجهاز ممتلئة؛ حرّر مساحة ثم حاول مجدداً.';
+    }
+    if (up.contains('FILE_TOO_LARGE') || low.contains('larger than max-filesize')) {
+      return 'حجم المقطع يتجاوز الحد الأقصى المسموح به حالياً.';
+    }
+    if (up.contains('RUNTIME_INIT')) {
+      return 'تعذر تشغيل محرك السحب المحلي على الجهاز. جرّب إعادة فتح التطبيق أو رفع الملف مباشرة.';
+    }
+    if (up.contains('BOT_CHECK') ||
+        low.contains('sign in') ||
         low.contains('not a bot') ||
         low.contains('cookies')) {
       return 'طلب المزود تحققاً مؤقتاً؛ حاول رابطاً آخر أو ارفع الملف من جهازك.';
     }
-    if (low.contains('private') ||
+    if (up.contains('PRIVATE_UNAVAILABLE') ||
+        low.contains('private') ||
         low.contains('unavailable') ||
         low.contains('removed')) {
       return 'هذا المقطع خاص أو غير متاح حالياً.';
     }
-    if (low.contains('403') || low.contains('forbidden')) {
+    if (up.contains('FORMAT_UNAVAILABLE') ||
+        low.contains('requested format is not available')) {
+      return 'لا يتوفر مسار صوتي متوافق لهذا الرابط؛ جرّب رابطاً آخر أو ارفع الملف.';
+    }
+    if (up.contains('HTTP_403') || low.contains('403') || low.contains('forbidden')) {
       return 'تعذر سحب المقطع بعد تجربة عدة مسارات بديلة؛ يرجى تجربة رابط آخر أو رفع الملف.';
     }
-    if (low.contains('timeout') ||
+    if (up.contains('NETWORK_TIMEOUT') ||
+        low.contains('timeout') ||
         low.contains('timed out') ||
         low.contains('socket')) {
       return 'انتهت مهلة الاتصال؛ تحقق من جودة الإنترنت وحاول مجدداً.';
@@ -285,167 +331,204 @@ class YoutubeLocalPuller {
   }) async {
     final sep = Platform.pathSeparator;
     final outTmpl = '${outDir.path}${sep}audio.%(ext)s';
+    final isYt = YoutubeUrlHelper.isYoutubeUrl(normalizedUrl);
 
     // Exact multi-client strategy rotation ported cleanly from V-Downloader (`YoutubeClientStrategy`)
-    final strategies = <List<String>>[
-      ['--extractor-args', 'youtube:player_client=ios,mweb,android_vr,default'],
-      ['--extractor-args', 'youtube:player_client=tv_embedded,android_sdkless,web_embedded,default'],
-      ['--extractor-args', 'youtube:player_client=web,mweb,android,default'],
-      ['--extractor-args', 'youtube:player_client=tv,visionos,mweb,-web', '--force-ipv4'],
-    ];
+    final strategies = isYt
+        ? <List<String>>[
+            ['--extractor-args', 'youtube:player_client=android_vr,tv,default'],
+            ['--extractor-args', 'youtube:player_client=ios,mweb,android_vr,default'],
+            ['--extractor-args', 'youtube:player_client=tv_embedded,android_sdkless,web_embedded,default'],
+            ['--extractor-args', 'youtube:player_client=web,mweb,android,default'],
+            ['--extractor-args', 'youtube:player_client=tv,visionos,mweb,-web', '--force-ipv4'],
+          ]
+        : <List<String>>[[]];
+    final formatSelectors = const ['ba[ext=m4a]/ba[ext=webm]/ba/b', 'bestaudio/best'];
 
     String lastErr = 'تعذر سحب المقطع محلياً.';
 
     for (var sIdx = 0; sIdx < strategies.length; sIdx++) {
-      for (final entity in outDir.listSync()) {
-        if (entity is File) {
-          try {
-            entity.deleteSync();
-          } catch (_) {}
-        }
-      }
-
-      onStatus?.call(
-        sIdx == 0
-            ? 'جاري سحب الصوت محلياً من جهازك بأعلى دقة...'
-            : 'تجربة مسار استخراج بديل محلياً (${sIdx + 1}/${strategies.length})...',
-      );
-
-      final guard = NaqaaSecurityShield.validateUserMediaUrl(normalizedUrl);
-      if (!guard.ok) {
-        throw Exception(guard.error);
-      }
-
-      final args = <String>[
-        ...runner.prefixArgs,
-        '--ignore-config',
-        '--no-playlist',
-        '--no-warnings',
-        '--no-mtime',
-        '--newline',
-        '--progress',
-        '--no-part',
-        '--no-simulate',
-        '--geo-bypass',
-        '--user-agent',
-        _browserUa,
-        '--add-header',
-        'Accept-Language: en-US,en;q=0.9,ar;q=0.8',
-        '--add-header',
-        'Sec-Fetch-Mode: navigate',
-        '--socket-timeout',
-        '25',
-        '--retries',
-        '5',
-        '--fragment-retries',
-        '5',
-        '--file-access-retries',
-        '3',
-        '--max-filesize',
-        '${(maxBytes / (1024 * 1024)).floor()}M',
-        '-f',
-        'ba[ext=m4a]/ba[ext=webm]/ba/b',
-        ...strategies[sIdx],
-        '--print',
-        'after_move:NAQAA_TITLE:%(title)s',
-        '--print',
-        'after_move:NAQAA_FILE:%(filepath)s',
-        '-o',
-        outTmpl,
-        '--',
-        guard.cleanUrl,
-      ];
-
-      final proc = await Process.start(runner.executable, args);
-      String parsedTitle = '';
-      String parsedFile = '';
-      final errBuf = StringBuffer();
-
-      final outSub = proc.stdout
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen((line) {
-        final clean = line.trim();
-        if (clean.startsWith('NAQAA_TITLE:')) {
-          parsedTitle = clean.substring('NAQAA_TITLE:'.length).trim();
-        } else if (clean.startsWith('NAQAA_FILE:')) {
-          parsedFile = clean.substring('NAQAA_FILE:'.length).trim();
-        } else {
-          final m = _dlPctRe.firstMatch(clean);
-          if (m != null) {
-            final pct = double.tryParse(m.group(1) ?? '');
-            if (pct != null) {
-              onProgress?.call((pct / 100.0).clamp(0.02, 0.98));
-            }
+      if (_cancelRequested) throw Exception('CANCELED');
+      for (var fIdx = 0; fIdx < formatSelectors.length; fIdx++) {
+        if (_cancelRequested) throw Exception('CANCELED');
+        for (final entity in outDir.listSync()) {
+          if (entity is File) {
+            try {
+              entity.deleteSync();
+            } catch (_) {}
           }
         }
-      });
 
-      final errSub = proc.stderr
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen((line) {
-        final clean = line.trim();
-        if (clean.isNotEmpty) {
-          if (errBuf.isNotEmpty) errBuf.write('\n');
-          errBuf.write(clean);
-        }
-      });
-
-      final code = await proc.exitCode.timeout(
-        const Duration(minutes: 6),
-        onTimeout: () {
-          proc.kill();
-          return -1;
-        },
-      );
-      await outSub.cancel();
-      await errSub.cancel();
-
-      File? targetFile;
-      if (parsedFile.isNotEmpty) {
-        final f = File(parsedFile);
-        if (f.existsSync() && f.lengthSync() > 8192) {
-          targetFile = f;
-        }
-      }
-      targetFile ??= outDir
-          .listSync()
-          .whereType<File>()
-          .where((f) => !f.path.endsWith('.part') && f.lengthSync() > 8192)
-          .fold<File?>(
-            null,
-            (best, f) =>
-                (best == null || f.lengthSync() > best.lengthSync()) ? f : best,
-          );
-
-      if (code == 0 && targetFile != null) {
-        final size = targetFile.lengthSync();
-        if (size > maxBytes) {
-          throw Exception(
-            'حجم المقطع يتجاوز الحد الأقصى المسموح (${(maxBytes / (1024 * 1024)).round()} MB).',
-          );
-        }
-        onProgress?.call(1.0);
-        final dot = targetFile.path.lastIndexOf('.');
-        final ext = dot != -1 ? targetFile.path.substring(dot) : '.m4a';
-        final finalFile = targetFile;
-        return PulledYoutubeAudio(
-          openStream: () => finalFile.openRead().map(Uint8List.fromList),
-          totalBytes: size,
-          filename: _sanitizeFilename(parsedTitle, ext),
-          title: parsedTitle.isNotEmpty ? parsedTitle : 'تلاوة من يوتيوب',
-          engineUsed: 'yt-dlp',
-          cleanup: () async {
-            if (outDir.existsSync()) {
-              await outDir.delete(recursive: true);
-            }
-          },
+        onStatus?.call(
+          fIdx > 0
+              ? 'اختيار جودة صوت بديلة تلقائياً...'
+              : (sIdx == 0
+                  ? 'جاري سحب الصوت محلياً من جهازك بأعلى دقة...'
+                  : 'تجربة مسار استخراج بديل محلياً (${sIdx + 1}/${strategies.length})...'),
         );
-      }
 
-      if (errBuf.isNotEmpty) {
-        lastErr = _sanitizeYtError(errBuf.toString());
+        final guard = NaqaaSecurityShield.validateUserMediaUrl(normalizedUrl);
+        if (!guard.ok) {
+          throw Exception(guard.error);
+        }
+
+        final args = <String>[
+          ...runner.prefixArgs,
+          '--ignore-config',
+          '--no-playlist',
+          '--no-warnings',
+          '--no-mtime',
+          '--no-cache-dir',
+          '--no-check-certificates',
+          '--newline',
+          '--progress',
+          '--no-part',
+          '--no-simulate',
+          '--geo-bypass',
+          '--add-header',
+          'Accept-Language: en-US,en;q=0.9,ar;q=0.8',
+          // Critical V-Downloader parity: YouTube MUST keep yt-dlp native per-client UA!
+          if (!isYt) ...[
+            '--user-agent',
+            _browserUa,
+            '--add-header',
+            'Sec-Fetch-Mode: navigate',
+          ],
+          '--socket-timeout',
+          '25',
+          '--retries',
+          '8',
+          '--fragment-retries',
+          '8',
+          '--file-access-retries',
+          '3',
+          '--max-filesize',
+          '${(maxBytes / (1024 * 1024)).floor()}M',
+          '-f',
+          formatSelectors[fIdx],
+          ...strategies[sIdx],
+          '--print',
+          'after_move:NAQAA_TITLE:%(title)s',
+          '--print',
+          'after_move:NAQAA_FILE:%(filepath)s',
+          '-o',
+          outTmpl,
+          '--',
+          guard.cleanUrl,
+        ];
+
+        final proc = await Process.start(runner.executable, args);
+        _activeDesktopProc = proc;
+        String parsedTitle = '';
+        String parsedFile = '';
+        final errBuf = StringBuffer();
+
+        final outSub = proc.stdout
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .transform(const LineSplitter())
+            .listen((line) {
+          final clean = line.trim();
+          if (clean.startsWith('NAQAA_TITLE:')) {
+            parsedTitle = clean.substring('NAQAA_TITLE:'.length).trim();
+          } else if (clean.startsWith('NAQAA_FILE:')) {
+            parsedFile = clean.substring('NAQAA_FILE:'.length).trim();
+          } else {
+            final m = _dlPctRe.firstMatch(clean);
+            if (m != null) {
+              final pct = double.tryParse(m.group(1) ?? '');
+              if (pct != null) {
+                onProgress?.call((pct / 100.0).clamp(0.02, 0.98));
+              }
+            }
+          }
+        });
+
+        final errSub = proc.stderr
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .transform(const LineSplitter())
+            .listen((line) {
+          final clean = line.trim();
+          if (clean.isNotEmpty) {
+            if (errBuf.isNotEmpty) errBuf.write('\n');
+            errBuf.write(clean);
+          }
+        });
+
+        int code = -1;
+        try {
+          code = await proc.exitCode.timeout(
+            const Duration(minutes: 6),
+            onTimeout: () {
+              proc.kill();
+              return -1;
+            },
+          );
+        } finally {
+          if (identical(_activeDesktopProc, proc)) {
+            _activeDesktopProc = null;
+          }
+          await outSub.cancel();
+          await errSub.cancel();
+        }
+
+        if (_cancelRequested) throw Exception('CANCELED');
+
+        File? targetFile;
+        if (parsedFile.isNotEmpty) {
+          final f = File(parsedFile);
+          if (f.existsSync() && f.lengthSync() > 4096) {
+            targetFile = f;
+          }
+        }
+        targetFile ??= outDir
+            .listSync()
+            .whereType<File>()
+            .where((f) =>
+                !f.path.endsWith('.part') &&
+                !f.path.endsWith('.ytdl') &&
+                !f.path.endsWith('.tmp') &&
+                !f.path.endsWith('.json') &&
+                f.lengthSync() > 4096)
+            .fold<File?>(
+              null,
+              (best, f) =>
+                  (best == null || f.lengthSync() > best.lengthSync()) ? f : best,
+            );
+
+        if (code == 0 && targetFile != null) {
+          final size = targetFile.lengthSync();
+          if (size > maxBytes) {
+            throw Exception(
+              'حجم المقطع يتجاوز الحد الأقصى المسموح (${(maxBytes / (1024 * 1024)).round()} MB).',
+            );
+          }
+          onProgress?.call(1.0);
+          final dot = targetFile.path.lastIndexOf('.');
+          final ext = dot != -1 ? targetFile.path.substring(dot) : '.m4a';
+          final finalFile = targetFile;
+          return PulledYoutubeAudio(
+            openStream: () => finalFile.openRead().map(Uint8List.fromList),
+            totalBytes: size,
+            filename: _sanitizeFilename(parsedTitle, ext),
+            title: parsedTitle.isNotEmpty ? parsedTitle : 'تلاوة من يوتيوب',
+            engineUsed: 'yt-dlp',
+            cleanup: () async {
+              if (outDir.existsSync()) {
+                await outDir.delete(recursive: true);
+              }
+            },
+          );
+        }
+
+        final errText = errBuf.toString();
+        if (errText.isNotEmpty) {
+          lastErr = _sanitizeYtError(errText);
+        }
+        final lowErr = errText.toLowerCase();
+        if (!lowErr.contains('requested format is not available') &&
+            !lowErr.contains('no video formats')) {
+          break;
+        }
       }
     }
 
@@ -472,7 +555,9 @@ class YoutubeLocalPuller {
               ? (received + chunkSize - 1).clamp(received, expectedBytes - 1)
               : (received + chunkSize - 1);
           final req = http.Request('GET', streamUri);
-          req.headers['User-Agent'] = _browserUa;
+          if (!YoutubeUrlHelper.isYoutubeUrl(streamUri.toString())) {
+            req.headers['User-Agent'] = _browserUa;
+          }
           req.headers['Range'] = 'bytes=$received-$end';
           final res = await client.send(req).timeout(const Duration(seconds: 25));
           if (res.statusCode != 200 && res.statusCode != 206) {
@@ -730,6 +815,8 @@ class YoutubeLocalPuller {
     void Function(double progress)? onProgress,
     void Function(String status)? onStatus,
   }) async {
+    _cancelRequested = false;
+    await cancelMetadata();
     final normalized = YoutubeUrlHelper.normalizeUrl(url);
     final guard = NaqaaSecurityShield.validateUserMediaUrl(normalized);
     if (!guard.ok) {
@@ -749,12 +836,16 @@ class YoutubeLocalPuller {
             onStatus: onStatus,
           );
         } catch (e) {
+          if (_cancelRequested || e.toString().toUpperCase().contains('CANCELED')) {
+            throw Exception('تم إلغاء سحب المقطع.');
+          }
           ytDlpError = _sanitizeYtError(e.toString());
         }
       }
 
       if (_isDesktop) {
         final runner = await _findOrProvisionYtDlp(onStatus: onStatus);
+        if (_cancelRequested) throw Exception('تم إلغاء سحب المقطع.');
         if (runner != null) {
           try {
             return await _pullViaLocalYtDlp(
@@ -766,10 +857,15 @@ class YoutubeLocalPuller {
               onStatus: onStatus,
             );
           } catch (e) {
+            if (_cancelRequested || e.toString().toUpperCase().contains('CANCELED')) {
+              throw Exception('تم إلغاء سحب المقطع.');
+            }
             ytDlpError = _sanitizeYtError(e.toString());
           }
         }
       }
+
+      if (_cancelRequested) throw Exception('تم إلغاء سحب المقطع.');
 
       if (!YoutubeUrlHelper.isYoutubeUrl(guard.cleanUrl)) {
         throw Exception(

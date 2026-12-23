@@ -39,6 +39,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
   String _activePreset = '';
   bool _showAdvanced = false;
   bool _submitting = false;
+  bool _cancelRequested = false;
   double _uploadFraction = 0.0;
   String _submitStatus = '';
   String _error = '';
@@ -172,6 +173,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
   @override
   void dispose() {
     _previewDebounce?.cancel();
+    YoutubeLocalPuller.cancelMetadata();
     _urlCtrl.dispose();
     _titleCtrl.dispose();
     super.dispose();
@@ -231,10 +233,21 @@ class _ProcessScreenState extends State<ProcessScreen> {
     });
   }
 
+  Future<void> _cancelCurrentSubmission() async {
+    setState(() {
+      _cancelRequested = true;
+      _submitStatus = 'جاري الإلغاء...';
+    });
+    await YoutubeLocalPuller.cancelPull();
+  }
+
   Future<void> _start() async {
+    _previewDebounce?.cancel();
+    await YoutubeLocalPuller.cancelMetadata();
     setState(() {
       _error = '';
       _submitting = true;
+      _cancelRequested = false;
       _uploadFraction = 0.0;
       _submitStatus = '';
     });
@@ -296,6 +309,12 @@ class _ProcessScreenState extends State<ProcessScreen> {
             outputFormat: _outputFormat,
             sensitivity: _sensitivity,
             silenceGap: _silenceGap,
+            isCancelled: () => _cancelRequested,
+            onChunkProgress: (done, total, _) {
+              if (mounted) {
+                setState(() => _submitStatus = 'جاري رفع الجزء $done من $total...');
+              }
+            },
             onProgress: (p) {
               if (mounted) {
                 setState(() => _uploadFraction = (0.5 + p * 0.5).clamp(0.5, 1.0));
@@ -351,6 +370,12 @@ class _ProcessScreenState extends State<ProcessScreen> {
             outputFormat: _outputFormat,
             sensitivity: _sensitivity,
             silenceGap: _silenceGap,
+            isCancelled: () => _cancelRequested,
+            onChunkProgress: (done, total, _) {
+              if (mounted) {
+                setState(() => _submitStatus = 'جاري رفع الجزء $done من $total...');
+              }
+            },
             onProgress: (p) {
               if (mounted) setState(() => _uploadFraction = p);
             },
@@ -427,7 +452,8 @@ class _ProcessScreenState extends State<ProcessScreen> {
                       ),
                     ),
                     if (widget.state.user?.isPro != true)
-                      const Icon(Icons.chevron_left_rounded, color: NaqaaColors.goldSoft, size: 18),
+                      Icon(Icons.chevron_left_rounded,
+                          color: NaqaaColors.goldAdaptive(context), size: 18),
                   ],
                 ),
               ),
@@ -695,8 +721,8 @@ class _ProcessScreenState extends State<ProcessScreen> {
                     child: ChoiceChip(
                       avatar: Icon(p.$3, size: 16,
                           color: _activePreset == p.$1
-                              ? NaqaaColors.goldSoft
-                              : NaqaaColors.emeraldBright),
+                              ? NaqaaColors.goldAdaptive(context)
+                              : NaqaaColors.emeraldAdaptive(context)),
                       label: Text(p.$2, style: const TextStyle(fontSize: 12)),
                       selected: _activePreset == p.$1,
                       onSelected: (_) => _applyPreset(p.$1),
@@ -935,7 +961,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
             ),
           ],
 
-          if (_submitting && (_submitStatus.isNotEmpty || _uploadFraction > 0)) ...[
+          if (_submitting) ...[
             const SizedBox(height: 14),
             Container(
               padding: const EdgeInsets.all(12),
@@ -947,19 +973,37 @@ class _ProcessScreenState extends State<ProcessScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Text(
-                    _submitStatus.isNotEmpty
-                        ? _submitStatus
-                        : 'جاري رفع الصوت (${(_uploadFraction * 100).round()}%)...',
-                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _submitStatus.isNotEmpty
+                              ? _submitStatus
+                              : (_uploadFraction > 0
+                                  ? 'جاري رفع الصوت (${(_uploadFraction * 100).round()}%)...'
+                                  : 'جاري تجهيز العملية...'),
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      TextButton.icon(
+                        style: TextButton.styleFrom(
+                          foregroundColor: NaqaaColors.danger,
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
+                        onPressed: _cancelRequested ? null : _cancelCurrentSubmission,
+                        icon: const Icon(Icons.close_rounded, size: 16),
+                        label: const Text('إلغاء', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
                   ClipRRect(
                     borderRadius: BorderRadius.circular(999),
                     child: LinearProgressIndicator(
                       value: _uploadFraction > 0 ? _uploadFraction : null,
                       minHeight: 6,
-                      backgroundColor: Colors.black26,
+                      backgroundColor: NaqaaColors.trackBgAdaptive(context),
                       valueColor: const AlwaysStoppedAnimation<Color>(NaqaaColors.emeraldBright),
                     ),
                   ),
@@ -1131,9 +1175,9 @@ class _ModeCard extends StatelessWidget {
                   ),
                   child: Text(
                     badge!,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 9.5,
-                      color: NaqaaColors.gold,
+                      color: NaqaaColors.goldAdaptive(context),
                       fontWeight: FontWeight.w800,
                     ),
                   ),

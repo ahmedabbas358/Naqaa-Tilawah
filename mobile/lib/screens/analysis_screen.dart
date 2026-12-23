@@ -376,7 +376,12 @@ class _GlobalAnalyticsTab extends StatelessWidget {
                     width: double.infinity,
                     child: points.isEmpty
                         ? const Center(child: Text('ستظهر المنحنيات بعد معالجة أول تلاوة.'))
-                        : CustomPaint(painter: _TrendAreaPainter(points)),
+                        : CustomPaint(
+                            painter: _TrendAreaPainter(
+                              points,
+                              isDark: Theme.of(context).brightness == Brightness.dark,
+                            ),
+                          ),
                   ),
                 ],
               ),
@@ -426,7 +431,8 @@ class _GlobalAnalyticsTab extends StatelessWidget {
 
 class _TrendAreaPainter extends CustomPainter {
   final List<double> points;
-  _TrendAreaPainter(this.points);
+  final bool isDark;
+  _TrendAreaPainter(this.points, {this.isDark = true});
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -473,12 +479,16 @@ class _TrendAreaPainter extends CustomPainter {
     );
 
     for (final pt in pts) {
-      canvas.drawCircle(pt, 5.5, Paint()..color = NaqaaColors.goldSoft);
+      canvas.drawCircle(
+        pt,
+        5.5,
+        Paint()..color = isDark ? NaqaaColors.goldSoft : NaqaaColors.goldBronze,
+      );
       canvas.drawCircle(pt, 2.8, Paint()..color = Colors.white);
     }
   }
 
   @override
   bool shouldRepaint(covariant _TrendAreaPainter oldDelegate) =>
-      oldDelegate.points != points;
+      oldDelegate.points != points || oldDelegate.isDark != isDark;
 }

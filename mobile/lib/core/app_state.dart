@@ -24,7 +24,7 @@ class OfflineQuotaExceededException implements Exception {
 class NaqaaAppState extends ChangeNotifier {
   static const String appVersion = String.fromEnvironment(
     'NAQAA_APP_VERSION',
-    defaultValue: '1.8.2',
+    defaultValue: '1.8.3',
   );
   static const String defaultApiBase = String.fromEnvironment(
     'NAQAA_API_BASE',
@@ -132,6 +132,8 @@ class NaqaaAppState extends ChangeNotifier {
   Timer? _pollTimer;
   Timer? _pollImmediateTimer;
   bool _pollInFlight = false;
+  int _consecutivePollErrors = 0;
+  String pollWarning = '';
   String lastError = '';
   String playerError = '';
   double uploadProgress = 0.0;
@@ -684,6 +686,8 @@ class NaqaaAppState extends ChangeNotifier {
     String sensitivity = 'normal',
     double silenceGap = 0.8,
     void Function(double fraction)? onProgress,
+    void Function(int doneChunks, int totalChunks, double fraction)? onChunkProgress,
+    bool Function()? isCancelled,
   }) async {
     if (api.token.isEmpty) {
       await ensureDeviceSession();
@@ -706,6 +710,8 @@ class NaqaaAppState extends ChangeNotifier {
         outputFormat: outputFormat,
         sensitivity: sensitivity,
         silenceGap: silenceGap,
+        onChunkProgress: onChunkProgress,
+        isCancelled: isCancelled,
         onProgress: (p) {
           uploadProgress = p;
           onProgress?.call(p);
@@ -779,16 +785,29 @@ class NaqaaAppState extends ChangeNotifier {
     return job;
   }
 
+  void retryPollActiveJob() {
+    final j = activeJob;
+    if (j == null) return;
+    _consecutivePollErrors = 0;
+    pollWarning = '';
+    notifyListeners();
+    _startPolling(j.jobId);
+  }
+
   void _startPolling(String jobId) {
     _pollTimer?.cancel();
     _pollImmediateTimer?.cancel();
     _pollInFlight = false;
+    _consecutivePollErrors = 0;
+    pollWarning = '';
 
     Future<void> tick() async {
       if (_pollInFlight) return;
       _pollInFlight = true;
       try {
         final updated = await api.getJob(jobId);
+        _consecutivePollErrors = 0;
+        pollWarning = '';
         activeJob = updated;
         _upsertJobLocal(updated);
         notifyListeners();
@@ -800,6 +819,11 @@ class NaqaaAppState extends ChangeNotifier {
           unawaited(refreshJobsAndAnalytics());
         }
       } catch (_) {
+        _consecutivePollErrors += 1;
+        if (_consecutivePollErrors >= 3) {
+          pollWarning = 'تأخر تحديث الحالة بسبب الاتصال — جاري إعادة المحاولة تلقائياً...';
+          notifyListeners();
+        }
       } finally {
         _pollInFlight = false;
       }
@@ -814,6 +838,8 @@ class NaqaaAppState extends ChangeNotifier {
     if (j == null) return;
     _pollTimer?.cancel();
     _pollImmediateTimer?.cancel();
+    _consecutivePollErrors = 0;
+    pollWarning = '';
     if (j.status == 'queued' || j.status == 'processing') {
       await api.cancelJob(j.jobId);
       activeJob = await api.getJob(j.jobId);
@@ -828,6 +854,8 @@ class NaqaaAppState extends ChangeNotifier {
   void clearActiveJob() {
     _pollTimer?.cancel();
     _pollImmediateTimer?.cancel();
+    _consecutivePollErrors = 0;
+    pollWarning = '';
     activeJob = null;
     notifyListeners();
   }

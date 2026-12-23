@@ -7,6 +7,10 @@ class YoutubeLocalPuller {
 
   static Future<YoutubeVideoPreview?> previewMetadata(String rawUrl) async => null;
 
+  static Future<void> cancelMetadata() async {}
+
+  static Future<void> cancelPull() async {}
+
   static Future<PulledYoutubeAudio> pullAudio({
     required String url,
     int maxBytes = 120 * 1024 * 1024,

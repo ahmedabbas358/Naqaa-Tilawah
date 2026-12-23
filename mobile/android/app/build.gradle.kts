@@ -62,6 +62,7 @@ android {
         }
         jniLibs {
             useLegacyPackaging = true
+            keepDebugSymbols.add("**/libpython.zip.so")
         }
     }
 

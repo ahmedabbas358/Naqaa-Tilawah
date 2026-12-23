@@ -265,7 +265,45 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     );
                   })
                 : filtered.isEmpty
-                ? const Center(child: Text('لا توجد ملفات مطابقة في المكتبة بعد.'))
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(28),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _query.isNotEmpty || _filter != 'all'
+                                ? Icons.search_off_rounded
+                                : Icons.library_music_outlined,
+                            size: 46,
+                            color: NaqaaColors.mutedAdaptive(context),
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            _query.isNotEmpty || _filter != 'all'
+                                ? 'لا توجد تلاوات مطابقة للبحث أو الفلتر الحالي.'
+                                : 'لا توجد تلاوات محفوظة في المكتبة بعد.',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          if (_query.isNotEmpty || _filter != 'all') ...[
+                            const SizedBox(height: 12),
+                            OutlinedButton.icon(
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                setState(() {
+                                  _query = '';
+                                  _filter = 'all';
+                                });
+                              },
+                              icon: const Icon(Icons.filter_alt_off_rounded, size: 17),
+                              label: const Text('إعادة ضبط الفلتر والبحث'),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  )
                 : ListView.builder(
                     padding: const EdgeInsets.fromLTRB(18, 6, 18, 110),
                     itemCount: filtered.length,

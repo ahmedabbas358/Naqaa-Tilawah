@@ -147,18 +147,9 @@ jobs:
             --build-name="$VER" --build-number="$BN" `
             --dart-define="NAQAA_API_BASE=$API" `
             --dart-define="NAQAA_APP_VERSION=$VER"
-          try {
-            $binPath = "build\windows\x64\runner\Release\yt-dlp.exe"
-            $sumsTxt = (Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS" -UseBasicParsing).Content
-            $expected = ($sumsTxt -split "`n" | Where-Object { $_ -match "\syt-dlp\.exe\s*$" } | Select-Object -First 1) -replace "\s+.*", ""
-            Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile $binPath
-            $actual = (Get-FileHash -Path $binPath -Algorithm SHA256).Hash.ToLower()
-            if (-not $expected -or $actual -ne $expected.Trim().ToLower()) {
-              Remove-Item -Force $binPath -ErrorAction SilentlyContinue
-              throw "SHA-256 checksum mismatch for yt-dlp.exe"
-            }
-          } catch {
-            Write-Warning "yt-dlp.exe bundle skipped: $_"
+          python ..\scripts\bundle_yt_dlp_windows.py "build\windows\x64\runner\Release\yt-dlp.exe"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "build\windows\x64\runner\Release\yt-dlp.exe")) {
+            throw "yt-dlp.exe missing or verification failed for Windows release bundle"
           }
           New-Item -ItemType Directory -Force -Path ..\dist | Out-Null
           Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "..\dist\naqaa-tilawah-v${VER}-windows-x64.zip"

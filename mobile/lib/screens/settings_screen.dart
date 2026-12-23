@@ -299,7 +299,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       u?.isPro == true
                           ? Icons.workspace_premium_rounded
                           : Icons.verified_user_outlined,
-                      color: NaqaaColors.goldSoft,
+                      color: NaqaaColors.goldAdaptive(context),
                     ),
                   ),
                   const SizedBox(width: 14),
@@ -474,7 +474,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   const Divider(height: 1),
                   SwitchListTile(
-                    secondary: const Icon(Icons.auto_awesome_rounded, color: NaqaaColors.goldSoft),
+                    secondary: Icon(Icons.auto_awesome_rounded,
+                        color: NaqaaColors.goldAdaptive(context)),
                     title: Text(str.en
                         ? 'Cinematic Lighting & Glass Glow'
                         : 'الإضاءة السينمائية والتأثيرات الزجاجية'),

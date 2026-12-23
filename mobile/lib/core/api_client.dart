@@ -337,11 +337,16 @@ class NaqaaApiClient {
     String sensitivity = 'normal',
     double silenceGap = 0.8,
     void Function(double fraction)? onProgress,
+    void Function(int doneChunks, int totalChunks, double fraction)? onChunkProgress,
+    bool Function()? isCancelled,
   }) async {
     const int chunkSize = _directUploadLimitBytes;
     final totalChunks = ((totalBytes + chunkSize - 1) ~/ chunkSize).clamp(1, 500);
 
     try {
+      if (isCancelled?.call() == true) {
+        throw Exception('تم إلغاء الرفع.');
+      }
       final initRes = await _client
           .post(
             Uri.parse('$cleanBase/api/v1/jobs/upload/init'),
@@ -372,20 +377,44 @@ class NaqaaApiClient {
       int chunkIndex = 0;
 
       Future<void> flushChunk(Uint8List slice) async {
-        final req = http.MultipartRequest(
-          'POST',
-          Uri.parse('$cleanBase/api/v1/jobs/upload/$uploadId/chunk?index=$chunkIndex'),
-        );
-        if (token.isNotEmpty) req.headers['Authorization'] = 'Bearer $token';
-        req.files.add(http.MultipartFile.fromBytes('file', slice, filename: 'part_$chunkIndex.bin'));
-        final streamed = await _client.send(req).timeout(_uploadTimeout);
-        final resp = await http.Response.fromStream(streamed).timeout(_uploadTimeout);
-        await _handle(resp);
-        chunkIndex += 1;
-        onProgress?.call((chunkIndex / totalChunks).clamp(0.0, 0.96));
+        Object? lastErr;
+        for (int attempt = 1; attempt <= 3; attempt++) {
+          if (isCancelled?.call() == true) {
+            throw Exception('تم إلغاء الرفع.');
+          }
+          try {
+            final req = http.MultipartRequest(
+              'POST',
+              Uri.parse('$cleanBase/api/v1/jobs/upload/$uploadId/chunk?index=$chunkIndex'),
+            );
+            if (token.isNotEmpty) req.headers['Authorization'] = 'Bearer $token';
+            req.files.add(http.MultipartFile.fromBytes('file', slice, filename: 'part_$chunkIndex.bin'));
+            final streamed = await _client.send(req).timeout(_uploadTimeout);
+            final resp = await http.Response.fromStream(streamed).timeout(_uploadTimeout);
+            await _handle(resp);
+            chunkIndex += 1;
+            final frac = (chunkIndex / totalChunks).clamp(0.0, 0.96);
+            onProgress?.call(frac);
+            onChunkProgress?.call(chunkIndex, totalChunks, frac);
+            return;
+          } catch (e) {
+            lastErr = e;
+            // Do not retry non-transient 4xx authorization/validation errors
+            if (e is ApiException && e.statusCode >= 400 && e.statusCode < 500 && e.statusCode != 408 && e.statusCode != 429) {
+              rethrow;
+            }
+            if (attempt < 3) {
+              await Future<void>.delayed(Duration(milliseconds: 700 * attempt));
+            }
+          }
+        }
+        throw lastErr ?? Exception('تعذر رفع أحد أجزاء الملف الصوتي.');
       }
 
       await for (final block in byteStream) {
+        if (isCancelled?.call() == true) {
+          throw Exception('تم إلغاء الرفع.');
+        }
         buffer.add(block);
         while (buffer.length >= effectiveChunkSize) {
           final full = buffer.takeBytes();
@@ -400,6 +429,9 @@ class NaqaaApiClient {
         await flushChunk(buffer.takeBytes());
       }
 
+      if (isCancelled?.call() == true) {
+        throw Exception('تم إلغاء الرفع.');
+      }
       final compRes = await _client
           .post(
             Uri.parse('$cleanBase/api/v1/jobs/upload/$uploadId/complete'),

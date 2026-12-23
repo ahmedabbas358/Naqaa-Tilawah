@@ -1739,6 +1739,28 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
             c_adm.post("/api/v1/admin/billing/set-mode", headers=adm_h, json={"mode": "free_open"})
             c_adm.patch("/api/v1/admin/config", headers=adm_h, json={"payments_frozen": False})
 
+    def test_99_cors_preflight_and_admin_users_app_filter(self):
+        # Verify Flutter Web custom security headers pass CORS preflight cleanly (no 400 Bad Request)
+        r_opt = self.client.options(
+            "/api/v1/auth/device",
+            headers={
+                "Origin": "https://naqaa-tilawah.vercel.app",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type,authorization,x-client-platform,x-client-timestamp,x-client-nonce",
+            },
+        )
+        self.assertEqual(r_opt.status_code, 200, msg=r_opt.text)
+        allow_hdrs = r_opt.headers.get("access-control-allow-headers", "").lower()
+        for hdr in ("x-client-platform", "x-client-timestamp", "x-client-nonce"):
+            self.assertIn(hdr, allow_hdrs)
+
+        # Verify Admin Users "app" filter never throws 500
+        adm_h = {"Authorization": f"Bearer {self.__class__.admin_token}"}
+        for ftype in ("all", "app", "telegram", "vip", "admin", "banned"):
+            r_u = self.client.get(f"/api/v1/admin/users?filter_type={ftype}", headers=adm_h)
+            self.assertEqual(r_u.status_code, 200, msg=f"filter_type={ftype}: {r_u.text}")
+            self.assertIn("users", r_u.json())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

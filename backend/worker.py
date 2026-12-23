@@ -196,6 +196,15 @@ def run_audio_job(job_id: str, input_path: str, title: str, mode: str,
         purity_score, analysis = _build_real_analysis(proc, meta, {}, uploaded_files)
 
         proc_ms = int((time.time() - t_start) * 1000)
+        logger.info(
+            "App job %s completed in %dms (mode=%s, engine=%s, rakahs=%d, outputs=%d)",
+            job_id,
+            proc_ms,
+            mode,
+            meta.get("engine_used", "ml_acoustic"),
+            int(meta.get("rakahs_detected", 0) or 0),
+            len(uploaded_files),
+        )
         app_store.complete_job(
             job_id=job_id,
             duration_sec=float(meta.get("duration_sec", 0.0) or 0.0),

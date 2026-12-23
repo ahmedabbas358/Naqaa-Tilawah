@@ -647,4 +647,41 @@ void main() {
     );
     expect(state.isStoreIapEnabledForDevice, isFalse);
   });
+
+  testWidgets('Failed processing job exposes retry action and clears pollWarning cleanly',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true, 'naqaa_dark_v1': false});
+    final state = NaqaaAppState(disableAudioPlugin: true);
+    await state.init(skipRemoteFetch: true);
+    state.pollWarning = 'تأخر الاتصال';
+    state.activeJob = const JobRecord(
+      jobId: 'job_fail_1',
+      title: 'تلاوة تجريبية',
+      mode: 'merged',
+      sourceType: 'youtube_local',
+      status: 'failed',
+      progress: 40,
+      stage: 'failed',
+      stageMsg: 'فشل',
+      durationSec: 0,
+      rakahsDetected: 0,
+      surahs: [],
+      purityScore: 0,
+      analysis: AnalysisReport(),
+      outputFiles: [],
+      feedback: '',
+      errorMsg: 'تعذرت معالجة هذا الملف؛ يرجى التحقق والمحاولة مجدداً.',
+      createdAt: 0,
+    );
+
+    await tester.pumpWidget(NaqaaTilawahApp(state: state));
+    await tester.pumpAndSettle();
+
+    expect(find.text('إعادة المحاولة / تعديل الخيارات'), findsOneWidget);
+    expect(find.text('إغلاق والعودة'), findsOneWidget);
+    await tester.tap(find.text('إعادة المحاولة / تعديل الخيارات'));
+    await tester.pumpAndSettle();
+    expect(state.activeJob, isNull);
+    expect(state.pollWarning, isEmpty);
+  });
 }

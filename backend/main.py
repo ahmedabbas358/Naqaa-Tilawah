@@ -144,7 +144,16 @@ app.add_middleware(
     allow_origin_regex=r"^https://naqaa-tilawah(?:-[a-z0-9-]+)?\.vercel\.app$",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Signature", "X-Release-Secret", "X-Naqaa-CSRF"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Signature",
+        "X-Release-Secret",
+        "X-Naqaa-CSRF",
+        "X-Client-Platform",
+        "X-Client-Timestamp",
+        "X-Client-Nonce",
+    ],
 )
 
 
@@ -2000,7 +2009,7 @@ def complete_chunked_upload(
     )
     meta["completed"] = True
     app_store.set_system_kv(f"upload:{safe_uid}", meta)
-    _maybe_auto_purge_cloud_files()
+    background_tasks.add_task(_maybe_auto_purge_cloud_files)
     raw_name = meta.get("filename", "audio.mp3")
     ext = _safe_media_ext(raw_name)
     cfg = app_store.get_all_config()

@@ -1866,9 +1866,15 @@ class PrayerProcessor:
             for k, op in enumerate(out_paths):
                 cmd += ["-map", f"[seg{k}]", *codec_args, op]
 
-            subprocess.run(cmd, capture_output=True, text=True, check=True)
+            subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=180)
             return [op for op in out_paths if os.path.exists(op) and os.path.getsize(op) > 0]
         except Exception as e:
+            if denoise:
+                logger.warning(f"Batch FFmpeg with afftdn failed ({type(e).__name__}); retrying without afftdn")
+                return self._extract_batch_to_files(
+                    filepath, ranges, out_paths, codec_args,
+                    apply_loudnorm=apply_loudnorm, denoise=False,
+                )
             logger.error(f"Batch FFmpeg extraction failed: {e}")
             return []
         finally:
@@ -1939,7 +1945,7 @@ class PrayerProcessor:
                     "-f", "lavfi", "-t", f"{gap_s:.3f}",
                     "-i", "anullsrc=r=44100:cl=stereo",
                     "-c:a", "flac", gap_file,
-                ], capture_output=True, text=True, check=True)
+                ], capture_output=True, text=True, check=True, timeout=30)
 
             cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
             inputs_order = []
@@ -1960,9 +1966,14 @@ class PrayerProcessor:
                 fc = f"{in_labels}concat=n={len(inputs_order)}:v=0:a=1[outa]"
 
             cmd += ["-filter_complex", fc, "-map", "[outa]", *codec_args, out_path]
-            subprocess.run(cmd, capture_output=True, text=True, check=True)
+            subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=240)
             return os.path.exists(out_path) and os.path.getsize(out_path) > 0
         except Exception as e:
+            if denoise:
+                logger.warning(f"Merged FFmpeg with afftdn failed ({type(e).__name__}); retrying without afftdn")
+                return self._export_ranges_single_pass(
+                    filepath, ranges, out_path, gap_s=gap_s, denoise=False,
+                )
             logger.error(f"Merged FFmpeg export failed: {e}")
             return False
         finally:
@@ -2080,7 +2091,16 @@ class PrayerProcessor:
             cmd += ["-af", af]
         cmd += [*codec_args, path]
 
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=240)
+        except Exception as e:
+            logger.warning(f"Single export with afftdn failed ({type(e).__name__}); retrying without afftdn")
+            af_safe = _build_clean_filters(dur_s=dur_s, denoise=False, normalize_loudness=True)
+            cmd_safe = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", filepath, "-vn"]
+            if af_safe:
+                cmd_safe += ["-af", af_safe]
+            cmd_safe += [*codec_args, path]
+            subprocess.run(cmd_safe, capture_output=True, text=True, check=True, timeout=240)
         return self._enforce_telegram_limit(path)
 
     def _enforce_telegram_limit(self, filepath: str) -> list:
@@ -2102,7 +2122,7 @@ class PrayerProcessor:
                         "-i", filepath, "-c:a", "libmp3lame",
                         "-b:a", f"{target_kbps}k", "-ac", "1",
                         compressed,
-                    ], capture_output=True, check=True)
+                    ], capture_output=True, check=True, timeout=180)
                     new_sz = os.path.getsize(compressed) / 1048576.0
                     if new_sz <= TELEGRAM_MAX_UPLOAD_MB:
                         os.remove(filepath)
@@ -2122,7 +2142,7 @@ class PrayerProcessor:
                 "-i", filepath, "-f", "segment",
                 "-segment_time", str(seg_time),
                 "-c", "copy", pattern,
-            ], capture_output=True, check=True)
+            ], capture_output=True, check=True, timeout=180)
 
             chunked = sorted(glob.glob(f"{base}_جزء*{ext}"))
             if chunked:
