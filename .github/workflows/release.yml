@@ -15,6 +15,11 @@ on:
         required: false
         type: boolean
         default: false
+      include_ios:
+        description: "Build unsigned iOS IPA (disable when macOS runners are queued)"
+        required: false
+        type: boolean
+        default: true
       release_notes:
         description: "Arabic or bilingual release notes"
         required: false
@@ -246,7 +251,10 @@ jobs:
   build-ios:
     name: Build iOS (Unsigned Archive)
     needs: resolve-version
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_ios != false }}
     runs-on: macos-latest
+    timeout-minutes: 20
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -278,6 +286,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release & Sync Vercel
     needs: [resolve-version, build-android, build-windows, build-linux, build-web, build-ios]
+    if: ${{ !cancelled() && needs.build-android.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux.result == 'success' && needs.build-web.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
