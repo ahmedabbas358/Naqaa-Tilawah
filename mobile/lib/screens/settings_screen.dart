@@ -3,6 +3,7 @@ import '../core/app_state.dart';
 import '../core/l10n.dart';
 import '../core/theme.dart';
 import '../widgets/cinematic_effects.dart';
+import '../widgets/in_app_updater_sheet.dart';
 import '../widgets/islamic_patterns.dart';
 import '../widgets/pro_paywall_sheet.dart';
 
@@ -332,13 +333,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   Chip(
                     label: Text(
-                      u?.isPro == true
+                      (widget.state.remoteConfig.monetizationEnabled && u?.isPro == true)
                           ? 'VIP PRO'
                           : (connected ? (str.en ? 'SYNCED' : 'متصل') : (str.en ? 'LOCAL' : 'تلقائي')),
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w800,
-                        color: u?.isPro == true ? NaqaaColors.gold : NaqaaColors.emeraldMint,
+                        color: (widget.state.remoteConfig.monetizationEnabled && u?.isPro == true)
+                            ? NaqaaColors.goldAdaptive(context)
+                            : NaqaaColors.emeraldAdaptive(context),
                       ),
                     ),
                   ),
@@ -529,26 +532,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       onSelectionChanged: (sel) => widget.state.setLanguage(sel.first),
                     ),
                   ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.workspace_premium_rounded,
-                        color: NaqaaColors.gold),
-                    title: Text(str.en ? 'Naqaa Pro VIP & License' : 'باقة نقاء برو VIP · التراخيص'),
-                    subtitle: Text(
-                      u?.isPro == true
-                          ? (str.en ? 'Pro Studio active ✓' : 'مفعّلة بالكامل على هذا الجهاز ✓')
-                          : widget.state.remoteConfig.monetizationEnabled
-                              ? (str.en
-                                  ? 'Unlock 320 kbps, Hybrid AI & unlimited quota'
-                                  : 'ترقية إلى 320 kbps والذكاء الهجين أو إدخال مفتاح ترخيص')
-                              : (str.en
-                                  ? 'Currently open · Tap to redeem a VIP key'
-                                  : 'مفتوح حالياً · يمكنك تفعيل رمز ترخيص VIP هنا'),
-                      style: const TextStyle(fontSize: 11),
+                  if (widget.state.remoteConfig.monetizationEnabled) ...[
+                    const Divider(height: 1),
+                    ListTile(
+                      leading: const Icon(Icons.workspace_premium_rounded,
+                          color: NaqaaColors.gold),
+                      title: Text(str.en ? 'Naqaa Pro VIP & License' : 'باقة نقاء برو VIP · التراخيص'),
+                      subtitle: Text(
+                        u?.isPro == true
+                            ? (str.en ? 'Pro Studio active ✓' : 'مفعّلة بالكامل على هذا الجهاز ✓')
+                            : (str.en
+                                ? 'Unlock 320 kbps, Hybrid AI & unlimited quota'
+                                : 'ترقية إلى 320 kbps والذكاء الهجين أو إدخال مفتاح ترخيص'),
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => showProPaywallSheet(context, widget.state),
                     ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => showProPaywallSheet(context, widget.state),
-                  ),
+                  ],
                   const Divider(height: 1),
                   ListTile(
                     leading: const Icon(Icons.bar_chart_rounded,
@@ -559,8 +560,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   const Divider(height: 1),
                   ListTile(
-                    leading: const Icon(Icons.offline_pin_outlined,
-                        color: NaqaaColors.emeraldMint),
+                    leading: Icon(Icons.offline_pin_outlined,
+                        color: NaqaaColors.emeraldAdaptive(context)),
                     title: Text(str.en ? 'Offline Saved Audio' : 'التلاوات المحفوظة بدون إنترنت'),
                     subtitle: Text(
                       str.en
@@ -580,23 +581,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
                     child: Row(
                       children: [
-                        const Icon(Icons.shield_outlined,
-                            size: 16, color: NaqaaColors.emeraldMint),
+                        Icon(Icons.shield_outlined,
+                            size: 16, color: NaqaaColors.emeraldAdaptive(context)),
                         const SizedBox(width: 6),
                         Text(
                           str.securitySectionLabel,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w800,
-                            color: NaqaaColors.emeraldMint,
+                            color: NaqaaColors.emeraldAdaptive(context),
                           ),
                         ),
                       ],
                     ),
                   ),
                   SwitchListTile(
-                    secondary: const Icon(Icons.visibility_off_outlined,
-                        color: NaqaaColors.goldSoft),
+                    secondary: Icon(Icons.visibility_off_outlined,
+                        color: NaqaaColors.goldAdaptive(context)),
                     title: Text(str.privacyShieldLabel),
                     subtitle: Text(
                       str.en
@@ -629,8 +630,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   const Divider(height: 1),
                   ListTile(
-                    leading: const Icon(Icons.privacy_tip_outlined,
-                        color: NaqaaColors.emeraldMint),
+                    leading: Icon(Icons.privacy_tip_outlined,
+                        color: NaqaaColors.emeraldAdaptive(context)),
                     title: Text(str.en ? 'Privacy & Data Deletion' : 'الخصوصية وحذف السجل السحابي'),
                     subtitle: Text(
                       str.en
@@ -653,14 +654,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ListTile(
                     leading: const Icon(Icons.system_update_outlined,
                         color: NaqaaColors.emeraldBright),
-                    title: Text(str.en ? 'Updates & Releases' : 'الإصدارات والتحديثات'),
+                    title: Text(str.en ? 'In-App Updates (GitHub)' : 'التحديثات والترقية من GitHub'),
                     subtitle: Text(
-                      'v${NaqaaAppState.appVersion} -> v${widget.state.remoteConfig.latestAppVersion}',
+                      'الإصدار الحالي v${NaqaaAppState.appVersion} · فحص وتثبيت مباشر',
                       style: const TextStyle(fontSize: 11),
                     ),
-                    trailing: const Icon(Icons.open_in_new, size: 18),
-                    onTap: () => widget.state
-                        .openExternalUrl(widget.state.currentPlatformReleaseUrl),
+                    trailing: const Icon(Icons.system_update_alt_rounded, size: 19),
+                    onTap: () => showInAppUpdaterSheet(context, widget.state),
                   ),
                   const Divider(height: 1),
                   ListTile(

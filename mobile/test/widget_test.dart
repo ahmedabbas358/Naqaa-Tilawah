@@ -327,8 +327,13 @@ void main() {
 
     expect(find.textContaining('خادم التحكم'), findsNothing);
     expect(find.textContaining('Vercel'), findsNothing);
+    expect(find.text('باقة نقاء برو VIP · التراخيص'), findsNothing);
     expect(find.text('الأمان والخصوصية'), findsOneWidget);
     expect(find.text('الخصوصية وحذف السجل السحابي'), findsOneWidget);
+
+    await state.toggleTheme(false);
+    await tester.pumpAndSettle();
+    expect(Theme.of(tester.element(find.text('الأمان والخصوصية'))).brightness, Brightness.light);
   });
 
   testWidgets('Settings Pro VIP tile opens paywall sheet when monetization is enabled',

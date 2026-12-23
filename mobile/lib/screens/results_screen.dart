@@ -385,7 +385,7 @@ class _ResultsScreenState extends State<ResultsScreen> {
                             child: Text(
                               'تُحفظ الملفات سحابياً ${widget.state.remoteConfig.freeRetentionDays} أيام مجاناً · احفظها أوفلاين أو ترقّ لـ VIP للأرشفة الدائمة ↗',
                               textAlign: TextAlign.center,
-                              style: const TextStyle(fontSize: 11, color: NaqaaColors.goldSoft),
+                              style: TextStyle(fontSize: 11, color: NaqaaColors.goldAdaptive(context)),
                             ),
                           ),
                         ),

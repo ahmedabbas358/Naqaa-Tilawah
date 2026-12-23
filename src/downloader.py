@@ -270,12 +270,12 @@ def _download_ytdlp(url: str, safe_name: str, use_cookies: bool = False,
                     _set_last_error(sanitize_public_error(e, "تعذر تحميل المقطع عبر الجلسة الموثقة."))
                     logger.warning(f"  yt-dlp auth failed: {e}")
 
-            # Dynamic client chains ported from V-Downloader strategy (excludes bare "web" to avoid SABR/PO-token 403s)
+            # Dynamic client chains ported from V-Downloader strategy
             client_chains = [
-                (["default", "-web"], False),
-                (["tv_samsung", "visionos", "tv_downgraded", "web_embedded", "ios_producer", "-web"], False),
-                (["tv", "web_embedded", "android_sdkless", "default", "-web"], False),
-                (["visionos", "tv_downgraded", "mweb", "android_vr", "-web"], True),
+                (["android_vr", "tv_embedded", "default"], False),
+                (["ios", "mweb", "android_vr", "default"], False),
+                (["web", "mweb", "android", "default"], False),
+                (["tv_samsung", "visionos", "web_embedded", "-web"], True),
             ]
             for idx, (chain, force_ipv4) in enumerate(client_chains, start=1):
                 pass_opts = dict(yt_base_opts)

@@ -324,9 +324,9 @@ class _GlobalAnalyticsTab extends StatelessWidget {
                       const Text('استماع اليوم', style: TextStyle(fontSize: 12)),
                       Text(
                         '${(state.listeningSecToday / 60).floor()} د',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontWeight: FontWeight.w800,
-                          color: NaqaaColors.emeraldMint,
+                          color: NaqaaColors.emeraldAdaptive(context),
                         ),
                       ),
                     ],
@@ -345,9 +345,9 @@ class _GlobalAnalyticsTab extends StatelessWidget {
                       const Text('إشارات الحفظ', style: TextStyle(fontSize: 12)),
                       Text(
                         '${state.bookmarks.length}',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontWeight: FontWeight.w800,
-                          color: NaqaaColors.goldSoft,
+                          color: NaqaaColors.goldAdaptive(context),
                         ),
                       ),
                     ],

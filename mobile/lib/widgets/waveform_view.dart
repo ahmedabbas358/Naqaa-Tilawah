@@ -145,11 +145,15 @@ class _WaveformPainter extends CustomPainter {
         Offset(px, 2),
         Offset(px, size.height - 2),
         Paint()
-          ..color = NaqaaColors.goldSoft
+          ..color = darkSurface ? NaqaaColors.goldSoft : NaqaaColors.goldBronze
           ..strokeWidth = 2.0
           ..strokeCap = StrokeCap.round,
       );
-      canvas.drawCircle(Offset(px, 4), 3.6, Paint()..color = NaqaaColors.gold);
+      canvas.drawCircle(
+        Offset(px, 4),
+        3.6,
+        Paint()..color = darkSurface ? NaqaaColors.gold : NaqaaColors.emerald,
+      );
     }
   }
 

@@ -93,10 +93,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
                         ),
                         child: Text(
                           '${items.length} عملية',
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 11.5,
                             fontWeight: FontWeight.w700,
-                            color: NaqaaColors.goldSoft,
+                            color: NaqaaColors.goldAdaptive(context),
                           ),
                         ),
                       ),
@@ -172,7 +172,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                       } catch (e) {
                                         messenger.showSnackBar(
                                           SnackBar(
-                                            content: Text('تعذر حذف العملية: $e'),
+                                            content: Text(NaqaaAppState.sanitizeUiError(e)),
                                           ),
                                         );
                                       }

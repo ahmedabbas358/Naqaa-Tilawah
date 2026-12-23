@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../core/models.dart';
@@ -133,6 +134,11 @@ class _ProcessScreenState extends State<ProcessScreen> {
   }
 
   void _onUrlChanged(String val) {
+    if (_sourceTab == 1 &&
+        widget.state.remoteConfig.allowYoutube &&
+        YoutubeUrlHelper.isYoutubeUrl(val.trim())) {
+      _sourceTab = 2;
+    }
     setState(() {});
     _previewDebounce?.cancel();
     if (_sourceTab != 2 || !YoutubeLocalPuller.supportsLocalPull) return;
@@ -169,6 +175,34 @@ class _ProcessScreenState extends State<ProcessScreen> {
     _urlCtrl.dispose();
     _titleCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _pasteUrlFromClipboard() async {
+    try {
+      final clip = await Clipboard.getData(Clipboard.kTextPlain);
+      final raw = clip?.text?.trim() ?? '';
+      if (raw.isEmpty) return;
+      final normalized = YoutubeUrlHelper.normalizeUrl(raw);
+      _urlCtrl.text = normalized;
+      _onUrlChanged(normalized);
+    } catch (_) {}
+  }
+
+  String _modeExplanation(String mode, bool removeFatiha) {
+    switch (mode) {
+      case 'merged':
+        return removeFatiha
+            ? 'يستخرج الآيات والسور الصافية في ملف واحد متصل مع حذف الفاتحة والتكبيرات والسكون.'
+            : 'يدمج جميع الركعات والتلاوات في ملف واحد مع الحفاظ على سورة الفاتحة وإزالة الضوضاء.';
+      case 'separate':
+        return 'يفصل كل سورة من كل ركعة إلى ملف صوتي مستقل باسم السورة لسهولة الأرشفة.';
+      case 'rakahs':
+        return 'يُخرج كل ركعة كملف مستقل يبدأ بقراءة الركعة متصلة ومصانة.';
+      case 'clean':
+        return 'يزيل التشويش والضوضاء ويوازن الصوت بدون قص أو فصل بين الركعات.';
+      default:
+        return '';
+    }
   }
 
   Future<void> _pickFile() async {
@@ -519,13 +553,34 @@ class _ProcessScreenState extends State<ProcessScreen> {
                               style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
                             ),
                             const SizedBox(height: 10),
-                            TextField(
-                              controller: _urlCtrl,
-                              onChanged: _onUrlChanged,
-                              decoration: const InputDecoration(
-                                hintText: 'https://youtu.be/...',
-                                prefixIcon: Icon(Icons.link),
-                              ),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: TextField(
+                                    controller: _urlCtrl,
+                                    onChanged: _onUrlChanged,
+                                    decoration: const InputDecoration(
+                                      hintText: 'https://youtu.be/...',
+                                      prefixIcon: Icon(Icons.link),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Tooltip(
+                                  message: 'لصق الرابط من الحافظة',
+                                  child: FilledButton.tonal(
+                                    style: FilledButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 12, vertical: 15),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(14),
+                                      ),
+                                    ),
+                                    onPressed: _pasteUrlFromClipboard,
+                                    child: const Icon(Icons.content_paste_go_rounded, size: 20),
+                                  ),
+                                ),
+                              ],
                             ),
                             if (_sourceTab == 2 &&
                                 (_loadingPreview || _ytPreview != null || YoutubeUrlHelper.extractVideoId(_urlCtrl.text.trim()) != null)) ...[
@@ -560,10 +615,10 @@ class _ProcessScreenState extends State<ProcessScreen> {
                                                     : 'تم رصد رابط يوتيوب جاهز (${YoutubeUrlHelper.extractVideoId(_urlCtrl.text.trim())})'),
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
+                                            style: TextStyle(
                                               fontSize: 12,
                                               fontWeight: FontWeight.w800,
-                                              color: NaqaaColors.goldSoft,
+                                              color: NaqaaColors.goldAdaptive(context),
                                             ),
                                           ),
                                           if (_ytPreview != null)
@@ -571,9 +626,9 @@ class _ProcessScreenState extends State<ProcessScreen> {
                                               '${_ytPreview!.author} · المدة ${_ytPreview!.formattedDuration} · سحب محلي جاهز ✓',
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
+                                              style: TextStyle(
                                                 fontSize: 10.5,
-                                                color: NaqaaColors.emeraldMint,
+                                                color: NaqaaColors.emeraldAdaptive(context),
                                                 fontWeight: FontWeight.w700,
                                               ),
                                             ),
@@ -597,8 +652,8 @@ class _ProcessScreenState extends State<ProcessScreen> {
                                 ),
                                 child: Row(
                                   children: [
-                                    const Icon(Icons.security_rounded,
-                                        size: 16, color: NaqaaColors.emeraldMint),
+                                    Icon(Icons.security_rounded,
+                                        size: 16, color: NaqaaColors.emeraldAdaptive(context)),
                                     const SizedBox(width: 8),
                                     Expanded(
                                       child: Text(
@@ -696,6 +751,29 @@ class _ProcessScreenState extends State<ProcessScreen> {
                   icon: Icons.cleaning_services_outlined,
                   selected: _selectedMode == 'clean',
                   onTap: () => setState(() => _selectedMode = 'clean'),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              color: NaqaaColors.emerald.withValues(alpha: 0.08),
+              border: Border.all(color: NaqaaColors.emerald.withValues(alpha: 0.22)),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.info_outline_rounded,
+                    size: 16, color: NaqaaColors.emeraldAdaptive(context)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _modeExplanation(_selectedMode, _removeFatiha),
+                    style: const TextStyle(fontSize: 11.5, height: 1.45),
+                  ),
                 ),
               ],
             ),
@@ -822,10 +900,10 @@ class _ProcessScreenState extends State<ProcessScreen> {
                             ),
                             Text(
                               '${_silenceGap.toStringAsFixed(1)} ث',
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w800,
-                                color: NaqaaColors.goldSoft,
+                                color: NaqaaColors.goldAdaptive(context),
                               ),
                             ),
                           ],
@@ -911,10 +989,10 @@ class _ProcessScreenState extends State<ProcessScreen> {
                 ),
                 Text(
                   _removeFatiha ? 'حذف الفاتحة ✓' : 'إبقاء الفاتحة',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 11.5,
                     fontWeight: FontWeight.w700,
-                    color: NaqaaColors.emeraldMint,
+                    color: NaqaaColors.emeraldAdaptive(context),
                   ),
                 ),
               ],

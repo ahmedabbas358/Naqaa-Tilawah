@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import 'security_shield.dart';
@@ -15,13 +16,14 @@ class _YtDlpRunner {
 
 /// Local YouTube & media puller modeled directly after V-Downloader:
 /// - Canonical URL normalization (extracts URL out of shared text, strips tracking & playlist bloat)
-/// - Desktop: yt-dlp with V-Downloader's multi-client strategy & browser headers, falling back to youtube_explode_dart
-/// - Android/iOS: youtube_explode_dart prioritizing [ios, androidVr, tv, androidSdkless, safari, mweb, mediaConnect]
-///   with muxed audio fallback and resumable HTTP Range direct CDN download fallback
+/// - Android: native `youtubedl-android` (`com.naqaatilawah/yt_native`) + `YoutubeExplode` fallback
+/// - Desktop: yt-dlp with V-Downloader's multi-client strategy + `YoutubeExplode` fallback
+/// - iOS: `youtube_explode_dart` prioritizing `[ios, androidVr, tv, ...]` with Range resume fallback
 class YoutubeLocalPuller {
   static bool get supportsLocalPull => true;
-  static bool get supportsGenericMediaLocalPull => _isDesktop;
+  static bool get supportsGenericMediaLocalPull => _isDesktop || Platform.isAndroid;
 
+  static const MethodChannel _androidYtChannel = MethodChannel('com.naqaatilawah/yt_native');
   static const String _browserUa =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36';
   static final RegExp _dlPctRe = RegExp(r'\[download\]\s+(\d+(?:\.\d+)?)%');
@@ -52,6 +54,31 @@ class YoutubeLocalPuller {
     }
     final cached = _previewCache[vidId];
     if (cached != null) return cached;
+
+    if (Platform.isAndroid) {
+      try {
+        final rawMap = await _androidYtChannel
+            .invokeMapMethod<dynamic, dynamic>('fetchMetadata', {'url': normalized})
+            .timeout(const Duration(seconds: 22));
+        if (rawMap != null) {
+          final title = (rawMap['title'] ?? '').toString().trim();
+          final author = (rawMap['author'] ?? '').toString().trim();
+          final dur = (rawMap['duration_sec'] as num?)?.toInt() ?? 0;
+          if (title.isNotEmpty) {
+            final preview = YoutubeVideoPreview(
+              videoId: vidId,
+              title: title,
+              author: author.isNotEmpty ? author : 'YouTube',
+              durationSeconds: dur,
+              thumbnailUrl: 'https://i.ytimg.com/vi/$vidId/hqdefault.jpg',
+              normalizedUrl: normalized,
+            );
+            _previewCache[vidId] = preview;
+            return preview;
+          }
+        }
+      } catch (_) {}
+    }
 
     final yt = YoutubeExplode();
     try {
@@ -639,6 +666,64 @@ class YoutubeLocalPuller {
     }
   }
 
+  static Future<PulledYoutubeAudio> _pullViaAndroidNativeYtDlp({
+    required String normalizedUrl,
+    required Directory outDir,
+    required int maxBytes,
+    void Function(double progress)? onProgress,
+    void Function(String status)? onStatus,
+  }) async {
+    _androidYtChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onPullProgress' && call.arguments is Map) {
+        final args = call.arguments as Map;
+        final p = (args['progress'] as num?)?.toDouble();
+        final st = args['status']?.toString() ?? '';
+        if (p != null) onProgress?.call(p.clamp(0.01, 0.99));
+        if (st.isNotEmpty) onStatus?.call(st);
+      }
+    });
+    try {
+      final maxMb = (maxBytes / (1024 * 1024)).floor().clamp(10, 5000);
+      final raw = await _androidYtChannel.invokeMapMethod<dynamic, dynamic>(
+        'pullAudio',
+        {
+          'url': normalizedUrl,
+          'outDir': outDir.path,
+          'maxMb': maxMb,
+        },
+      ).timeout(const Duration(minutes: 6));
+      final filePath = (raw?['filePath'] ?? '').toString().trim();
+      final title = (raw?['title'] ?? 'تلاوة من يوتيوب').toString().trim();
+      final file = File(filePath);
+      if (filePath.isEmpty || !file.existsSync() || file.lengthSync() <= 8192) {
+        throw Exception('تعذر العثور على الملف الصوتي المسحوب محلياً.');
+      }
+      final size = file.lengthSync();
+      if (size > maxBytes) {
+        throw Exception(
+          'حجم المقطع يتجاوز الحد الأقصى المسموح (${(maxBytes / (1024 * 1024)).round()} MB).',
+        );
+      }
+      onProgress?.call(1.0);
+      final dot = file.path.lastIndexOf('.');
+      final ext = dot != -1 ? file.path.substring(dot) : '.m4a';
+      return PulledYoutubeAudio(
+        openStream: () => file.openRead().map(Uint8List.fromList),
+        totalBytes: size,
+        filename: _sanitizeFilename(title, ext),
+        title: title.isNotEmpty ? title : 'تلاوة من يوتيوب',
+        engineUsed: 'youtubedl-android',
+        cleanup: () async {
+          if (outDir.existsSync()) {
+            await outDir.delete(recursive: true);
+          }
+        },
+      );
+    } finally {
+      _androidYtChannel.setMethodCallHandler(null);
+    }
+  }
+
   static Future<PulledYoutubeAudio> pullAudio({
     required String url,
     int maxBytes = 120 * 1024 * 1024,
@@ -654,6 +739,20 @@ class YoutubeLocalPuller {
     final tempDir = await Directory.systemTemp.createTemp('naqaa_yt_');
     try {
       String ytDlpError = '';
+      if (Platform.isAndroid) {
+        try {
+          return await _pullViaAndroidNativeYtDlp(
+            normalizedUrl: guard.cleanUrl,
+            outDir: tempDir,
+            maxBytes: maxBytes,
+            onProgress: onProgress,
+            onStatus: onStatus,
+          );
+        } catch (e) {
+          ytDlpError = _sanitizeYtError(e.toString());
+        }
+      }
+
       if (_isDesktop) {
         final runner = await _findOrProvisionYtDlp(onStatus: onStatus);
         if (runner != null) {
@@ -676,7 +775,7 @@ class YoutubeLocalPuller {
         throw Exception(
           ytDlpError.isNotEmpty
               ? ytDlpError
-              : 'سحب الروابط المتعددة محلياً متاح على سطح المكتب فقط.',
+              : 'سحب الروابط المتعددة محلياً متاح على أندرويد وسطح المكتب فقط.',
         );
       }
 

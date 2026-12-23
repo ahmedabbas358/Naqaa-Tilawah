@@ -348,7 +348,7 @@ class LuminousLightStrip extends StatelessWidget {
           height: height,
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(999),
-            color: Colors.white.withValues(alpha: 0.10),
+            color: NaqaaColors.trackBgAdaptive(context),
           ),
           child: Align(
             alignment: AlignmentDirectional.centerStart,

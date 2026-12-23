@@ -4,6 +4,7 @@ import '../core/l10n.dart';
 import '../core/models.dart';
 import '../core/theme.dart';
 import '../widgets/cinematic_effects.dart';
+import '../widgets/in_app_updater_sheet.dart';
 import '../widgets/islamic_patterns.dart';
 import '../widgets/pro_paywall_sheet.dart';
 
@@ -250,15 +251,15 @@ class HomeScreen extends StatelessWidget {
                                           : NaqaaColors.emerald.withValues(alpha: 0.14),
                                     ),
                                     child: Text(
-                                      user?.isPro == true
+                                      (state.remoteConfig.monetizationEnabled && user?.isPro == true)
                                           ? 'نقاء برو VIP ★ بلا حدود'
                                           : (state.dailyLimit != null
                                               ? 'المتبقي اليوم: ${(state.dailyLimit! - state.usedToday).clamp(0, 999)} / ${state.dailyLimit}${state.remoteConfig.monetizationEnabled ? ' · ترقية ↗' : ''}'
-                                              : (s.en ? 'Unlimited Quota' : 'حصة غير محدودة')),
+                                              : (s.en ? 'Open Free Studio' : 'مفتوح ومتاح للجميع')),
                                       style: TextStyle(
-                                        color: user?.isPro == true
-                                            ? NaqaaColors.gold
-                                            : NaqaaColors.emeraldBright,
+                                        color: (state.remoteConfig.monetizationEnabled && user?.isPro == true)
+                                            ? NaqaaColors.goldAdaptive(context)
+                                            : NaqaaColors.emeraldAdaptive(context),
                                         fontSize: 11,
                                         fontWeight: FontWeight.w700,
                                       ),
@@ -372,7 +373,7 @@ class HomeScreen extends StatelessWidget {
                             backgroundColor: NaqaaColors.emeraldBright,
                             padding: const EdgeInsets.symmetric(horizontal: 12),
                           ),
-                          onPressed: () => state.openExternalUrl(state.currentPlatformReleaseUrl),
+                          onPressed: () => showInAppUpdaterSheet(context, state),
                           child: Text(s.en ? 'Update' : 'تحديث',
                               style: const TextStyle(color: Colors.white, fontSize: 12)),
                         ),
@@ -436,7 +437,11 @@ class HomeScreen extends StatelessWidget {
                           state.resumableJob!.title,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 12, color: NaqaaColors.goldSoft),
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: NaqaaColors.goldAdaptive(context),
+                          ),
                         ),
                         trailing: FilledButton(
                           style: FilledButton.styleFrom(
@@ -500,7 +505,7 @@ class HomeScreen extends StatelessWidget {
                                   state.dailyGoalProgress >= 1.0
                                       ? Icons.verified_rounded
                                       : Icons.brightness_auto_rounded,
-                                  color: NaqaaColors.goldSoft,
+                                  color: NaqaaColors.goldAdaptive(context),
                                   size: 17,
                                 ),
                                 const SizedBox(width: 7),
@@ -525,14 +530,14 @@ class HomeScreen extends StatelessWidget {
                                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                                 decoration: BoxDecoration(
                                   borderRadius: BorderRadius.circular(999),
-                                  color: NaqaaColors.emerald.withValues(alpha: 0.22),
+                                  color: NaqaaColors.emerald.withValues(alpha: 0.14),
                                   border: Border.all(
                                       color: NaqaaColors.gold.withValues(alpha: 0.38)),
                                 ),
                                 child: Text(
                                   '${(state.listeningSecToday / 60).floor()} / ${state.dailyGoalMin} د ▾',
-                                  style: const TextStyle(
-                                    color: NaqaaColors.goldSoft,
+                                  style: TextStyle(
+                                    color: NaqaaColors.goldAdaptive(context),
                                     fontSize: 11,
                                     fontWeight: FontWeight.w800,
                                   ),
@@ -592,10 +597,10 @@ class HomeScreen extends StatelessWidget {
                       ),
                       Text(
                         '${state.surahIndex.length}',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w800,
-                          color: NaqaaColors.goldSoft,
+                          color: NaqaaColors.goldAdaptive(context),
                         ),
                       ),
                     ],
@@ -608,8 +613,8 @@ class HomeScreen extends StatelessWidget {
                         return Padding(
                           padding: const EdgeInsets.only(left: 8),
                           child: ActionChip(
-                            avatar: const Icon(Icons.menu_book_rounded,
-                                size: 15, color: NaqaaColors.goldSoft),
+                            avatar: Icon(Icons.menu_book_rounded,
+                                size: 15, color: NaqaaColors.goldAdaptive(context)),
                             label: Text(
                               '${entry.key} (${entry.value.length})',
                               style: const TextStyle(
@@ -713,10 +718,10 @@ class HomeScreen extends StatelessWidget {
                                   j.surahs.take(2).join(' · '),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontFamily: 'Amiri',
                                     fontSize: 12.5,
-                                    color: NaqaaColors.goldSoft,
+                                    color: NaqaaColors.goldAdaptive(context),
                                     fontWeight: FontWeight.w700,
                                   ),
                                 ),
@@ -732,15 +737,15 @@ class HomeScreen extends StatelessWidget {
                                   decoration: BoxDecoration(
                                     borderRadius: BorderRadius.circular(10),
                                     color:
-                                        NaqaaColors.emeraldBright.withValues(alpha: 0.16),
+                                        NaqaaColors.emeraldBright.withValues(alpha: 0.14),
                                     border: Border.all(
-                                      color: NaqaaColors.gold.withValues(alpha: 0.25),
+                                      color: NaqaaColors.gold.withValues(alpha: 0.28),
                                     ),
                                   ),
                                   child: Text(
                                     '${j.purityScore}%',
-                                    style: const TextStyle(
-                                      color: NaqaaColors.emeraldMint,
+                                    style: TextStyle(
+                                      color: NaqaaColors.emeraldAdaptive(context),
                                       fontWeight: FontWeight.w800,
                                       fontSize: 12,
                                     ),
@@ -748,9 +753,9 @@ class HomeScreen extends StatelessWidget {
                                 ),
                               if (j.status == 'completed') ...[
                                 const SizedBox(width: 6),
-                                const Icon(
+                                Icon(
                                   Icons.chevron_left_rounded,
-                                  color: NaqaaColors.goldSoft,
+                                  color: NaqaaColors.goldAdaptive(context),
                                   size: 20,
                                 ),
                               ],

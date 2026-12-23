@@ -108,13 +108,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                   color: NaqaaColors.emeraldBright.withValues(alpha: 0.35),
                                 ),
                               ),
-                              child: const Row(
+                              child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Icon(Icons.sort_rounded,
-                                      size: 14, color: NaqaaColors.emeraldMint),
-                                  SizedBox(width: 4),
-                                  Text(
+                                      size: 14, color: NaqaaColors.emeraldAdaptive(context)),
+                                  const SizedBox(width: 4),
+                                  const Text(
                                     'ترتيب',
                                     style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
                                   ),
@@ -127,17 +127,17 @@ class _LibraryScreenState extends State<LibraryScreen> {
                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                             decoration: BoxDecoration(
                               borderRadius: BorderRadius.circular(999),
-                              color: NaqaaColors.emerald.withValues(alpha: 0.16),
+                              color: NaqaaColors.emerald.withValues(alpha: 0.14),
                               border: Border.all(
                                 color: NaqaaColors.gold.withValues(alpha: 0.35),
                               ),
                             ),
                             child: Text(
                               '${completed.length} تلاوة منقاة',
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w700,
-                                color: NaqaaColors.goldSoft,
+                                color: NaqaaColors.goldAdaptive(context),
                               ),
                             ),
                           ),
@@ -251,7 +251,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                               ),
                             ),
                             subtitle: Text('${matching.length} تلاوات متوفرة'),
-                            trailing: const Icon(Icons.chevron_left_rounded, color: NaqaaColors.goldSoft),
+                            trailing: Icon(Icons.chevron_left_rounded, color: NaqaaColors.goldAdaptive(context)),
                             onTap: () {
                               _searchCtrl.text = surah;
                               setState(() {
@@ -304,14 +304,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                         horizontal: 6, vertical: 2),
                                     decoration: BoxDecoration(
                                       borderRadius: BorderRadius.circular(6),
-                                      color: NaqaaColors.emeraldBright.withValues(alpha: 0.18),
+                                      color: NaqaaColors.emeraldBright.withValues(alpha: 0.16),
                                     ),
-                                    child: const Text(
+                                    child: Text(
                                       'أوفلاين',
                                       style: TextStyle(
                                         fontSize: 9.5,
                                         fontWeight: FontWeight.w800,
-                                        color: NaqaaColors.emeraldMint,
+                                        color: NaqaaColors.emeraldAdaptive(context),
                                       ),
                                     ),
                                   ),
@@ -330,10 +330,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                     j.surahs.take(3).join(' · '),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontFamily: 'Amiri',
                                       fontSize: 12.5,
-                                      color: NaqaaColors.goldSoft,
+                                      color: NaqaaColors.goldAdaptive(context),
                                       fontWeight: FontWeight.w700,
                                     ),
                                   ),
@@ -370,7 +370,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                               ? Icons.offline_pin_rounded
                                               : Icons.download_for_offline_outlined,
                                           size: 19,
-                                          color: isCached ? NaqaaColors.emeraldMint : null,
+                                          color: isCached ? NaqaaColors.emeraldAdaptive(context) : null,
                                         ),
                                   onPressed: dlProg != null
                                       ? null

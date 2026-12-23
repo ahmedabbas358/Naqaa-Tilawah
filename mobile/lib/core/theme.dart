@@ -41,6 +41,27 @@ class NaqaaColors {
     colors: [goldSoft, gold, goldBronze],
   );
 
+  static const Color royalGlassGradientTop = Color(0xFF0E3A2B);
+
+  static bool isDarkCtx(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark;
+
+  /// High-contrast gold text/icon color that stays crisp on both dark emerald & warm ivory surfaces.
+  static Color goldAdaptive(BuildContext context) =>
+      isDarkCtx(context) ? goldSoft : goldBronze;
+
+  /// High-contrast emerald accent for text/badges across Dark & Light modes.
+  static Color emeraldAdaptive(BuildContext context) =>
+      isDarkCtx(context) ? emeraldMint : emerald;
+
+  /// High-contrast secondary text color across Dark & Light modes.
+  static Color mutedAdaptive(BuildContext context) =>
+      isDarkCtx(context) ? textMutedDark : textMutedLight;
+
+  static Color trackBgAdaptive(BuildContext context) => isDarkCtx(context)
+      ? Colors.white.withValues(alpha: 0.12)
+      : emerald.withValues(alpha: 0.14);
+
   static const LinearGradient royalGlassGradient = LinearGradient(
     begin: Alignment.topRight,
     end: Alignment.bottomLeft,
@@ -72,17 +93,34 @@ class NaqaaTheme {
         titleTextStyle: TextStyle(
           fontFamily: 'Cairo',
           fontSize: 18,
-          fontWeight: FontWeight.w700,
+          fontWeight: FontWeight.w800,
           color: NaqaaColors.textDark,
         ),
       ),
       cardTheme: CardThemeData(
         color: NaqaaColors.creamCard,
-        elevation: 0,
+        elevation: 1.5,
+        shadowColor: const Color(0xFF0F3B2B).withValues(alpha: 0.08),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(22),
-          side: BorderSide(color: NaqaaColors.goldBronze.withValues(alpha: 0.16)),
+          side: BorderSide(color: NaqaaColors.goldBronze.withValues(alpha: 0.24)),
         ),
+      ),
+      chipTheme: ChipThemeData(
+        backgroundColor: NaqaaColors.creamSoft.withValues(alpha: 0.65),
+        selectedColor: NaqaaColors.emerald.withValues(alpha: 0.16),
+        side: BorderSide(color: NaqaaColors.goldBronze.withValues(alpha: 0.25)),
+        labelStyle: const TextStyle(
+          fontFamily: 'Cairo',
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+          color: NaqaaColors.textDark,
+        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
+      dividerTheme: DividerThemeData(
+        color: NaqaaColors.goldBronze.withValues(alpha: 0.14),
+        thickness: 1,
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
@@ -117,18 +155,20 @@ class NaqaaTheme {
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: NaqaaColors.creamSoft.withValues(alpha: 0.55),
+        fillColor: Colors.white,
+        labelStyle: const TextStyle(color: NaqaaColors.textMutedLight, fontWeight: FontWeight.w600),
+        hintStyle: TextStyle(color: NaqaaColors.textMutedLight.withValues(alpha: 0.72)),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(14),
-          borderSide: BorderSide(color: NaqaaColors.emerald.withValues(alpha: 0.2)),
+          borderSide: BorderSide(color: NaqaaColors.emerald.withValues(alpha: 0.24)),
         ),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(14),
-          borderSide: BorderSide(color: NaqaaColors.emerald.withValues(alpha: 0.18)),
+          borderSide: BorderSide(color: NaqaaColors.emerald.withValues(alpha: 0.22)),
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(14),
-          borderSide: const BorderSide(color: NaqaaColors.gold, width: 1.5),
+          borderSide: const BorderSide(color: NaqaaColors.emerald, width: 1.6),
         ),
       ),
     );
