@@ -7,6 +7,7 @@ import 'package:naqaa_tilawah/core/secure_store.dart';
 import 'package:naqaa_tilawah/core/security_shield.dart';
 import 'package:naqaa_tilawah/core/youtube_local_puller_types.dart';
 import 'package:naqaa_tilawah/main.dart';
+import 'package:naqaa_tilawah/screens/processing_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -674,13 +675,26 @@ void main() {
       createdAt: 0,
     );
 
-    await tester.pumpWidget(NaqaaTilawahApp(state: state));
-    await tester.pumpAndSettle();
+    bool cancelled = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Directionality(
+          textDirection: TextDirection.rtl,
+          child: ProcessingScreen(
+            state: state,
+            onCancel: () => cancelled = true,
+            onDone: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
 
     expect(find.text('إعادة المحاولة / تعديل الخيارات'), findsOneWidget);
     expect(find.text('إغلاق والعودة'), findsOneWidget);
     await tester.tap(find.text('إعادة المحاولة / تعديل الخيارات'));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(cancelled, isTrue);
     expect(state.activeJob, isNull);
     expect(state.pollWarning, isEmpty);
   });
