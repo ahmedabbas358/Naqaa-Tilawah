@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'youtube_local_puller_types.dart';
 
 class YoutubeLocalPuller {
   static bool get supportsLocalPull => false;
   static bool get supportsGenericMediaLocalPull => false;
+
+  static Future<YoutubeVideoPreview?> previewMetadata(String rawUrl) async => null;
 
   static Future<PulledYoutubeAudio> pullAudio({
     required String url,
@@ -11,7 +14,7 @@ class YoutubeLocalPuller {
     void Function(String status)? onStatus,
   }) async {
     throw UnsupportedError(
-      'المتصفح لا يدعم سحب مقاطع يوتيوب محلياً بسبب قيود المتصفحات (CORS).',
+      'السحب المحلي المباشر متاح عبر تطبيق الهاتف وسطح المكتب.',
     );
   }
 }

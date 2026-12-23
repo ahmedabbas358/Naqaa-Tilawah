@@ -1,4 +1,5 @@
 import 'dart:ui';
+import 'package:flutter/foundation.dart' show FlutterError, PlatformDispatcher;
 import 'package:flutter/material.dart';
 import 'core/app_state.dart';
 import 'core/l10n.dart';
@@ -21,6 +22,10 @@ import 'widgets/mini_player.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  FlutterError.onError = (details) {
+    // Suppress leaking internal paths, URIs, or secrets in uncaught error handlers
+  };
+  PlatformDispatcher.instance.onError = (error, stack) => true;
   final appState = NaqaaAppState()..init();
   runApp(NaqaaTilawahApp(state: appState));
 }
@@ -62,7 +67,36 @@ class _RootRouter extends StatefulWidget {
   State<_RootRouter> createState() => _RootRouterState();
 }
 
-class _RootRouterState extends State<_RootRouter> {
+class _RootRouterState extends State<_RootRouter> with WidgetsBindingObserver {
+  bool _inBackground = false;
+  final _pinUnlockCtrl = TextEditingController();
+  String _pinErr = '';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _pinUnlockCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState appLifecycleState) {
+    final obscured = appLifecycleState == AppLifecycleState.inactive ||
+        appLifecycleState == AppLifecycleState.paused ||
+        appLifecycleState == AppLifecycleState.hidden;
+    if (obscured != _inBackground && mounted) {
+      setState(() => _inBackground = obscured);
+      if (appLifecycleState == AppLifecycleState.paused) {
+        widget.state.lockAppPrivacy();
+      }
+    }
+  }
   void _openJobFlow(JobRecord job, {String heroTag = ''}) {
     if (job.status == 'processing' || job.status == 'queued') {
       widget.state.activeJob = job;
@@ -185,6 +219,126 @@ class _RootRouterState extends State<_RootRouter> {
       return const Scaffold(
         backgroundColor: NaqaaColors.deepForest,
         body: Center(child: CircularProgressIndicator(color: NaqaaColors.gold)),
+      );
+    }
+
+    if (s.isPinLocked) {
+      return Scaffold(
+        body: CinematicAuroraBackdrop(
+          forceDark: true,
+          child: SafeArea(
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 380),
+                  child: CinematicGlassCard(
+                    forceDark: true,
+                    highlighted: true,
+                    borderRadius: 24,
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const NaqaaLogoBadge(size: 74),
+                        const SizedBox(height: 16),
+                        Text(
+                          str.en ? 'Naqaa Security Lock' : 'قفل الأمان والخصوصية',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 19,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          str.en
+                              ? 'Enter your PIN to access your recitations.'
+                              : 'أدخل رمز الأمان لفتح مكتبة التلاوات.',
+                          style: const TextStyle(color: NaqaaColors.textMutedDark, fontSize: 12.5),
+                        ),
+                        const SizedBox(height: 16),
+                        TextField(
+                          controller: _pinUnlockCtrl,
+                          keyboardType: TextInputType.number,
+                          obscureText: true,
+                          maxLength: 8,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 20,
+                            letterSpacing: 6,
+                            fontWeight: FontWeight.w800,
+                          ),
+                          decoration: const InputDecoration(
+                            hintText: '••••',
+                            counterText: '',
+                          ),
+                          onSubmitted: (_) async {
+                            final ok = await s.unlockWithPrivacyPin(_pinUnlockCtrl.text);
+                            if (!ok && mounted) {
+                              setState(() => _pinErr = 'رمز الأمان غير صحيح.');
+                            } else {
+                              _pinUnlockCtrl.clear();
+                              _pinErr = '';
+                            }
+                          },
+                        ),
+                        if (_pinErr.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Text(_pinErr, style: const TextStyle(color: NaqaaColors.danger, fontSize: 12)),
+                        ],
+                        const SizedBox(height: 14),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 46,
+                          child: FilledButton(
+                            onPressed: () async {
+                              final ok = await s.unlockWithPrivacyPin(_pinUnlockCtrl.text);
+                              if (!ok && mounted) {
+                                setState(() => _pinErr = 'رمز الأمان غير صحيح.');
+                              } else {
+                                _pinUnlockCtrl.clear();
+                                _pinErr = '';
+                              }
+                            },
+                            child: Text(str.en ? 'Unlock' : 'فتح التطبيق'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (_inBackground && s.privacyShieldEnabled) {
+      return const Scaffold(
+        backgroundColor: NaqaaColors.deepForest,
+        body: CinematicAuroraBackdrop(
+          forceDark: true,
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                NaqaaLogoBadge(size: 88),
+                SizedBox(height: 14),
+                Text(
+                  'نقاء التلاوة',
+                  style: TextStyle(
+                    color: NaqaaColors.goldSoft,
+                    fontSize: 22,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       );
     }
 

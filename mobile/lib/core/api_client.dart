@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 import 'models.dart';
+import 'security_shield.dart';
 
 class ApiException implements Exception {
   final int statusCode;
@@ -23,7 +25,7 @@ class NaqaaApiClient {
   static const Duration _uploadTimeout = Duration(seconds: 120);
   static const int _directUploadLimitBytes = 2 * 1024 * 1024; // Safe under Vercel's 4.5MB edge cap
 
-  String baseUrl;
+  final String baseUrl;
   String token;
   final http.Client _client;
 
@@ -31,13 +33,21 @@ class NaqaaApiClient {
     String? baseUrl,
     this.token = '',
     http.Client? client,
-  })  : baseUrl = baseUrl ?? envBaseUrl,
+  })  : baseUrl = NaqaaSecurityShield.resolveLockedOrigin(
+          baseUrl ?? envBaseUrl,
+          isWeb: kIsWeb,
+          webOrigin: kIsWeb ? Uri.base.origin : '',
+        ),
         _client = client ?? http.Client();
 
   String get cleanBase => baseUrl.replaceAll(RegExp(r'/+$'), '');
 
   Map<String, String> _headers({bool jsonBody = true}) {
-    final h = <String, String>{};
+    final h = <String, String>{
+      'X-Client-Platform': kIsWeb ? 'web' : 'app',
+      'X-Client-Timestamp': '${DateTime.now().millisecondsSinceEpoch ~/ 1000}',
+      'X-Client-Nonce': NaqaaSecurityShield.generateNonce(),
+    };
     if (jsonBody) h['Content-Type'] = 'application/json';
     if (token.isNotEmpty) h['Authorization'] = 'Bearer $token';
     return h;
@@ -50,46 +60,29 @@ class NaqaaApiClient {
       if (decoded is Map<String, dynamic>) body = decoded;
     } catch (_) {}
     if (res.statusCode >= 200 && res.statusCode < 300) return body;
-    String fallback = 'تعذر الاتصال بالخادم (${res.statusCode})';
+    String? customFallback;
     if (res.statusCode == 413) {
-      fallback = 'حجم الطلب يتجاوز حد النقل؛ يرجى المحاولة عبر الرفع المجزأ.';
+      customFallback = 'حجم الملف يتجاوز حد النقل المسموح.';
     } else if (res.statusCode == 502 || res.statusCode == 504) {
-      fallback = 'الخادم مشغول حالياً أو انتهت مهلة الاستجابة (${res.statusCode}).';
+      customFallback = 'الخدمة مشغولة حالياً أو انتهت مهلة الاستجابة.';
     }
-    final detail = body['detail']?.toString() ?? fallback;
-    throw ApiException(res.statusCode, _sanitizeServerDetail(detail, fallback));
-  }
-
-  static String _sanitizeServerDetail(String detail, String fallback) {
-    final s = detail.trim();
-    if (s.isEmpty) return fallback;
-    final lower = s.toLowerCase();
-    if (lower.contains('traceback') ||
-        lower.contains('psycopg') ||
-        lower.contains('sqlite') ||
-        lower.contains('bearer ') ||
-        lower.contains('/var/') ||
-        lower.contains('c:\\') ||
-        lower.contains('b:\\')) {
-      return fallback;
-    }
-    return s.length > 260 ? '${s.substring(0, 257)}...' : s;
+    final detail = body['detail']?.toString() ?? '';
+    throw ApiException(
+      res.statusCode,
+      NaqaaSecurityShield.redactServerDetail(
+        detail,
+        res.statusCode,
+        customFallback: customFallback,
+      ),
+    );
   }
 
   static ApiException _wrapTransportError(Object err) {
     if (err is ApiException) return err;
     if (err is TimeoutException) {
-      return const ApiException(504, 'انتهت مهلة الاتصال بالخادم؛ يرجى التحقق من الشبكة والمحاولة مجدداً.');
+      return const ApiException(504, 'انتهت مهلة الاتصال؛ يرجى التحقق من الشبكة والمحاولة مجدداً.');
     }
-    final low = err.toString().toLowerCase();
-    if (low.contains('socket') ||
-        low.contains('connection') ||
-        low.contains('handshake') ||
-        low.contains('tls') ||
-        low.contains('xmlhttprequest')) {
-      return const ApiException(503, 'تعذر الوصول للخادم حالياً؛ تأكد من الاتصال بالإنترنت.');
-    }
-    return const ApiException(500, 'حدث خطأ غير متوقع أثناء الاتصال بالخادم.');
+    return ApiException(503, NaqaaSecurityShield.redactError(err));
   }
 
   Future<({RemoteAppConfig config, List<AppAnnouncement> announcements})> fetchAppConfig({
@@ -509,7 +502,7 @@ class NaqaaApiClient {
           )
           .timeout(_timeout);
       final data = await _handle(res);
-      return (data['message'] ?? 'تم مسح بياناتك من الخادم بنجاح ✓').toString();
+      return (data['message'] ?? 'تم مسح سجلاتك المؤقتة بنجاح ✓').toString();
     } catch (e) {
       throw _wrapTransportError(e);
     }

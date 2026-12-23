@@ -31,7 +31,7 @@ Future<void> handleOfflineToggle(
       await state.removeJobOffline(job.jobId);
     } catch (e) {
       messenger.showSnackBar(
-        SnackBar(content: Text('تعذر إزالة النسخة المحفوظة: $e')),
+        SnackBar(content: Text(NaqaaAppState.sanitizeUiError(e))),
       );
     }
     return;
@@ -44,7 +44,7 @@ Future<void> handleOfflineToggle(
     }
   } catch (e) {
     messenger.showSnackBar(
-      SnackBar(content: Text('تعذر حفظ التلاوة أوفلاين: $e')),
+      SnackBar(content: Text(NaqaaAppState.sanitizeUiError(e))),
     );
   }
 }
@@ -100,7 +100,7 @@ class _ProPaywallSheetState extends State<_ProPaywallSheet> {
       }
     } catch (e) {
       if (mounted) {
-        setState(() => _err = e.toString().replaceFirst('Exception: ', ''));
+        setState(() => _err = NaqaaAppState.sanitizeUiError(e));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -126,7 +126,7 @@ class _ProPaywallSheetState extends State<_ProPaywallSheet> {
       }
     } catch (e) {
       if (mounted) {
-        setState(() => _err = e.toString().replaceFirst('Exception: ', ''));
+        setState(() => _err = NaqaaAppState.sanitizeUiError(e));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -146,7 +146,7 @@ class _ProPaywallSheetState extends State<_ProPaywallSheet> {
       }
     } catch (e) {
       if (mounted) {
-        setState(() => _err = e.toString().replaceFirst('Exception: ', ''));
+        setState(() => _err = NaqaaAppState.sanitizeUiError(e));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -179,7 +179,7 @@ class _ProPaywallSheetState extends State<_ProPaywallSheet> {
       if (mounted) {
         setState(() {
           _busy = false;
-          _err = e.toString().replaceFirst('Exception: ', '');
+          _err = NaqaaAppState.sanitizeUiError(e);
         });
       }
     }

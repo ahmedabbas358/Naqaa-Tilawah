@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:in_app_purchase/in_app_purchase.dart';
 import 'models.dart';
+import 'security_shield.dart';
 
 typedef StoreVerifyCallback = Future<String> Function({
   required String platform,
@@ -51,7 +52,10 @@ class NaqaaStoreBilling {
           }
         },
         onError: (Object err) {
-          onStatusMessage?.call('خطأ في اتصال المتجر: $err', isError: true);
+          onStatusMessage?.call(
+            NaqaaSecurityShield.redactError(err),
+            isError: true,
+          );
         },
       );
     } catch (_) {
@@ -65,8 +69,11 @@ class NaqaaStoreBilling {
   ) async {
     try {
       if (p.status == PurchaseStatus.error) {
+        final rawErr = p.error?.message ?? '';
         onStatusMessage?.call(
-          p.error?.message ?? 'تعذر إتمام عملية الدفع من المتجر.',
+          rawErr.isEmpty
+              ? 'تعذر إتمام عملية الدفع من المتجر.'
+              : NaqaaSecurityShield.redactError(rawErr),
           isError: true,
         );
       } else if (p.status == PurchaseStatus.canceled) {
@@ -89,7 +96,7 @@ class NaqaaStoreBilling {
       }
     } catch (e) {
       onStatusMessage?.call(
-        e.toString().replaceFirst('Exception: ', ''),
+        NaqaaSecurityShield.redactError(e),
         isError: true,
       );
     } finally {

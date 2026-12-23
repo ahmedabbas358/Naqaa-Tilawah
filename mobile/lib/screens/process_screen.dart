@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../core/models.dart';
+import '../core/security_shield.dart';
 import '../core/theme.dart';
 import '../core/youtube_local_puller.dart';
 import '../widgets/cinematic_effects.dart';
@@ -45,6 +47,10 @@ class _ProcessScreenState extends State<ProcessScreen> {
   String _fileName = '';
   final _urlCtrl = TextEditingController();
   final _titleCtrl = TextEditingController();
+  YoutubeVideoPreview? _ytPreview;
+  bool _loadingPreview = false;
+  Timer? _previewDebounce;
+  String _lastPreviewVid = '';
 
   static const _allowedAudioExts = [
     'mp3',
@@ -126,8 +132,40 @@ class _ProcessScreenState extends State<ProcessScreen> {
     });
   }
 
+  void _onUrlChanged(String val) {
+    setState(() {});
+    _previewDebounce?.cancel();
+    if (_sourceTab != 2 || !YoutubeLocalPuller.supportsLocalPull) return;
+    final vid = YoutubeUrlHelper.extractVideoId(val.trim()) ?? '';
+    if (vid.isEmpty) {
+      if (_ytPreview != null || _loadingPreview) {
+        setState(() {
+          _ytPreview = null;
+          _loadingPreview = false;
+          _lastPreviewVid = '';
+        });
+      }
+      return;
+    }
+    if (vid == _lastPreviewVid) return;
+    _lastPreviewVid = vid;
+    setState(() => _loadingPreview = true);
+    _previewDebounce = Timer(const Duration(milliseconds: 420), () async {
+      final prev = await YoutubeLocalPuller.previewMetadata(val);
+      if (!mounted) return;
+      setState(() {
+        _ytPreview = prev;
+        _loadingPreview = false;
+        if (prev != null && prev.title.isNotEmpty && _titleCtrl.text.trim().isEmpty) {
+          _titleCtrl.text = prev.title;
+        }
+      });
+    });
+  }
+
   @override
   void dispose() {
+    _previewDebounce?.cancel();
     _urlCtrl.dispose();
     _titleCtrl.dispose();
     super.dispose();
@@ -170,10 +208,12 @@ class _ProcessScreenState extends State<ProcessScreen> {
     try {
       JobRecord job;
       if (_sourceTab > 0) {
-        final u = _urlCtrl.text.trim();
-        if (u.isEmpty || !u.startsWith(RegExp(r'https?://'))) {
-          throw Exception('أدخل رابطاً صحيحاً يبدأ بـ http:// أو https://.');
+        final normalizedRaw = YoutubeUrlHelper.normalizeUrl(_urlCtrl.text.trim());
+        final urlCheck = NaqaaSecurityShield.validateUserMediaUrl(normalizedRaw);
+        if (!urlCheck.ok) {
+          throw Exception(urlCheck.error);
         }
+        final u = urlCheck.cleanUrl;
 
         final shouldPullLocally =
             (YoutubeLocalPuller.supportsLocalPull &&
@@ -481,34 +521,63 @@ class _ProcessScreenState extends State<ProcessScreen> {
                             const SizedBox(height: 10),
                             TextField(
                               controller: _urlCtrl,
-                              onChanged: (_) => setState(() {}),
+                              onChanged: _onUrlChanged,
                               decoration: const InputDecoration(
                                 hintText: 'https://youtu.be/...',
                                 prefixIcon: Icon(Icons.link),
                               ),
                             ),
                             if (_sourceTab == 2 &&
-                                YoutubeUrlHelper.extractVideoId(_urlCtrl.text.trim()) != null) ...[
-                              const SizedBox(height: 8),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(10),
-                                  color: NaqaaColors.gold.withValues(alpha: 0.14),
-                                  border: Border.all(color: NaqaaColors.gold.withValues(alpha: 0.45)),
-                                ),
+                                (_loadingPreview || _ytPreview != null || YoutubeUrlHelper.extractVideoId(_urlCtrl.text.trim()) != null)) ...[
+                              const SizedBox(height: 10),
+                              CinematicGlassCard(
+                                highlighted: _ytPreview != null,
+                                borderRadius: 14,
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                                 child: Row(
                                   children: [
-                                    const Icon(Icons.play_circle_filled, color: NaqaaColors.gold, size: 17),
-                                    const SizedBox(width: 8),
+                                    _loadingPreview
+                                        ? const SizedBox(
+                                            width: 18,
+                                            height: 18,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              color: NaqaaColors.gold,
+                                            ),
+                                          )
+                                        : const Icon(Icons.play_circle_filled,
+                                            color: NaqaaColors.gold, size: 22),
+                                    const SizedBox(width: 10),
                                     Expanded(
-                                      child: Text(
-                                        'تم رصد رابط يوتيوب جاهز (${YoutubeUrlHelper.extractVideoId(_urlCtrl.text.trim())})',
-                                        style: const TextStyle(
-                                          fontSize: 11.5,
-                                          fontWeight: FontWeight.w700,
-                                          color: NaqaaColors.goldSoft,
-                                        ),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            _ytPreview?.title.isNotEmpty == true
+                                                ? _ytPreview!.title
+                                                : (_loadingPreview
+                                                    ? 'جاري قراءة بيانات التلاوة محلياً...'
+                                                    : 'تم رصد رابط يوتيوب جاهز (${YoutubeUrlHelper.extractVideoId(_urlCtrl.text.trim())})'),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w800,
+                                              color: NaqaaColors.goldSoft,
+                                            ),
+                                          ),
+                                          if (_ytPreview != null)
+                                            Text(
+                                              '${_ytPreview!.author} · المدة ${_ytPreview!.formattedDuration} · سحب محلي جاهز ✓',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                fontSize: 10.5,
+                                                color: NaqaaColors.emeraldMint,
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                            ),
+                                        ],
                                       ),
                                     ),
                                   ],
@@ -534,8 +603,8 @@ class _ProcessScreenState extends State<ProcessScreen> {
                                     Expanded(
                                       child: Text(
                                         YoutubeLocalPuller.supportsLocalPull
-                                            ? 'يُسحب المقطع محلياً عبر yt-dlp من جهازك أولاً، ولا يُمرَّر للخادم إلا كملف صوتي جاهز للمعالجة.'
-                                            : 'في المتصفح يُعالج عبر الخادم؛ للسحب المحلي المباشر عبر yt-dlp يُنصح بتطبيق ويندوز أو أندرويد.',
+                                            ? 'يُسحب الصوت محلياً من جهازك مباشرةً بأقصى موثوقية ثم يدخل استوديو التنقية الصوتي فوراً.'
+                                            : 'للسحب المباشر عبر الجهاز يُفضَّل استخدام تطبيق أندرويد أو سطح المكتب.',
                                         style: const TextStyle(fontSize: 11, height: 1.4),
                                       ),
                                     ),

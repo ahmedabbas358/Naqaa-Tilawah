@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:naqaa_tilawah/core/app_state.dart';
 import 'package:naqaa_tilawah/core/models.dart';
 import 'package:naqaa_tilawah/core/secure_store.dart';
+import 'package:naqaa_tilawah/core/security_shield.dart';
 import 'package:naqaa_tilawah/core/youtube_local_puller_types.dart';
 import 'package:naqaa_tilawah/main.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -197,7 +198,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('التلاوات المحفوظة بدون إنترنت'), findsOneWidget);
     await tester.scrollUntilVisible(
-      find.text('الخصوصية وحذف البيانات من الخادم'),
+      find.text('الخصوصية وحذف السجل السحابي'),
       180,
       scrollable: find.byType(Scrollable).first,
     );
@@ -287,6 +288,39 @@ void main() {
       YoutubeUrlHelper.extractVideoId('https://www.youtube.com/live/abcdefghijk?feature=share'),
       'abcdefghijk',
     );
+    expect(
+      YoutubeUrlHelper.normalizeUrl('تلاوة مؤثرة https://youtu.be/dQw4w9WgXcQ?si=tracking123&list=PL999'),
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    );
+    expect(
+      YoutubeUrlHelper.normalizeUrl('https://youtube.com/shorts/abcdefghijk?feature=share'),
+      'https://www.youtube.com/watch?v=abcdefghijk',
+    );
+  });
+
+  testWidgets('Settings has zero server options and exposes privacy security controls',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'naqaa_onboarded_v1': true,
+      'naqaa_server_v1': 'https://evil-untrusted.example.com',
+    });
+    final state = NaqaaAppState(disableAudioPlugin: true);
+    await state.init(skipRemoteFetch: true);
+
+    expect(state.api.baseUrl, NaqaaSecurityShield.pinnedProdOrigin);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.containsKey('naqaa_server_v1'), isFalse);
+
+    await tester.pumpWidget(NaqaaTilawahApp(state: state));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('الإعدادات'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('خادم التحكم'), findsNothing);
+    expect(find.textContaining('Vercel'), findsNothing);
+    expect(find.text('الأمان والخصوصية'), findsOneWidget);
+    expect(find.text('الخصوصية وحذف السجل السحابي'), findsOneWidget);
   });
 
   testWidgets('Settings Pro VIP tile opens paywall sheet when monetization is enabled',
@@ -350,19 +384,42 @@ void main() {
     expect(state2.dailyGoalMin, 30);
   });
 
-  test('Security guards reject insecure server URLs and non-HTTP external schemes', () async {
-    expect(NaqaaAppState.isAllowedServerUrl('https://naqaa-tilawah.vercel.app'), isTrue);
-    expect(NaqaaAppState.isAllowedServerUrl('http://127.0.0.1:8000'), isTrue);
-    expect(NaqaaAppState.isAllowedServerUrl('http://localhost:8000'), isTrue);
-    expect(NaqaaAppState.isAllowedServerUrl('http://evil.example.com'), isFalse);
-    expect(NaqaaAppState.isAllowedServerUrl('javascript:alert(1)'), isFalse);
-    expect(NaqaaAppState.isAllowedServerUrl('https://user:pass@naqaa-tilawah.vercel.app'), isFalse);
+  test('SecurityShield enforces immutable endpoints, blocks SSRF URLs, redacts errors & locks PIN', () async {
+    expect(NaqaaSecurityShield.isValidEndpoint('https://naqaa-tilawah.vercel.app'), isTrue);
+    expect(NaqaaSecurityShield.isValidEndpoint('http://evil.example.com'), isFalse);
+    expect(NaqaaSecurityShield.isValidEndpoint('javascript:alert(1)'), isFalse);
+    expect(NaqaaSecurityShield.isValidEndpoint('https://user:pass@naqaa-tilawah.vercel.app'), isFalse);
+
+    // Client SSRF firewall
+    expect(NaqaaSecurityShield.validateUserMediaUrl('http://127.0.0.1:8000/test.mp3').ok, isFalse);
+    expect(NaqaaSecurityShield.validateUserMediaUrl('http://169.254.169.254/latest').ok, isFalse);
+    expect(NaqaaSecurityShield.validateUserMediaUrl('http://192.168.1.50/audio.mp3').ok, isFalse);
+    expect(NaqaaSecurityShield.validateUserMediaUrl('javascript:alert(1)').ok, isFalse);
+    expect(NaqaaSecurityShield.validateUserMediaUrl('https://youtu.be/dQw4w9WgXcQ').ok, isTrue);
+
+    // Error redactor strips hostnames, URLs, paths, and tokens
+    final redacted = NaqaaSecurityShield.redactError(
+      Exception('SocketException: https://secret.vercel.app/api psycopg C:\\Users\\admin Bearer eyJ1234567890abcdef'),
+    );
+    expect(redacted.toLowerCase(), isNot(contains('vercel')));
+    expect(redacted.toLowerCase(), isNot(contains('socket')));
+    expect(redacted.toLowerCase(), isNot(contains('psycopg')));
+    expect(redacted.toLowerCase(), isNot(contains('bearer')));
 
     SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
-    final state = NaqaaAppState(disableAudioPlugin: true);
+    final vault = NaqaaSecureStore(useMemoryOnly: true);
+    final state = NaqaaAppState(secureStore: vault, disableAudioPlugin: true);
     await state.init(skipRemoteFetch: true);
     expect(await state.openExternalUrl('javascript:alert(1)'), isFalse);
     expect(await state.openExternalUrl('file:///etc/passwd'), isFalse);
+
+    await state.setPrivacyPin('2468');
+    expect(state.hasPrivacyPin, isTrue);
+    expect(await state.unlockWithPrivacyPin('1111'), isFalse);
+    expect(await state.unlockWithPrivacyPin('2468'), isTrue);
+    expect(state.isPinLocked, isFalse);
+    await state.clearPrivacyPin();
+    expect(state.hasPrivacyPin, isFalse);
   });
 
   test('saveJobOffline enforces freeOfflineLimit for non-Pro users when monetization is enabled', () async {
@@ -550,11 +607,11 @@ void main() {
     expect(prefs.containsKey('naqaa_device_id_v1'), isFalse);
     expect(prefs.containsKey('naqaa_device_secret_v1'), isFalse);
 
-    // Switching server origin immediately purges stored credentials from secure vault
-    await state.setServerUrl('https://other-trusted.example.com');
-    expect(state.api.token, isEmpty);
-    expect(await vault.read('naqaa_jwt_v1'), isNull);
-    expect(await vault.read('naqaa_device_secret_v1'), isNull);
+    // Tampered local vault seal invalidates stored token cleanly upon re-init
+    await vault.write('naqaa_vault_seal_v1', 'tampered_invalid_hmac_seal');
+    final reinit = NaqaaAppState(secureStore: vault, disableAudioPlugin: true);
+    await reinit.init(skipRemoteFetch: true);
+    expect(reinit.api.token, isEmpty);
   });
 
   test('Google Play & Apple IAP remain strictly disabled by default until admin enables them', () async {
@@ -576,17 +633,5 @@ void main() {
       ),
     );
     expect(state.isStoreIapEnabledForDevice, isFalse);
-  });
-
-  test('setServerUrl rejects insecure HTTP non-localhost URL cleanly without clearing active URL', () async {
-    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true});
-    final vault = NaqaaSecureStore(useMemoryOnly: true);
-    final state = NaqaaAppState(secureStore: vault, disableAudioPlugin: true);
-    await state.init(skipRemoteFetch: true);
-
-    final initialUrl = state.api.baseUrl;
-    await state.setServerUrl('http://insecure.example.com');
-    expect(state.lastError, isNotEmpty);
-    expect(state.api.baseUrl, initialUrl);
   });
 }

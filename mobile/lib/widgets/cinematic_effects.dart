@@ -297,7 +297,29 @@ class CinematicGlassCard extends StatelessWidget {
                 width: highlighted ? 1.25 : 0.95,
               ),
             ),
-            child: child,
+            child: Stack(
+              children: [
+                Positioned(
+                  top: 0,
+                  left: 20,
+                  right: 20,
+                  child: Container(
+                    height: 1.1,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [
+                          Colors.transparent,
+                          (highlighted ? NaqaaColors.goldSoft : NaqaaColors.emeraldMint)
+                              .withValues(alpha: dark ? 0.55 : 0.35),
+                          Colors.transparent,
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                child,
+              ],
+            ),
           ),
         ),
       ),

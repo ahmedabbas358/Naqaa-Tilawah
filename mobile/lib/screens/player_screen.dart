@@ -367,7 +367,67 @@ class PlayerScreen extends StatelessWidget {
               ],
             ),
 
-            const SizedBox(height: 18),
+            const SizedBox(height: 10),
+            LuminousLightStrip(progress: frac, height: 3.5),
+            const SizedBox(height: 14),
+
+            // Audio Listening Clarity Focus Selector
+            CinematicGlassCard(
+              forceDark: true,
+              borderRadius: 16,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  const Icon(Icons.graphic_eq_rounded,
+                      size: 16, color: NaqaaColors.goldSoft),
+                  const SizedBox(width: 8),
+                  const Text(
+                    'نمط الاستماع:',
+                    style: TextStyle(
+                      color: NaqaaColors.textMutedDark,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (final p in const [
+                            ('standard', 'نقاء قياسي', 1.0),
+                            ('warm_mosque', 'دفء الحرم', 0.95),
+                            ('hifz_focus', 'تركيز الحفظ', 0.85),
+                          ])
+                            Padding(
+                              padding: const EdgeInsets.only(left: 6),
+                              child: ChoiceChip(
+                                visualDensity: VisualDensity.compact,
+                                label: Text(p.$2,
+                                    style: const TextStyle(
+                                        fontSize: 10.5, fontWeight: FontWeight.w700)),
+                                selected: state.audioClarityPreset == p.$1,
+                                onSelected: (_) async {
+                                  await state.setAudioClarityPreset(p.$1);
+                                  await state.setSpeed(p.$3);
+                                  if (p.$1 == 'warm_mosque' && !state.cinemaTheaterMode) {
+                                    state.toggleCinemaTheaterMode(true);
+                                  } else if (p.$1 == 'standard' && state.cinemaTheaterMode) {
+                                    state.toggleCinemaTheaterMode(false);
+                                  }
+                                },
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 12),
 
             CinematicGlassCard(
               forceDark: true,

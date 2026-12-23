@@ -12,6 +12,7 @@ import 'billing_service.dart';
 import 'models.dart';
 import 'offline_cache.dart';
 import 'secure_store.dart';
+import 'security_shield.dart';
 
 class OfflineQuotaExceededException implements Exception {
   final int limit;
@@ -32,11 +33,16 @@ class NaqaaAppState extends ChangeNotifier {
   static const String _kToken = 'naqaa_jwt_v1';
   static const String _kDeviceId = 'naqaa_device_id_v1';
   static const String _kDeviceSecret = 'naqaa_device_secret_v1';
+  static const String _kVaultSeal = 'naqaa_vault_seal_v1';
+  static const String _kPinHash = 'naqaa_pin_hash_v1';
+  static const String _kPinSalt = 'naqaa_pin_salt_v1';
   static const String _kQuality = 'naqaa_quality_v1';
   static const String _kOutputFormat = 'naqaa_output_format_v1';
   static const String _kRemoveFatiha = 'naqaa_remove_fatiha_v1';
   static const String _kSilenceGap = 'naqaa_silence_gap_v1';
-  static const String _kServer = 'naqaa_server_v1';
+  static const String _kLegacyServer = 'naqaa_server_v1';
+  static const String _kPrivacyShield = 'naqaa_privacy_shield_v1';
+  static const String _kAudioClarity = 'naqaa_audio_clarity_v1';
   static const String _kOnboarded = 'naqaa_onboarded_v1';
   static const String _kDark = 'naqaa_dark_v1';
   static const String _kFavs = 'naqaa_favs_v1';
@@ -64,6 +70,10 @@ class NaqaaAppState extends ChangeNotifier {
   bool isDark = true;
   bool cinemaLighting = true;
   bool cinemaTheaterMode = false;
+  bool privacyShieldEnabled = true;
+  bool hasPrivacyPin = false;
+  bool isPinLocked = false;
+  String audioClarityPreset = 'standard'; // standard | warm_mosque | hifz_focus
   int skipIntervalSec = 15;
   int dailyGoalMin = 20;
   int abRepeatTarget = 0; // 0 = infinite loop, >0 = exact repetition count
@@ -225,6 +235,8 @@ class NaqaaAppState extends ChangeNotifier {
     seenOnboarding = prefs.getBool(_kOnboarded) ?? false;
     isDark = prefs.getBool(_kDark) ?? true;
     cinemaLighting = prefs.getBool(_kCinemaLighting) ?? true;
+    privacyShieldEnabled = prefs.getBool(_kPrivacyShield) ?? true;
+    audioClarityPreset = prefs.getString(_kAudioClarity) ?? 'standard';
     skipIntervalSec = (prefs.getInt(_kSkipSec) ?? 15).clamp(5, 60);
     dailyGoalMin = (prefs.getInt(_kDailyGoal) ?? 20).clamp(5, 180);
     languageCode = prefs.getString(_kLang) ?? 'ar';
@@ -278,13 +290,31 @@ class NaqaaAppState extends ChangeNotifier {
       await _secureStore.write(_kDeviceId, _deviceId);
     }
     _deviceSecret = await _secureStore.readAndMigrate(prefs, _kDeviceSecret);
-    final savedUrl = prefs.getString(_kServer);
-    if (savedUrl != null && savedUrl.isNotEmpty && isAllowedServerUrl(savedUrl)) {
-      api.baseUrl = savedUrl;
-    } else if (kIsWeb && (defaultApiBase.isEmpty || defaultApiBase == 'SAME_ORIGIN')) {
-      api.baseUrl = Uri.base.origin;
+    // Remove any legacy server override key from older app versions (server is locked)
+    if (prefs.containsKey(_kLegacyServer)) {
+      await prefs.remove(_kLegacyServer);
     }
     api.token = await _secureStore.readAndMigrate(prefs, _kToken);
+
+    // Verify local vault integrity seal when credentials already exist
+    final savedSeal = await _secureStore.read(_kVaultSeal) ?? '';
+    if (api.token.isNotEmpty) {
+      final expectedSeal =
+          NaqaaSecurityShield.computeVaultSeal(_deviceId, api.token, _deviceSecret);
+      if (savedSeal.isNotEmpty &&
+          !NaqaaSecurityShield.constantTimeEquals(savedSeal, expectedSeal)) {
+        // Tampered local vault state: invalidate token cleanly so a fresh session re-authenticates
+        api.token = '';
+        await _secureStore.delete(_kToken);
+      } else if (savedSeal.isEmpty) {
+        await _secureStore.write(_kVaultSeal, expectedSeal);
+      }
+    }
+
+    // Check optional local Privacy PIN lock
+    final storedPinHash = await _secureStore.read(_kPinHash) ?? '';
+    hasPrivacyPin = storedPinHash.isNotEmpty;
+    isPinLocked = hasPrivacyPin;
 
     // Render Home/Onboarding immediately from local state without blocking on remote network calls
     booting = false;
@@ -293,6 +323,13 @@ class NaqaaAppState extends ChangeNotifier {
     if (!skipRemoteFetch) {
       unawaited(syncRemoteAndSession());
     }
+  }
+
+  Future<void> _updateVaultSeal() async {
+    if (_deviceId.isEmpty) return;
+    final seal =
+        NaqaaSecurityShield.computeVaultSeal(_deviceId, api.token, _deviceSecret);
+    await _secureStore.write(_kVaultSeal, seal);
   }
 
   Future<void> completeOnboarding() async {
@@ -307,39 +344,64 @@ class NaqaaAppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  static bool isAllowedServerUrl(String rawUrl) {
-    final uri = Uri.tryParse(rawUrl.trim());
-    if (uri == null || uri.host.isEmpty || uri.userInfo.isNotEmpty) return false;
-    final host = uri.host.toLowerCase();
-    if (uri.scheme == 'https') return true;
-    if (uri.scheme == 'http' &&
-        (host == 'localhost' || host == '127.0.0.1' || host == '10.0.2.2')) {
+  Future<void> setPrivacyShield(bool enabled) async {
+    privacyShieldEnabled = enabled;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kPrivacyShield, enabled);
+    notifyListeners();
+  }
+
+  Future<void> setPrivacyPin(String pin) async {
+    final clean = pin.trim();
+    if (!RegExp(r'^\d{4,8}$').hasMatch(clean)) {
+      throw Exception('يجب أن يتكون رمز القفل من 4 إلى 8 أرقام.');
+    }
+    final salt = NaqaaSecurityShield.generateNonce();
+    final hash = NaqaaSecurityShield.hashPrivacyPin(clean, salt);
+    await _secureStore.write(_kPinSalt, salt);
+    await _secureStore.write(_kPinHash, hash);
+    hasPrivacyPin = true;
+    isPinLocked = false;
+    notifyListeners();
+  }
+
+  Future<bool> unlockWithPrivacyPin(String pin) async {
+    final salt = await _secureStore.read(_kPinSalt) ?? '';
+    final expected = await _secureStore.read(_kPinHash) ?? '';
+    if (salt.isEmpty || expected.isEmpty) {
+      hasPrivacyPin = false;
+      isPinLocked = false;
+      notifyListeners();
+      return true;
+    }
+    final candidate = NaqaaSecurityShield.hashPrivacyPin(pin.trim(), salt);
+    if (NaqaaSecurityShield.constantTimeEquals(candidate, expected)) {
+      isPinLocked = false;
+      notifyListeners();
       return true;
     }
     return false;
   }
 
-  Future<void> setServerUrl(String url) async {
-    final trimmed = url.trim().replaceAll(RegExp(r'/+$'), '');
-    if (!isAllowedServerUrl(trimmed)) {
-      lastError = 'يجب استخدام رابط HTTPS آمن للخادم (أو localhost للتطوير المحلي فقط).';
+  Future<void> clearPrivacyPin() async {
+    await _secureStore.delete(_kPinSalt);
+    await _secureStore.delete(_kPinHash);
+    hasPrivacyPin = false;
+    isPinLocked = false;
+    notifyListeners();
+  }
+
+  void lockAppPrivacy() {
+    if (hasPrivacyPin) {
+      isPinLocked = true;
       notifyListeners();
-      return;
     }
-    final changed = trimmed != api.cleanBase;
-    api.baseUrl = trimmed;
+  }
+
+  Future<void> setAudioClarityPreset(String preset) async {
+    audioClarityPreset = preset;
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kServer, api.baseUrl);
-    if (changed) {
-      // Never send previous origin's JWT or device secret to a different server
-      api.token = '';
-      _deviceSecret = '';
-      await _secureStore.delete(_kToken);
-      await _secureStore.delete(_kDeviceSecret);
-      await prefs.remove(_kToken);
-      await prefs.remove(_kDeviceSecret);
-    }
-    await syncRemoteAndSession();
+    await prefs.setString(_kAudioClarity, preset);
     notifyListeners();
   }
 
@@ -456,6 +518,7 @@ class NaqaaAppState extends ChangeNotifier {
       _deviceSecret = issuedSecret;
       await _secureStore.write(_kDeviceSecret, issuedSecret);
     }
+    await _updateVaultSeal();
     await refreshJobsAndAnalytics();
   }
 
@@ -518,29 +581,7 @@ class NaqaaAppState extends ChangeNotifier {
     if (err is OfflineQuotaExceededException) {
       return err.toString();
     }
-    if (err is TimeoutException) {
-      return 'انتهت مهلة الاتصال أو المعالجة؛ يرجى المحاولة مرة أخرى.';
-    }
-    final raw = err.toString().replaceFirst(RegExp(r'^Exception:\s*'), '').trim();
-    final low = raw.toLowerCase();
-    if (raw.isEmpty ||
-        low.contains('socketexception') ||
-        low.contains('handshakeexception') ||
-        low.contains('clientexception') ||
-        low.contains('os error') ||
-        low.contains('http://') ||
-        low.contains('https://') ||
-        low.contains('traceback') ||
-        low.contains('psycopg') ||
-        low.contains('sqlite') ||
-        low.contains('bearer ') ||
-        low.contains('c:\\') ||
-        low.contains('b:\\') ||
-        low.contains('/var/') ||
-        low.contains('errno')) {
-      return 'تعذر إتمام الطلب حالياً؛ تأكد من اتصال الإنترنت وصحة المدخلات ثم حاول مجدداً.';
-    }
-    return raw.length > 220 ? '${raw.substring(0, 217)}...' : raw;
+    return NaqaaSecurityShield.redactError(err);
   }
 
   Future<void> updateUserSettings({

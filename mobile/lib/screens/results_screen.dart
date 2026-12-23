@@ -42,7 +42,7 @@ class _ResultsScreenState extends State<ResultsScreen> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('تعذر إرسال التقييم: $e')),
+          SnackBar(content: Text(NaqaaAppState.sanitizeUiError(e))),
         );
       }
     } finally {

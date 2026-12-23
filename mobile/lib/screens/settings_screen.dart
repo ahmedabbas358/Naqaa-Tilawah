@@ -21,35 +21,99 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  void _editServerDialog() {
-    final ctrl = TextEditingController(text: widget.state.api.baseUrl);
-    showDialog(
+  Future<void> _configurePinDialog(AppStrings str) async {
+    final pinCtrl = TextEditingController();
+    final confirmCtrl = TextEditingController();
+    final alreadySet = widget.state.hasPrivacyPin;
+    await showDialog(
       context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('عنوان خادم التحكم (Vercel / محلي)'),
-        content: TextField(
-          controller: ctrl,
-          decoration: const InputDecoration(hintText: 'https://your-project.vercel.app'),
+      builder: (ctx) => AlertDialog(
+        title: Text(alreadySet
+            ? (str.en ? 'Manage App PIN Lock' : 'إدارة رمز قفل التطبيق')
+            : (str.en ? 'Set App PIN Lock' : 'تعيين رمز قفل التطبيق (PIN)')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              str.en
+                  ? 'Protect your library and recitation history with a 4-8 digit PIN encrypted inside secure device storage.'
+                  : 'احمِ مكتبتك وسجل تلاواتك برمز مرور من 4 إلى 8 أرقام محفوظ ومشفّر داخل خزنة الجهاز.',
+              style: const TextStyle(fontSize: 12.5, height: 1.5),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: pinCtrl,
+              keyboardType: TextInputType.number,
+              obscureText: true,
+              maxLength: 8,
+              decoration: InputDecoration(
+                labelText: str.en ? 'New PIN (4-8 digits)' : 'الرمز الجديد (4 إلى 8 أرقام)',
+                prefixIcon: const Icon(Icons.pin_outlined),
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: confirmCtrl,
+              keyboardType: TextInputType.number,
+              obscureText: true,
+              maxLength: 8,
+              decoration: InputDecoration(
+                labelText: str.en ? 'Confirm PIN' : 'تأكيد الرمز',
+                prefixIcon: const Icon(Icons.verified_user_outlined),
+              ),
+            ),
+          ],
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('إلغاء')),
+          if (alreadySet)
+            TextButton(
+              style: TextButton.styleFrom(foregroundColor: NaqaaColors.danger),
+              onPressed: () async {
+                final messenger = ScaffoldMessenger.of(context);
+                await widget.state.clearPrivacyPin();
+                if (ctx.mounted) Navigator.pop(ctx);
+                messenger.showSnackBar(
+                  SnackBar(
+                    content: Text(str.en ? 'App PIN lock disabled.' : 'تم إيقاف رمز قفل التطبيق.'),
+                  ),
+                );
+              },
+              child: Text(str.en ? 'Remove PIN' : 'إلغاء القفل'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(str.en ? 'Cancel' : 'إلغاء'),
+          ),
           FilledButton(
             onPressed: () async {
               final messenger = ScaffoldMessenger.of(context);
-              Navigator.pop(context);
-              widget.state.lastError = '';
-              await widget.state.setServerUrl(ctrl.text);
-              if (widget.state.lastError.isNotEmpty) {
+              final a = pinCtrl.text.trim();
+              final b = confirmCtrl.text.trim();
+              if (!RegExp(r'^\d{4,8}$').hasMatch(a) || a != b) {
                 messenger.showSnackBar(
-                  SnackBar(content: Text(widget.state.lastError)),
+                  SnackBar(
+                    content: Text(str.en
+                        ? 'Please enter matching 4-8 digits.'
+                        : 'تأكد من تطابق الرمزين (4 إلى 8 أرقام).'),
+                  ),
                 );
-              } else {
+                return;
+              }
+              try {
+                await widget.state.setPrivacyPin(a);
+                if (ctx.mounted) Navigator.pop(ctx);
                 messenger.showSnackBar(
-                  const SnackBar(content: Text('تم تحديث عنوان الخادم والاتصال بنجاح.')),
+                  SnackBar(
+                    content: Text(str.en ? 'Privacy PIN saved securely ✓' : 'تم حفظ رمز الأمان بنجاح ✓'),
+                  ),
+                );
+              } catch (e) {
+                messenger.showSnackBar(
+                  SnackBar(content: Text(NaqaaAppState.sanitizeUiError(e))),
                 );
               }
             },
-            child: const Text('حفظ واتصال'),
+            child: Text(str.en ? 'Save PIN' : 'حفظ الرمز'),
           ),
         ],
       ),
@@ -81,8 +145,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         title: Text(str.en ? 'Privacy & Data Deletion' : 'الخصوصية وحذف البيانات'),
         content: Text(
           str.en
-              ? 'Naqaa Tilawah works without accounts, ads, or trackers. Uploaded recitations are automatically purged after temporary processing. You can also erase all your server jobs and local cache immediately.'
-              : 'يعمل «نقاء التلاوة» بلا حسابات وبلا إعلانات وبلا تتبع. تُحذف الملفات المؤقتة والبصمات الصوتية الخام تلقائياً بعد المعالجة.\n\nيمكنك مسح كل تلاواتك وسجلك من الخادم والجهاز فوراً بضغطة واحدة.',
+              ? 'Naqaa Tilawah works without accounts, ads, or trackers. Uploaded recitations are automatically purged after temporary processing. You can also erase your temporary cloud history and offline cache immediately.'
+              : 'يعمل «نقاء التلاوة» بلا حسابات وبلا إعلانات وبلا تتبع. تُحذف الملفات المؤقتة والبصمات الصوتية الخام تلقائياً بعد المعالجة.\n\nيمكنك مسح سجل تلاواتك السحابي والمحلي فوراً بضغطة واحدة.',
         ),
         actions: [
           TextButton(
@@ -250,8 +314,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         Text(
                           connected
                               ? (str.en
-                                  ? 'HTTPS encrypted device session · Zero passwords'
-                                  : 'جلسة جهاز محمية بـ HTTPS · دون كلمة مرور')
+                                  ? 'Encrypted device session · Zero passwords'
+                                  : 'جلسة جهاز محمية ومشفّرة · دون كلمة مرور')
                               : (str.en
                                   ? 'Offline preferences saved locally'
                                   : 'يعمل مباشرة دون تسجيل دخول أو كلمة مرور'),
@@ -512,12 +576,70 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         : null,
                   ),
                   const Divider(height: 1),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.shield_outlined,
+                            size: 16, color: NaqaaColors.emeraldMint),
+                        const SizedBox(width: 6),
+                        Text(
+                          str.securitySectionLabel,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w800,
+                            color: NaqaaColors.emeraldMint,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.visibility_off_outlined,
+                        color: NaqaaColors.goldSoft),
+                    title: Text(str.privacyShieldLabel),
+                    subtitle: Text(
+                      str.en
+                          ? 'Blur app preview in recent apps switcher'
+                          : 'إخفاء محتوى الشاشة عند التنقل بين التطبيقات',
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    value: widget.state.privacyShieldEnabled,
+                    onChanged: (v) => widget.state.setPrivacyShield(v),
+                  ),
+                  const Divider(height: 1),
                   ListTile(
-                    leading: const Icon(Icons.cloud_done_outlined, color: NaqaaColors.gold),
-                    title: Text(str.serverLabel),
-                    subtitle: Text(widget.state.api.baseUrl,
-                        style: const TextStyle(fontSize: 11)),
-                    onTap: _editServerDialog,
+                    leading: Icon(
+                      widget.state.hasPrivacyPin
+                          ? Icons.lock_rounded
+                          : Icons.lock_open_rounded,
+                      color: widget.state.hasPrivacyPin
+                          ? NaqaaColors.gold
+                          : NaqaaColors.emeraldBright,
+                    ),
+                    title: Text(str.appPinLabel),
+                    subtitle: Text(
+                      widget.state.hasPrivacyPin
+                          ? (str.en ? 'Enabled · Tap to change or remove' : 'مفعّل · اضغط للتعديل أو الإلغاء')
+                          : (str.en ? 'Optional 4-8 digit lock' : 'قفل اختياري لحماية مكتبتك'),
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _configurePinDialog(str),
+                  ),
+                  const Divider(height: 1),
+                  ListTile(
+                    leading: const Icon(Icons.privacy_tip_outlined,
+                        color: NaqaaColors.emeraldMint),
+                    title: Text(str.en ? 'Privacy & Data Deletion' : 'الخصوصية وحذف السجل السحابي'),
+                    subtitle: Text(
+                      str.en
+                          ? 'Auto-expiring cloud storage · Erase my jobs'
+                          : 'ملفات مؤقتة تلقائية الحذف · مسح سجلي فوراً',
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _showPrivacyAndDeleteDialog(str),
                   ),
                   const Divider(height: 1),
                   ListTile(
@@ -539,20 +661,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     trailing: const Icon(Icons.open_in_new, size: 18),
                     onTap: () => widget.state
                         .openExternalUrl(widget.state.currentPlatformReleaseUrl),
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.privacy_tip_outlined,
-                        color: NaqaaColors.emeraldMint),
-                    title: Text(str.en ? 'Privacy & Data Deletion' : 'الخصوصية وحذف البيانات من الخادم'),
-                    subtitle: Text(
-                      str.en
-                          ? 'Auto-expiring cloud storage · Erase my server jobs'
-                          : 'ملفات مؤقتة تلقائية الحذف · مسح سجلي فوراً',
-                      style: const TextStyle(fontSize: 11),
-                    ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _showPrivacyAndDeleteDialog(str),
                   ),
                   const Divider(height: 1),
                   ListTile(

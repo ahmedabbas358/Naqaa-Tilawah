@@ -34,7 +34,10 @@ class AppStrings {
       en ? 'Remove Al-Fatiha automatically' : 'حذف الفاتحة تلقائياً عند المعالجة';
   String get audioQualityLabel => en ? 'Audio Bitrate' : 'جودة الصوت';
   String get analyticsLabel => en ? 'Analytics & Trends' : 'إحصائياتي وتطور الأداء';
-  String get serverLabel => en ? 'Control Server (Vercel / Local)' : 'خادم التحكم (Vercel / محلي)';
+  String get securitySectionLabel => en ? 'Privacy & App Shield' : 'الأمان والخصوصية';
+  String get privacyShieldLabel =>
+      en ? 'App-Switcher Privacy Shield' : 'إخفاء الشاشة عند تبديل التطبيقات';
+  String get appPinLabel => en ? 'App Lock PIN' : 'رمز قفل التطبيق (PIN)';
   String get aboutLabel => en ? 'About Naqaa Tilawah' : 'حول التطبيق';
   String get supportLabel => en ? 'Help & Support' : 'المساعدة والدعم';
 

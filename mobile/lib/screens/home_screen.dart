@@ -177,6 +177,16 @@ class HomeScreen extends StatelessWidget {
                                     ],
                                   ),
                                 ),
+                                if (state.hasPrivacyPin)
+                                  IconButton(
+                                    tooltip: 'قفل التطبيق فوراً',
+                                    onPressed: () => state.lockAppPrivacy(),
+                                    icon: const Icon(
+                                      Icons.lock_outline_rounded,
+                                      color: NaqaaColors.goldSoft,
+                                      size: 22,
+                                    ),
+                                  ),
                                 IconButton(
                                   onPressed: () => _showAnnouncementsSheet(context),
                                   icon: Badge(
