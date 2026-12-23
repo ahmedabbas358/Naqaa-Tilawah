@@ -505,7 +505,7 @@ class YoutubeLocalPuller {
       }
 
       // Prioritizes `YoutubeApiClient.ios` first exactly like V-Downloader-Alt
-      const clientRotation = <YoutubeApiClient>[
+      final clientRotation = <YoutubeApiClient>[
         YoutubeApiClient.ios,
         YoutubeApiClient.androidVr,
         YoutubeApiClient.tv,
