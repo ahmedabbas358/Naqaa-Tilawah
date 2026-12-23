@@ -47,7 +47,7 @@ DEFAULT_REMOTE_CONFIG = {
     "pro_retention_days": 0,
     "ephemeral_mode": True,
     "ml_experience_max_rows": 150,
-    "job_history_max_days": 7,
+    "job_history_max_days": 14,
     "monetization_enabled": False,
     "payments_frozen": False,
     "google_play_enabled": False,
@@ -1622,17 +1622,24 @@ class AppControlStore:
         )
         return int(getattr(c1, "rowcount", 0) or 0) + int(getattr(c2, "rowcount", 0) or 0)
 
-    def list_prunable_old_jobs(self, history_max_days: int = 7, failed_max_hours: int = 48, limit: int = 200) -> list:
-        """Identify obsolete finished/failed/canceled job rows whose blobs & DB records should be retired."""
+    def list_prunable_old_jobs(self, history_max_days: int = 14, failed_max_hours: int = 48, limit: int = 200) -> list:
+        """Identify failed/canceled or expired non-VIP history rows whose DB records can be retired."""
         now = time.time()
         hist_cutoff = now - max(1, int(history_max_days)) * 86400
         fail_cutoff = now - max(1, int(failed_max_hours)) * 3600
         rows = self._fetchall(
             """
-            SELECT job_id, output_files_json, status FROM app_jobs
-            WHERE (status IN ('failed', 'canceled') AND COALESCE(completed_at, created_at) < ?)
-               OR (status = 'completed' AND COALESCE(completed_at, created_at) < ?)
-            ORDER BY created_at ASC
+            SELECT j.job_id, j.output_files_json, j.status
+            FROM app_jobs j
+            LEFT JOIN app_users u ON j.user_id = u.user_id
+            WHERE (j.status IN ('failed', 'canceled') AND COALESCE(j.completed_at, j.created_at) < ?)
+               OR (
+                 j.status = 'completed'
+                 AND j.output_files_json = '[]'
+                 AND COALESCE(j.completed_at, j.created_at) < ?
+                 AND (u.role IS NULL OR u.role NOT IN ('vip', 'admin'))
+               )
+            ORDER BY j.created_at ASC
             LIMIT ?
             """,
             (fail_cutoff, hist_cutoff, int(limit)),

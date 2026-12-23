@@ -49,6 +49,7 @@ class NaqaaAppState extends ChangeNotifier {
   static const String _kCinemaLighting = 'naqaa_cinema_lighting_v1';
   static const String _kSkipSec = 'naqaa_skip_sec_v1';
   static const String _kDailyGoal = 'naqaa_daily_goal_min_v1';
+  static const String _kCachedJobs = 'naqaa_cached_jobs_v1';
 
   final NaqaaApiClient api;
   final NaqaaSecureStore _secureStore;
@@ -119,6 +120,8 @@ class NaqaaAppState extends ChangeNotifier {
   int sleepMinutesRemaining = 0;
 
   Timer? _pollTimer;
+  Timer? _pollImmediateTimer;
+  bool _pollInFlight = false;
   String lastError = '';
   String playerError = '';
   double uploadProgress = 0.0;
@@ -257,6 +260,18 @@ class NaqaaAppState extends ChangeNotifier {
     _listenDateStr = prefs.getString(_kListenDay) ?? today;
     listeningSecToday =
         (_listenDateStr == today) ? (prefs.getInt(_kListenSec) ?? 0) : 0;
+    final rawCachedJobs = prefs.getString(_kCachedJobs) ?? '';
+    if (rawCachedJobs.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawCachedJobs);
+        if (decoded is List) {
+          jobs = decoded
+              .whereType<Map<String, dynamic>>()
+              .map(JobRecord.fromJson)
+              .toList();
+        }
+      } catch (_) {}
+    }
     _deviceId = await _secureStore.readAndMigrate(prefs, _kDeviceId);
     if (_deviceId.isEmpty) {
       _deviceId = _generateDeviceId();
@@ -271,11 +286,13 @@ class NaqaaAppState extends ChangeNotifier {
     }
     api.token = await _secureStore.readAndMigrate(prefs, _kToken);
 
-    if (!skipRemoteFetch) {
-      await syncRemoteAndSession();
-    }
+    // Render Home/Onboarding immediately from local state without blocking on remote network calls
     booting = false;
     notifyListeners();
+
+    if (!skipRemoteFetch) {
+      unawaited(syncRemoteAndSession());
+    }
   }
 
   Future<void> completeOnboarding() async {
@@ -358,8 +375,7 @@ class NaqaaAppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> syncRemoteAndSession() async {
-    lastError = '';
+  Future<void> _syncRemoteConfigOnly() async {
     try {
       final remote = await api.fetchAppConfig(appVersion: appVersion);
       remoteConfig = remote.config;
@@ -368,7 +384,9 @@ class NaqaaAppState extends ChangeNotifier {
         storeBilling.ensureListening(verifyStoreReceipt, remoteConfig);
       }
     } catch (_) {}
+  }
 
+  Future<void> _syncSessionOnly() async {
     if (api.token.isNotEmpty) {
       try {
         final me = await api.getMe();
@@ -389,6 +407,14 @@ class NaqaaAppState extends ChangeNotifier {
         await ensureDeviceSession();
       } catch (_) {}
     }
+  }
+
+  Future<void> syncRemoteAndSession() async {
+    lastError = '';
+    await Future.wait([
+      _syncRemoteConfigOnly(),
+      _syncSessionOnly(),
+    ]);
     notifyListeners();
   }
 
@@ -446,11 +472,41 @@ class NaqaaAppState extends ChangeNotifier {
     return res.message;
   }
 
+  Future<void> _persistCachedJobs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final slim = jobs.take(25).map((j) => j.toJson()).toList();
+      await prefs.setString(_kCachedJobs, jsonEncode(slim));
+    } catch (_) {}
+  }
+
+  void _upsertJobLocal(JobRecord job) {
+    final idx = jobs.indexWhere((j) => j.jobId == job.jobId);
+    if (idx >= 0) {
+      final next = List<JobRecord>.from(jobs);
+      next[idx] = job;
+      jobs = next;
+    } else {
+      jobs = [job, ...jobs];
+    }
+  }
+
   Future<void> refreshJobsAndAnalytics() async {
     if (api.token.isEmpty) return;
     try {
-      jobs = await api.listJobs();
-      analytics = await api.getMyAnalytics();
+      final results = await Future.wait([
+        api.listJobs(),
+        api.getMyAnalytics(),
+      ]);
+      jobs = results[0] as List<JobRecord>;
+      analytics = results[1] as UserAnalytics;
+      unawaited(_persistCachedJobs());
+      // Auto-resume polling if an in-flight job was found after opening the app
+      final inFlight = jobs.where((j) => j.status == 'processing' || j.status == 'queued').toList();
+      if (inFlight.isNotEmpty && activeJob == null) {
+        activeJob = inFlight.first;
+        _startPolling(inFlight.first.jobId);
+      }
       notifyListeners();
     } catch (_) {}
   }
@@ -646,6 +702,7 @@ class NaqaaAppState extends ChangeNotifier {
 
     uploadProgress = 1.0;
     activeJob = job;
+    _upsertJobLocal(job);
     _startPolling(job.jobId);
     notifyListeners();
     return job;
@@ -675,6 +732,7 @@ class NaqaaAppState extends ChangeNotifier {
       silenceGap: silenceGap,
     );
     activeJob = job;
+    _upsertJobLocal(job);
     _startPolling(job.jobId);
     notifyListeners();
     return job;
@@ -682,29 +740,44 @@ class NaqaaAppState extends ChangeNotifier {
 
   void _startPolling(String jobId) {
     _pollTimer?.cancel();
-    _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
+    _pollImmediateTimer?.cancel();
+    _pollInFlight = false;
+
+    Future<void> tick() async {
+      if (_pollInFlight) return;
+      _pollInFlight = true;
       try {
         final updated = await api.getJob(jobId);
         activeJob = updated;
+        _upsertJobLocal(updated);
         notifyListeners();
         if (updated.status == 'completed' ||
             updated.status == 'failed' ||
             updated.status == 'canceled') {
           _pollTimer?.cancel();
-          await refreshJobsAndAnalytics();
+          _pollImmediateTimer?.cancel();
+          unawaited(refreshJobsAndAnalytics());
         }
-      } catch (_) {}
-    });
+      } catch (_) {
+      } finally {
+        _pollInFlight = false;
+      }
+    }
+
+    _pollImmediateTimer = Timer(const Duration(milliseconds: 550), () => unawaited(tick()));
+    _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) => unawaited(tick()));
   }
 
   Future<void> cancelActiveJob() async {
     final j = activeJob;
     if (j == null) return;
     _pollTimer?.cancel();
+    _pollImmediateTimer?.cancel();
     if (j.status == 'queued' || j.status == 'processing') {
       await api.cancelJob(j.jobId);
       activeJob = await api.getJob(j.jobId);
-      await refreshJobsAndAnalytics();
+      if (activeJob != null) _upsertJobLocal(activeJob!);
+      unawaited(refreshJobsAndAnalytics());
     } else {
       activeJob = null;
     }
@@ -713,6 +786,7 @@ class NaqaaAppState extends ChangeNotifier {
 
   void clearActiveJob() {
     _pollTimer?.cancel();
+    _pollImmediateTimer?.cancel();
     activeJob = null;
     notifyListeners();
   }
@@ -798,6 +872,8 @@ class NaqaaAppState extends ChangeNotifier {
     jobs = const [];
     activeJob = null;
     analytics = const UserAnalytics();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_kCachedJobs);
     notifyListeners();
     return msg;
   }
@@ -1232,6 +1308,7 @@ class NaqaaAppState extends ChangeNotifier {
   @override
   void dispose() {
     storeBilling.dispose();
+    _pollImmediateTimer?.cancel();
     _pollTimer?.cancel();
     _sleepTimer?.cancel();
     _playerInstance?.dispose();

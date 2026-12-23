@@ -1643,6 +1643,8 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
                 "fatiha_gaps": [{"g_start": 14000, "g_end": 15000, "gap_dur": 1000, "t_rel": 14500, "features": [0.2] * 9, "chosen": True}],
                 "boundaries": [],
             },
+            engine_used="ml_acoustic",
+            processing_ms=500,
         )
         r_fb = c_dev.post(f"/api/v1/jobs/{jid}/feedback", headers=dev_h, json={"feedback": "good"})
         self.assertEqual(r_fb.status_code, 200, msg=r_fb.text)

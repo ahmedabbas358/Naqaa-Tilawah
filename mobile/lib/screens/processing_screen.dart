@@ -126,7 +126,7 @@ class _ProcessingScreenState extends State<ProcessingScreen> {
                   showPlayhead: false,
                 ),
                 const Spacer(),
-                if (job?.status == 'failed')
+                if (job?.status == 'failed' || job?.status == 'canceled')
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(14),
@@ -135,7 +135,11 @@ class _ProcessingScreenState extends State<ProcessingScreen> {
                       color: NaqaaColors.danger.withValues(alpha: 0.16),
                     ),
                     child: Text(
-                      job!.errorMsg,
+                      job?.status == 'canceled'
+                          ? 'تم إلغاء هذه المعالجة.'
+                          : (job!.errorMsg.isNotEmpty
+                              ? job.errorMsg
+                              : 'تعذرت معالجة هذا الملف؛ يرجى التحقق والمحاولة مجدداً.'),
                       style: const TextStyle(color: Color(0xFFFFB4B0)),
                       textAlign: TextAlign.center,
                     ),
@@ -195,14 +199,20 @@ class _ProcessingScreenState extends State<ProcessingScreen> {
                       ),
                     ),
                     onPressed: () async {
-                      if (job?.status == 'failed' || job?.status == 'completed') {
+                      if (job?.status == 'failed' ||
+                          job?.status == 'canceled' ||
+                          job?.status == 'completed') {
                         widget.state.clearActiveJob();
                       } else {
                         await widget.state.cancelActiveJob();
                       }
                       widget.onCancel();
                     },
-                    child: Text(job?.status == 'failed' ? 'إغلاق والعودة' : 'إلغاء المعالجة'),
+                    child: Text(
+                      (job?.status == 'failed' || job?.status == 'canceled')
+                          ? 'إغلاق والعودة'
+                          : 'إلغاء المعالجة',
+                    ),
                   ),
                 ),
               ],

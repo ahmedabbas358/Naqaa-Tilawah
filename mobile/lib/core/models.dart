@@ -379,6 +379,15 @@ class RakahSegment {
       surahEndSec: (json['surah_end_sec'] as num?)?.toDouble(),
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'rakah': rakah,
+        'surah': surah,
+        'fatiha_start_sec': fatihaStartSec,
+        'fatiha_end_sec': fatihaEndSec,
+        'surah_start_sec': surahStartSec,
+        'surah_end_sec': surahEndSec,
+      };
 }
 
 class OutputAudioFile {
@@ -405,6 +414,14 @@ class OutputAudioFile {
       streamPath: (json['stream_path'] ?? '').toString(),
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'filename': filename,
+        'size_bytes': sizeBytes,
+        'duration_sec': durationSec,
+        'blob_url': blobUrl,
+        'stream_path': streamPath,
+      };
 }
 
 class AnalysisReport {
@@ -455,6 +472,20 @@ class AnalysisReport {
           .toList(),
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'noise_floor_db': noiseFloorDb,
+        'speech_level_db': speechLevelDb,
+        'snr_db': snrDb,
+        'original_sec': originalSec,
+        'kept_sec': keptSec,
+        'removed_sec': removedSec,
+        'removed_pct': removedPct,
+        'ml_version': mlVersion,
+        'engine_used': engineUsed,
+        'notes': notes,
+        'segments': segments.map((s) => s.toJson()).toList(),
+      };
 }
 
 class JobRecord {
@@ -522,6 +553,26 @@ class JobRecord {
       createdAt: (json['created_at'] as num?)?.toDouble() ?? 0,
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'job_id': jobId,
+        'title': title,
+        'mode': mode,
+        'source_type': sourceType,
+        'status': status,
+        'progress': progress,
+        'stage': stage,
+        'stage_msg': stageMsg,
+        'duration_sec': durationSec,
+        'rakahs_detected': rakahsDetected,
+        'surahs': surahs,
+        'purity_score': purityScore,
+        'analysis': analysis.toJson(),
+        'output_files': outputFiles.map((f) => f.toJson()).toList(),
+        'feedback': feedback,
+        'error_msg': errorMsg,
+        'created_at': createdAt,
+      };
 }
 
 class UserAnalytics {

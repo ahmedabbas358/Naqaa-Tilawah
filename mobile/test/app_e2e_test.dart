@@ -226,6 +226,9 @@ void main() {
     );
 
     await state.init(skipRemoteFetch: false);
+    // Non-blocking startup renders Home immediately before remote sync completes
+    expect(state.booting, isFalse);
+    await state.syncRemoteAndSession();
 
     // 1. Stale insecure SharedPreferences server URL was ignored; defaults safely to HTTPS production
     expect(state.api.baseUrl, startsWith('https://'));

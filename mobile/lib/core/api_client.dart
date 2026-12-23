@@ -18,6 +18,7 @@ class NaqaaApiClient {
     'NAQAA_API_BASE',
     defaultValue: 'https://naqaa-tilawah.vercel.app',
   );
+  static const Duration _bootstrapTimeout = Duration(seconds: 10);
   static const Duration _timeout = Duration(seconds: 30);
   static const Duration _uploadTimeout = Duration(seconds: 120);
   static const int _directUploadLimitBytes = 2 * 1024 * 1024; // Safe under Vercel's 4.5MB edge cap
@@ -99,7 +100,7 @@ class NaqaaApiClient {
           Uri.parse('$cleanBase/api/v1/app-config?app_version=$appVersion'),
           headers: _headers(jsonBody: false),
         )
-        .timeout(_timeout);
+        .timeout(_bootstrapTimeout);
     final data = await _handle(res);
     final anns = ((data['announcements'] as List?) ?? const [])
         .whereType<Map<String, dynamic>>()
@@ -225,7 +226,7 @@ class NaqaaApiClient {
           Uri.parse('$cleanBase/api/v1/auth/me'),
           headers: _headers(jsonBody: false),
         )
-        .timeout(_timeout);
+        .timeout(_bootstrapTimeout);
     final data = await _handle(res);
     final q = (data['quota'] as Map<String, dynamic>?) ?? const {};
     return (
