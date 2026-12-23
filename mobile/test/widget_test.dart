@@ -127,7 +127,7 @@ void main() {
 
     await tester.tap(find.text('يوتيوب'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('يُسحب المقطع محلياً عبر yt-dlp'), findsOneWidget);
+    expect(find.textContaining('يُسحب الصوت محلياً من جهازك مباشرةً'), findsOneWidget);
 
     expect(find.text('تلاوة مدمجة'), findsWidgets);
     expect(find.text('تلاوات منفصلة'), findsOneWidget);
@@ -203,7 +203,7 @@ void main() {
       scrollable: find.byType(Scrollable).first,
     );
     await tester.pumpAndSettle();
-    expect(find.text('الخصوصية وحذف البيانات من الخادم'), findsOneWidget);
+    expect(find.text('الخصوصية وحذف السجل السحابي'), findsOneWidget);
 
     await tester.ensureVisible(find.text('حول التطبيق'));
     await tester.pumpAndSettle();
@@ -213,14 +213,22 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
 
-    await tester.ensureVisible(find.text('الوضع الليلي الزمردي'));
+    await tester.scrollUntilVisible(
+      find.text('الوضع الليلي الزمردي'),
+      -180,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.text('الوضع الليلي الزمردي'));
     await tester.pumpAndSettle();
     expect(state.isDark, isFalse);
 
     // Language switch to EN switches navigation bar labels & LTR directionality cleanly
-    await tester.ensureVisible(find.text('EN'));
+    await tester.scrollUntilVisible(
+      find.text('EN'),
+      180,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.text('EN'));
     await tester.pumpAndSettle();
