@@ -107,6 +107,10 @@ class _RootRouterState extends State<_RootRouter> with WidgetsBindingObserver {
             builder: (ctx, _) => ProcessingScreen(
               state: widget.state,
               onCancel: () => Navigator.of(ctx).pop(),
+              onRetry: () {
+                Navigator.of(ctx).pop();
+                _openNewProcess(widget.state.lastProcessDraft?.mode, draft: widget.state.lastProcessDraft);
+              },
               onDone: (completed) {
                 Navigator.of(ctx).pushReplacement(
                   buildCinematicRoute(_buildResultsRoute(completed, heroTag: heroTag)),
@@ -148,6 +152,19 @@ class _RootRouterState extends State<_RootRouter> with WidgetsBindingObserver {
             ),
           );
         },
+        onRecut: () {
+          _openNewProcess(
+            'custom',
+            draft: ProcessDraft(
+              mode: 'custom',
+              title: job.title,
+              quality: widget.state.effectiveSettings.quality,
+              outputFormat: widget.state.effectiveSettings.outputFormat,
+              removeFatiha: widget.state.effectiveSettings.removeFatiha,
+              silenceGap: widget.state.effectiveSettings.silenceGap,
+            ),
+          );
+        },
         onOpenAnalysis: () => Navigator.of(ctx).push(
           buildCinematicRoute(
             AnalysisScreen(state: widget.state, selectedJob: job),
@@ -157,12 +174,13 @@ class _RootRouterState extends State<_RootRouter> with WidgetsBindingObserver {
     );
   }
 
-  void _openNewProcess(String? presetMode) {
+  void _openNewProcess(String? presetMode, {ProcessDraft? draft}) {
     Navigator.of(context).push(
       buildCinematicRoute(
         ProcessScreen(
           state: widget.state,
           initialMode: presetMode,
+          initialDraft: draft,
           onJobStarted: (job) {
             Navigator.of(context).pushReplacement(
               buildCinematicRoute(
@@ -171,6 +189,13 @@ class _RootRouterState extends State<_RootRouter> with WidgetsBindingObserver {
                   builder: (pCtx, _) => ProcessingScreen(
                     state: widget.state,
                     onCancel: () => Navigator.of(pCtx).pop(),
+                    onRetry: () {
+                      Navigator.of(pCtx).pop();
+                      _openNewProcess(
+                        widget.state.lastProcessDraft?.mode,
+                        draft: widget.state.lastProcessDraft,
+                      );
+                    },
                     onDone: (doneJob) {
                       Navigator.of(pCtx).pushReplacement(
                         buildCinematicRoute(_buildResultsRoute(doneJob)),

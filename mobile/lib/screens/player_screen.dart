@@ -331,6 +331,7 @@ class PlayerScreen extends StatelessWidget {
               progress: frac,
               height: 68,
               seed: job.jobId.hashCode ^ activeFile.filename.hashCode,
+              peaks: job.analysis.waveformPeaks,
               darkSurface: true,
               loopStartFraction: loopStartFrac,
               loopEndFraction: loopEndFrac,

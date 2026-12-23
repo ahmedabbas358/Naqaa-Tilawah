@@ -251,6 +251,20 @@ class NaqaaApiClient {
     return UserProfile.fromJson(data['user'] as Map<String, dynamic>);
   }
 
+  Future<void> abortChunkedUpload(String uploadId) async {
+    if (uploadId.isEmpty) return;
+    try {
+      await _client
+          .delete(
+            Uri.parse('$cleanBase/api/v1/jobs/upload/$uploadId'),
+            headers: _headers(jsonBody: false),
+          )
+          .timeout(const Duration(seconds: 8));
+    } catch (_) {
+      // Best-effort cleanup; server hygiene sweep also removes stale uploads.
+    }
+  }
+
   Future<JobRecord> uploadAudio({
     required Uint8List bytes,
     required String filename,
@@ -263,6 +277,8 @@ class NaqaaApiClient {
     String outputFormat = 'mp3',
     String sensitivity = 'normal',
     double silenceGap = 0.8,
+    List<TrimRange> trimRanges = const [],
+    bool customMerged = true,
     void Function(double fraction)? onProgress,
   }) async {
     if (bytes.length > _directUploadLimitBytes) {
@@ -279,13 +295,15 @@ class NaqaaApiClient {
         outputFormat: outputFormat,
         sensitivity: sensitivity,
         silenceGap: silenceGap,
+        trimRanges: trimRanges,
+        customMerged: customMerged,
         onProgress: onProgress,
       );
     }
 
     try {
       final req = http.MultipartRequest('POST', Uri.parse('$cleanBase/api/v1/jobs/upload'));
-      if (token.isNotEmpty) req.headers['Authorization'] = 'Bearer $token';
+      req.headers.addAll(_headers(jsonBody: false));
       req.fields['mode'] = mode;
       req.fields['title'] = title;
       req.fields['source_type'] = sourceType;
@@ -295,6 +313,10 @@ class NaqaaApiClient {
       req.fields['output_format'] = outputFormat;
       req.fields['sensitivity'] = sensitivity;
       req.fields['silence_gap'] = silenceGap.toStringAsFixed(2);
+      req.fields['custom_merged'] = customMerged.toString();
+      if (trimRanges.isNotEmpty) {
+        req.fields['trim_ranges'] = jsonEncode(trimRanges.map((r) => r.toJson()).toList());
+      }
       req.files.add(http.MultipartFile.fromBytes('file', bytes, filename: filename));
       final streamed = await _client.send(req).timeout(_uploadTimeout);
       final res = await http.Response.fromStream(streamed).timeout(_uploadTimeout);
@@ -312,6 +334,8 @@ class NaqaaApiClient {
           outputFormat: outputFormat,
           sensitivity: sensitivity,
           silenceGap: silenceGap,
+          trimRanges: trimRanges,
+          customMerged: customMerged,
           onProgress: onProgress,
         );
       }
@@ -336,12 +360,16 @@ class NaqaaApiClient {
     String outputFormat = 'mp3',
     String sensitivity = 'normal',
     double silenceGap = 0.8,
+    List<TrimRange> trimRanges = const [],
+    bool customMerged = true,
     void Function(double fraction)? onProgress,
     void Function(int doneChunks, int totalChunks, double fraction)? onChunkProgress,
     bool Function()? isCancelled,
   }) async {
     const int chunkSize = _directUploadLimitBytes;
     final totalChunks = ((totalBytes + chunkSize - 1) ~/ chunkSize).clamp(1, 500);
+    String uploadId = '';
+    bool completed = false;
 
     try {
       if (isCancelled?.call() == true) {
@@ -364,11 +392,14 @@ class NaqaaApiClient {
               'output_format': outputFormat,
               'sensitivity': sensitivity,
               'silence_gap': silenceGap,
+              'custom_merged': customMerged,
+              if (trimRanges.isNotEmpty)
+                'trim_ranges': trimRanges.map((r) => r.toJson()).toList(),
             }),
           )
           .timeout(_timeout);
       final initData = await _handle(initRes);
-      final uploadId = initData['upload_id'].toString();
+      uploadId = initData['upload_id'].toString();
       final serverHint = (initData['chunk_size'] as num?)?.toInt() ?? chunkSize;
       final effectiveChunkSize =
           serverHint >= chunkSize ? serverHint : chunkSize;
@@ -387,7 +418,7 @@ class NaqaaApiClient {
               'POST',
               Uri.parse('$cleanBase/api/v1/jobs/upload/$uploadId/chunk?index=$chunkIndex'),
             );
-            if (token.isNotEmpty) req.headers['Authorization'] = 'Bearer $token';
+            req.headers.addAll(_headers(jsonBody: false));
             req.files.add(http.MultipartFile.fromBytes('file', slice, filename: 'part_$chunkIndex.bin'));
             final streamed = await _client.send(req).timeout(_uploadTimeout);
             final resp = await http.Response.fromStream(streamed).timeout(_uploadTimeout);
@@ -439,9 +470,13 @@ class NaqaaApiClient {
           )
           .timeout(_uploadTimeout);
       final compData = await _handle(compRes);
+      completed = true;
       onProgress?.call(1.0);
       return JobRecord.fromJson(compData['job'] as Map<String, dynamic>);
     } catch (e) {
+      if (uploadId.isNotEmpty && !completed) {
+        unawaited(abortChunkedUpload(uploadId));
+      }
       throw _wrapTransportError(e);
     }
   }
@@ -455,6 +490,8 @@ class NaqaaApiClient {
     String outputFormat = 'mp3',
     String sensitivity = 'normal',
     double silenceGap = 0.8,
+    List<TrimRange> trimRanges = const [],
+    bool customMerged = true,
   }) async {
     try {
       final res = await _client
@@ -470,6 +507,9 @@ class NaqaaApiClient {
               'output_format': outputFormat,
               'sensitivity': sensitivity,
               'silence_gap': silenceGap,
+              'custom_merged': customMerged,
+              if (trimRanges.isNotEmpty)
+                'trim_ranges': trimRanges.map((r) => r.toJson()).toList(),
             }),
           )
           .timeout(_timeout);

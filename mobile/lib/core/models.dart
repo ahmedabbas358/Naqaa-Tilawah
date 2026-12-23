@@ -424,6 +424,55 @@ class OutputAudioFile {
       };
 }
 
+class TrimRange {
+  final double startSec;
+  final double endSec;
+
+  const TrimRange({required this.startSec, required this.endSec});
+
+  double get durationSec => (endSec - startSec) > 0 ? (endSec - startSec) : 0;
+
+  Map<String, dynamic> toJson() => {
+        'start_sec': double.parse(startSec.toStringAsFixed(3)),
+        'end_sec': double.parse(endSec.toStringAsFixed(3)),
+      };
+
+  factory TrimRange.fromJson(Map<String, dynamic> json) {
+    return TrimRange(
+      startSec: (json['start_sec'] as num?)?.toDouble() ?? 0,
+      endSec: (json['end_sec'] as num?)?.toDouble() ?? 0,
+    );
+  }
+}
+
+class ProcessDraft {
+  final String mode;
+  final String title;
+  final bool removeFatiha;
+  final String quality;
+  final String outputFormat;
+  final String sensitivity;
+  final double silenceGap;
+  final List<TrimRange> trimRanges;
+  final bool customMerged;
+  final int sourceTab;
+  final String sourceUrl;
+
+  const ProcessDraft({
+    this.mode = 'merged',
+    this.title = '',
+    this.removeFatiha = true,
+    this.quality = 'medium',
+    this.outputFormat = 'mp3',
+    this.sensitivity = 'normal',
+    this.silenceGap = 0.8,
+    this.trimRanges = const [],
+    this.customMerged = true,
+    this.sourceTab = 0,
+    this.sourceUrl = '',
+  });
+}
+
 class AnalysisReport {
   final double noiseFloorDb;
   final double speechLevelDb;
@@ -436,6 +485,7 @@ class AnalysisReport {
   final String engineUsed;
   final List<String> notes;
   final List<RakahSegment> segments;
+  final List<int> waveformPeaks;
 
   const AnalysisReport({
     this.noiseFloorDb = -45.0,
@@ -449,12 +499,14 @@ class AnalysisReport {
     this.engineUsed = 'ml_acoustic',
     this.notes = const [],
     this.segments = const [],
+    this.waveformPeaks = const [],
   });
 
   factory AnalysisReport.fromJson(Map<String, dynamic>? json) {
     final m = json ?? const {};
     final rawNotes = (m['notes'] as List?) ?? const [];
     final rawSegs = (m['segments'] as List?) ?? const [];
+    final rawPeaks = (m['waveform_peaks'] as List?) ?? const [];
     return AnalysisReport(
       noiseFloorDb: (m['noise_floor_db'] as num?)?.toDouble() ?? -45.0,
       speechLevelDb: (m['speech_level_db'] as num?)?.toDouble() ?? -15.0,
@@ -469,6 +521,10 @@ class AnalysisReport {
       segments: rawSegs
           .whereType<Map<String, dynamic>>()
           .map(RakahSegment.fromJson)
+          .toList(),
+      waveformPeaks: rawPeaks
+          .whereType<num>()
+          .map((e) => e.toInt().clamp(0, 100))
           .toList(),
     );
   }
@@ -485,6 +541,7 @@ class AnalysisReport {
         'engine_used': engineUsed,
         'notes': notes,
         'segments': segments.map((s) => s.toJson()).toList(),
+        'waveform_peaks': waveformPeaks,
       };
 }
 

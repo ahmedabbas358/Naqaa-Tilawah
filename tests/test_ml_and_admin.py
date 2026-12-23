@@ -173,6 +173,17 @@ class TestMLEngineAndTraining(unittest.TestCase):
         for r in results:
             self.assertTrue(r["ok"], f"Benchmark failed: {r}")
 
+    def test_reset_to_bootstrap_clear_experiences(self):
+        db.add_ml_experiences([
+            ("transition", 1, [1.0, 1.5, 1.5, -0.3, 0.0, 0.2, 0.8, 0.5, 0.0, 0.0, 1.0], "user_feedback", 2.0, "rst_j1"),
+        ])
+        self.assertGreater(db.count_ml_experiences(), 0)
+        ml_engine.reset_to_bootstrap(clear_experiences=False)
+        self.assertGreater(db.count_ml_experiences(), 0)
+        ml_engine.reset_to_bootstrap(clear_experiences=True)
+        self.assertEqual(db.count_ml_experiences(), 0)
+        self.assertEqual(ml_engine.version, 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

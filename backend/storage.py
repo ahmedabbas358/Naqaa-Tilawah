@@ -260,6 +260,101 @@ def delete_blob_urls(urls: list):
             pass
 
 
+def list_blob_objects(prefix: str = "naqaa-tmp/", limit: int = 200) -> list:
+    """
+    List stored cloud objects under `prefix` from Vercel Blob or S3-compatible storage.
+    Returns list of dicts: [{"url": str, "pathname": str, "uploaded_at": float}].
+    Safe no-op returning [] when cloud storage is unconfigured or unreachable.
+    """
+    clean_prefix = (prefix or "").lstrip("/")
+    results = []
+
+    blob_token = os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()
+    if blob_token:
+        try:
+            resp = requests.get(
+                "https://blob.vercel-storage.com",
+                params={"prefix": clean_prefix, "limit": str(max(1, min(1000, int(limit))))},
+                headers={
+                    "Authorization": f"Bearer {blob_token}",
+                    "x-api-version": "7",
+                },
+                timeout=20,
+            )
+            if resp.ok:
+                for b in (resp.json().get("blobs") or []):
+                    url = str(b.get("url") or "")
+                    if not url:
+                        continue
+                    uploaded_raw = str(b.get("uploadedAt") or "").strip()
+                    ts = 0.0
+                    if uploaded_raw:
+                        try:
+                            iso = uploaded_raw.replace("Z", "+00:00")
+                            ts = datetime.datetime.fromisoformat(iso).timestamp()
+                        except Exception:
+                            ts = 0.0
+                    results.append({
+                        "url": url,
+                        "pathname": str(b.get("pathname") or ""),
+                        "uploaded_at": ts,
+                    })
+        except Exception as e:
+            logger.debug(f"Vercel Blob list error ({clean_prefix}): {e}")
+
+    s3 = _s3_config()
+    if s3 and not blob_token:
+        try:
+            import xml.etree.ElementTree as ET
+
+            q_prefix = quote(clean_prefix, safe="-_.~/")
+            list_url = f"{s3['endpoint']}/{s3['bucket']}?list-type=2&max-keys={max(1, min(1000, int(limit)))}&prefix={q_prefix}"
+            headers = _sign_s3_v4_headers("GET", list_url, s3, b"")
+            resp = requests.get(list_url, headers=headers, timeout=20)
+            if resp.ok and resp.content:
+                root = ET.fromstring(resp.content)
+                for node in root.findall(".//{*}Contents"):
+                    key_el = node.find("{*}Key")
+                    mod_el = node.find("{*}LastModified")
+                    key = (key_el.text or "").strip() if key_el is not None else ""
+                    if not key:
+                        continue
+                    ts = 0.0
+                    if mod_el is not None and mod_el.text:
+                        try:
+                            ts = datetime.datetime.fromisoformat(mod_el.text.strip().replace("Z", "+00:00")).timestamp()
+                        except Exception:
+                            ts = 0.0
+                    results.append({
+                        "url": f"{s3['public_base']}/{key}",
+                        "pathname": key,
+                        "uploaded_at": ts,
+                    })
+        except Exception as e:
+            logger.debug(f"S3 list error ({clean_prefix}): {e}")
+
+    return results
+
+
+def delete_orphaned_prefix_blobs(prefix: str = "naqaa-tmp/", max_age_sec: int = 7200, limit: int = 200) -> int:
+    """Sweep stale cloud objects left behind by aborted/crashed chunked uploads."""
+    import time as _time
+
+    objs = list_blob_objects(prefix=prefix, limit=limit)
+    if not objs:
+        return 0
+    cutoff = _time.time() - max(0, int(max_age_sec))
+    stale_urls = [
+        o["url"]
+        for o in objs
+        if o.get("url") and (o.get("uploaded_at", 0.0) <= 0.0 or o["uploaded_at"] < cutoff)
+    ]
+    if not stale_urls:
+        return 0
+    delete_blob_urls(stale_urls)
+    return len(stale_urls)
+
+
 def upload_job_file(job_id: str, local_path: str, filename: str) -> dict:
     """
     Persist a processed audio file to Cloud Storage (Vercel Blob / S3/R2 when configured)

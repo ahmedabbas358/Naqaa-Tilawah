@@ -79,7 +79,16 @@ from emailer import get_email_delivery_status, send_verification_email, validate
 from errors import sanitize_public_error
 from ml_benchmark import run_ml_benchmark
 from ml_engine import ml_engine
-from storage import delete_blob_urls, delete_job_files, get_storage_status, is_trusted_storage_url, resolve_local_job_file, upload_bytes_blob
+from storage import (
+    delete_blob_urls,
+    delete_job_files,
+    delete_orphaned_prefix_blobs,
+    get_storage_status,
+    is_trusted_storage_url,
+    list_blob_objects,
+    resolve_local_job_file,
+    upload_bytes_blob,
+)
 from store import DEFAULT_REMOTE_CONFIG, app_store
 from worker import count_local_tmp_debris, record_app_feedback, restore_ml_from_store, run_audio_job, sweep_local_tmp_debris, sync_ml_to_store
 
@@ -187,7 +196,10 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-    response.headers.setdefault("Cross-Origin-Resource-Policy", "same-site")
+    if request.url.path.startswith("/api/v1/files/"):
+        response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+    else:
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "same-site")
     if (request.headers.get("x-forwarded-proto") or request.url.scheme) == "https":
         response.headers.setdefault(
             "Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload"
@@ -495,10 +507,24 @@ def run_ephemeral_hygiene_sweep(*, deep: bool = False, retrain_first: bool = Fal
     if retrained or pruned_ml > 0:
         sync_ml_to_store()
 
-    orphan_chunks = app_store.purge_abandoned_upload_chunks(max_age_sec=(300 if deep else 7200))
+    abandoned_uploads = app_store.pop_abandoned_upload_chunks(max_age_sec=(300 if deep else 7200))
+    abandoned_blob_urls = []
+    for item in abandoned_uploads:
+        abandoned_blob_urls.extend(item.get("blob_urls") or [])
+        uid = os.path.basename(str(item.get("upload_id") or "").strip())
+        if uid:
+            shutil.rmtree(os.path.join(DOWNLOADS_DIR, "chunks", uid), ignore_errors=True)
+    if abandoned_blob_urls:
+        delete_blob_urls(abandoned_blob_urls)
+    orphan_chunks = len(abandoned_uploads)
+    purged_cloud_tmp_blobs = delete_orphaned_prefix_blobs(
+        prefix="naqaa-tmp/",
+        max_age_sec=(300 if deep else 7200),
+    )
+
     expired_auth = app_store.purge_expired_verifs_and_rate_limits(max_age_sec=(3600 if deep else 86400))
 
-    hist_days = int(cfg.get("job_history_max_days", 7) or 7)
+    hist_days = int(cfg.get("job_history_max_days", 14) or 14)
     old_jobs = app_store.list_prunable_old_jobs(
         history_max_days=hist_days,
         failed_max_hours=(1 if deep else 48),
@@ -513,13 +539,18 @@ def run_ephemeral_hygiene_sweep(*, deep: bool = False, retrain_first: bool = Fal
         except Exception:
             pass
 
-    tmp_cleaned = sweep_local_tmp_debris(max_age_sec=(60 if deep else 1800))
+    active_out_ids = app_store.list_all_job_ids_with_outputs()
+    tmp_cleaned = sweep_local_tmp_debris(
+        max_age_sec=(60 if deep else 1800),
+        active_output_job_ids=active_out_ids,
+    )
     return {
         "retrained": retrained,
         "purged_cloud_files": purged_files,
         "cleared_feature_snapshots": cleared_features,
         "pruned_ml_experiences": pruned_ml,
         "purged_orphan_chunks": orphan_chunks,
+        "purged_cloud_tmp_blobs": purged_cloud_tmp_blobs + len(abandoned_blob_urls),
         "purged_expired_auth_rows": expired_auth,
         "pruned_old_jobs": pruned_jobs,
         "purged_tmp_artifacts": tmp_cleaned,
@@ -721,6 +752,10 @@ class UrlJobIn(BaseModel):
     sensitivity: Optional[str] = None
     silence_gap: Optional[float] = None
     output_format: Optional[str] = None
+    trim_ranges: Optional[list] = None
+    trim_start_sec: Optional[float] = None
+    trim_end_sec: Optional[float] = None
+    custom_merged: bool = True
 
 
 class UploadInitIn(BaseModel):
@@ -736,6 +771,10 @@ class UploadInitIn(BaseModel):
     sensitivity: Optional[str] = None
     silence_gap: Optional[float] = None
     output_format: Optional[str] = None
+    trim_ranges: Optional[list] = None
+    trim_start_sec: Optional[float] = None
+    trim_end_sec: Optional[float] = None
+    custom_merged: bool = True
 
 
 class PlatformConfigPatchIn(BaseModel):
@@ -1819,6 +1858,78 @@ def _is_trusted_blob_url(raw_url: str) -> bool:
     return is_trusted_storage_url(raw_url)
 
 
+_ALLOWED_JOB_MODES = {"merged", "separate", "rakahs", "clean", "custom"}
+
+
+def _parse_job_mode(raw_mode: str) -> str:
+    m = (raw_mode or "merged").strip().lower()
+    if m not in _ALLOWED_JOB_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail="وضع المعالجة غير مدعوم؛ الأوضاع المتاحة: merged, separate, rakahs, clean, custom.",
+        )
+    return m
+
+
+def _parse_trim_ranges(
+    raw_ranges,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+) -> list:
+    items = []
+    if isinstance(raw_ranges, str) and raw_ranges.strip():
+        try:
+            decoded = json.loads(raw_ranges)
+            if isinstance(decoded, list):
+                items = decoded
+            else:
+                raise ValueError("must be list")
+        except Exception:
+            raise HTTPException(status_code=400, detail="صيغة نطاقات القص trim_ranges غير صالحة (يجب أن تكون مصفوفة JSON).")
+    elif isinstance(raw_ranges, list):
+        items = raw_ranges
+
+    if not items and (start_sec is not None or end_sec is not None):
+        if start_sec is None or end_sec is None:
+            raise HTTPException(status_code=400, detail="يجب تحديد وقت البداية والنهاية معاً للقص المخصص.")
+        items = [{"start_sec": float(start_sec), "end_sec": float(end_sec)}]
+
+    cleaned = []
+    for entry in items[:40]:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            if entry.get("start_ms") is not None and entry.get("end_ms") is not None:
+                s_val = float(entry["start_ms"]) / 1000.0
+                e_val = float(entry["end_ms"]) / 1000.0
+            else:
+                s_val = float(entry.get("start_sec", entry.get("start")))
+                e_val = float(entry.get("end_sec", entry.get("end")))
+        except (TypeError, ValueError):
+            continue
+        if s_val < 0 or e_val <= s_val or (e_val - s_val) < 0.3:
+            continue
+        cleaned.append({"start_sec": round(s_val, 3), "end_sec": round(e_val, 3)})
+    return cleaned
+
+
+def _fetch_trusted_blob_bytes(blob_url: str, max_redirects: int = 2) -> requests.Response:
+    """Download mirrored chunk from Vercel Blob / S3, validating host on every redirect hop."""
+    cur_url = str(blob_url)
+    for _ in range(max_redirects + 1):
+        if not _is_trusted_blob_url(cur_url):
+            raise HTTPException(status_code=400, detail="مصدر الجزء السحابي غير موثوق.")
+        resp = requests.get(cur_url, timeout=60, allow_redirects=False)
+        if resp.status_code in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("location") or ""
+            if not loc:
+                raise HTTPException(status_code=400, detail="تعذر متابعة تحويل التخزين السحابي.")
+            cur_url = loc
+            continue
+        return resp
+    raise HTTPException(status_code=400, detail="تجاوز التخزين السحابي حد التحويلات المسموح.")
+
+
 @app.post("/api/v1/jobs/upload")
 async def create_upload_job(
     background_tasks: BackgroundTasks,
@@ -1832,8 +1943,18 @@ async def create_upload_job(
     sensitivity: str = Form("normal"),
     silence_gap: Optional[float] = Form(default=None),
     output_format: Optional[str] = Form(default=None),
+    trim_ranges: Optional[str] = Form(default=None),
+    trim_start_sec: Optional[float] = Form(default=None),
+    trim_end_sec: Optional[float] = Form(default=None),
+    custom_merged: Optional[str] = Form(default="true"),
     user: dict = Depends(get_active_user),
 ):
+    eff_mode = _parse_job_mode(mode)
+    parsed_ranges = _parse_trim_ranges(trim_ranges, trim_start_sec, trim_end_sec)
+    if eff_mode == "custom" and not parsed_ranges:
+        raise HTTPException(status_code=400, detail="يرجى تحديد نطاق قص واحد على الأقل (البداية أقل من النهاية).")
+    eff_custom_merged = str(custom_merged if custom_merged is not None else "true").lower() in ("true", "1", "yes")
+
     clean_src = source_type if source_type in ("file", "youtube_local", "url_local") else "file"
     req_fmt = (output_format or user["settings"].get("output_format") or "mp3").strip().lower()
     _enforce_job_gates(
@@ -1889,12 +2010,23 @@ async def create_upload_job(
         job_id,
         user["user_id"],
         clean_title,
-        mode,
+        eff_mode,
         source_type=clean_src,
         source_url=(source_url or "")[:400],
     )
     background_tasks.add_task(
-        run_audio_job, job_id, input_path, clean_title, mode, "file", "", eff_settings, eff_sens
+        run_audio_job,
+        job_id,
+        input_path,
+        clean_title,
+        eff_mode,
+        "file",
+        "",
+        eff_settings,
+        eff_sens,
+        True,
+        parsed_ranges,
+        eff_custom_merged,
     )
     return {"job": job}
 
@@ -1902,6 +2034,11 @@ async def create_upload_job(
 @app.post("/api/v1/jobs/upload/init")
 def init_chunked_upload(body: UploadInitIn, user: dict = Depends(get_active_user)):
     """Initialize a chunked upload so large audio files bypass Vercel's 4.5MB per-request limit."""
+    eff_mode = _parse_job_mode(body.mode)
+    parsed_ranges = _parse_trim_ranges(body.trim_ranges, body.trim_start_sec, body.trim_end_sec)
+    if eff_mode == "custom" and not parsed_ranges:
+        raise HTTPException(status_code=400, detail="يرجى تحديد نطاق قص واحد على الأقل (البداية أقل من النهاية).")
+
     clean_src = body.source_type if body.source_type in ("file", "youtube_local", "url_local") else "file"
     req_fmt = (body.output_format or user["settings"].get("output_format") or "mp3").strip().lower()
     _enforce_job_gates(
@@ -1938,12 +2075,14 @@ def init_chunked_upload(body: UploadInitIn, user: dict = Depends(get_active_user
         "filename": raw_name,
         "total_bytes": int(body.total_bytes),
         "total_chunks": int(body.total_chunks),
-        "mode": body.mode,
+        "mode": eff_mode,
         "title": (body.title or os.path.splitext(raw_name)[0]).strip()[:80] or "تلاوة صلاة",
         "source_type": clean_src,
         "source_url": (body.source_url or "")[:400],
         "settings": eff_settings,
         "sensitivity": eff_sens,
+        "trim_ranges": parsed_ranges,
+        "custom_merged": bool(body.custom_merged),
         "blob_urls": {},
         "created_at": time.time(),
     }
@@ -1987,6 +2126,26 @@ async def upload_chunk_part(
     return {"ok": True, "index": index, "received_bytes": len(data)}
 
 
+@app.delete("/api/v1/jobs/upload/{upload_id}")
+def abort_chunked_upload(
+    upload_id: str,
+    user: dict = Depends(get_active_user),
+):
+    """Immediately delete local chunks, mirrored Vercel Blob/S3 parts, and KV state when an upload is canceled."""
+    safe_uid = os.path.basename(upload_id)
+    meta = app_store.get_system_kv(f"upload:{safe_uid}")
+    if not meta:
+        return {"ok": True, "deleted_blobs": 0}
+    if meta.get("user_id") != user["user_id"] and user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="غير مصرح بإلغاء جلسة الرفع هذه.")
+    blob_urls = list((meta.get("blob_urls") or {}).values()) if isinstance(meta.get("blob_urls"), dict) else []
+    shutil.rmtree(os.path.join(DOWNLOADS_DIR, "chunks", safe_uid), ignore_errors=True)
+    if blob_urls:
+        delete_blob_urls(blob_urls)
+    app_store.delete_system_kv(f"upload:{safe_uid}")
+    return {"ok": True, "deleted_blobs": len(blob_urls)}
+
+
 @app.post("/api/v1/jobs/upload/{upload_id}/complete")
 def complete_chunked_upload(
     upload_id: str,
@@ -2001,11 +2160,13 @@ def complete_chunked_upload(
         raise HTTPException(status_code=409, detail="تم إتمام جلسة الرفع هذه مسبقاً.")
 
     clean_src = meta.get("source_type") if meta.get("source_type") in ("file", "youtube_local", "url_local") else "file"
+    eff_settings = meta.get("settings") or dict(user["settings"])
     _enforce_job_gates(
         user,
         is_youtube=(clean_src in ("youtube_local", "url_local")),
         commit_rate=True,
-        requested_quality=(meta.get("settings") or {}).get("quality"),
+        requested_quality=eff_settings.get("quality"),
+        requested_output_format=eff_settings.get("output_format"),
     )
     meta["completed"] = True
     app_store.set_system_kv(f"upload:{safe_uid}", meta)
@@ -2035,10 +2196,7 @@ def complete_chunked_upload(
                     with open(part_path, "rb") as pf:
                         shutil.copyfileobj(pf, out_fh)
                 elif str(idx) in blob_urls:
-                    target_blob = str(blob_urls[str(idx)])
-                    if not _is_trusted_blob_url(target_blob):
-                        raise HTTPException(status_code=400, detail="مصدر الجزء السحابي غير موثوق.")
-                    resp = requests.get(target_blob, timeout=60, allow_redirects=False)
+                    resp = _fetch_trusted_blob_bytes(str(blob_urls[str(idx)]))
                     if not resp.ok:
                         raise HTTPException(status_code=400, detail=f"تعذر استعادة الجزء {idx + 1} من السحابة.")
                     assembled_bytes += len(resp.content)
@@ -2061,11 +2219,12 @@ def complete_chunked_upload(
         app_store.delete_system_kv(f"upload:{safe_uid}")
 
     clean_title = meta.get("title") or "تلاوة صلاة"
+    eff_mode = _parse_job_mode(meta.get("mode", "merged"))
     job = app_store.create_job(
         job_id,
         user["user_id"],
         clean_title,
-        meta.get("mode", "merged"),
+        eff_mode,
         source_type=clean_src,
         source_url=meta.get("source_url", ""),
     )
@@ -2074,11 +2233,14 @@ def complete_chunked_upload(
         job_id,
         input_path,
         clean_title,
-        meta.get("mode", "merged"),
+        eff_mode,
         "file",
         "",
-        meta.get("settings") or dict(user["settings"]),
+        eff_settings,
         meta.get("sensitivity", "normal"),
+        True,
+        meta.get("trim_ranges") or [],
+        bool(meta.get("custom_merged", True)),
     )
     return {"job": job}
 
@@ -2089,6 +2251,11 @@ def create_url_job(
     background_tasks: BackgroundTasks,
     user: dict = Depends(get_active_user),
 ):
+    eff_mode = _parse_job_mode(body.mode)
+    parsed_ranges = _parse_trim_ranges(body.trim_ranges, body.trim_start_sec, body.trim_end_sec)
+    if eff_mode == "custom" and not parsed_ranges:
+        raise HTTPException(status_code=400, detail="يرجى تحديد نطاق قص واحد على الأقل (البداية أقل من النهاية).")
+
     req_fmt = (body.output_format or user["settings"].get("output_format") or "mp3").strip().lower()
     _enforce_job_gates(
         user,
@@ -2113,9 +2280,20 @@ def create_url_job(
         eff_settings["output_format"] = body.output_format.strip().lower()
     eff_sens = body.sensitivity if body.sensitivity in ("normal", "missed_fatiha", "clipped_surah", "kept_takbeer") else "normal"
 
-    job = app_store.create_job(job_id, user["user_id"], clean_title, body.mode, source_type="url", source_url=url)
+    job = app_store.create_job(job_id, user["user_id"], clean_title, eff_mode, source_type="url", source_url=url)
     background_tasks.add_task(
-        run_audio_job, job_id, "", clean_title, body.mode, "url", url, eff_settings, eff_sens
+        run_audio_job,
+        job_id,
+        "",
+        clean_title,
+        eff_mode,
+        "url",
+        url,
+        eff_settings,
+        eff_sens,
+        True,
+        parsed_ranges,
+        bool(body.custom_merged),
     )
     return {"job": job}
 
@@ -2855,10 +3033,12 @@ def admin_list_jobs(status: str = "all", limit: int = 50, _admin: dict = Depends
 
 @app.get("/api/v1/admin/storage/status")
 def admin_get_storage_status(_admin: dict = Depends(require_admin)):
-    """Inspect real-time DB debris, ML buffer size, local temp artifacts, and cloud storage posture."""
+    """Inspect real-time DB debris, ML buffer size, local temp/orphan artifacts, and cloud tmp leftovers."""
     debris = app_store.get_storage_debris_metrics()
+    active_out_ids = app_store.list_all_job_ids_with_outputs()
     debris["ml_experience_rows"] = core_db.count_ml_experiences()
-    debris["tmp_artifacts_count"] = count_local_tmp_debris()
+    debris["tmp_artifacts_count"] = count_local_tmp_debris(active_output_job_ids=active_out_ids)
+    debris["cloud_tmp_blobs_count"] = len(list_blob_objects(prefix="naqaa-tmp/", limit=200))
     cfg = app_store.get_all_config()
     return {
         "storage": get_storage_status(),
@@ -2867,7 +3047,7 @@ def admin_get_storage_status(_admin: dict = Depends(require_admin)):
             "ephemeral_mode": bool(cfg.get("ephemeral_mode", True)),
             "free_retention_days": int(cfg.get("free_retention_days", 1) or 0),
             "ml_experience_max_rows": int(cfg.get("ml_experience_max_rows", 150) or 150),
-            "job_history_max_days": int(cfg.get("job_history_max_days", 7) or 7),
+            "job_history_max_days": int(cfg.get("job_history_max_days", 14) or 14),
         },
     }
 
@@ -2884,8 +3064,10 @@ def admin_purge_expired_storage(
         retrain_first=bool(opts.get("retrain_first", True)),
     )
     debris = app_store.get_storage_debris_metrics()
+    active_out_ids = app_store.list_all_job_ids_with_outputs()
     debris["ml_experience_rows"] = core_db.count_ml_experiences()
-    debris["tmp_artifacts_count"] = count_local_tmp_debris()
+    debris["tmp_artifacts_count"] = count_local_tmp_debris(active_output_job_ids=active_out_ids)
+    debris["cloud_tmp_blobs_count"] = len(list_blob_objects(prefix="naqaa-tmp/", limit=200))
     return {
         "ok": True,
         "purged_jobs": report["purged_cloud_files"] + report["pruned_old_jobs"],
@@ -3085,10 +3267,11 @@ def admin_ml_benchmark(_admin: dict = Depends(require_admin)):
 
 
 @app.post("/api/v1/admin/ml/reset")
-def admin_ml_reset(_admin: dict = Depends(require_admin)):
-    report = ml_engine.reset_to_bootstrap()
+def admin_ml_reset(body: Optional[dict] = None, _admin: dict = Depends(require_admin)):
+    clear_exp = bool((body or {}).get("clear_experiences", False))
+    report = ml_engine.reset_to_bootstrap(clear_experiences=clear_exp)
     sync_ml_to_store()
-    return {"report": report, "ml": ml_engine.get_summary()}
+    return {"report": report, "cleared_experiences": clear_exp, "ml": ml_engine.get_summary()}
 
 
 def _clean_semver(tag: str) -> str:
@@ -3227,7 +3410,10 @@ def _load_platform_hosting_cfg() -> dict:
 def _masked_platform_response(cfg: dict) -> dict:
     st_info = get_storage_status()
     detected = _detect_hosting_platform()
-    ephemeral_warn = (detected in ("vercel", "render") and not app_store.is_postgres)
+    has_obj_storage = bool(st_info["vercel_blob_configured"] or st_info["s3_configured"])
+    db_ephemeral_warn = (detected in ("vercel", "render") and not app_store.is_postgres)
+    storage_ephemeral_warn = (detected in ("vercel", "render") and not has_obj_storage)
+    ephemeral_warn = db_ephemeral_warn or storage_ephemeral_warn
     env_readiness = [
         {
             "key": "STORAGE_DATABASE",
@@ -3238,7 +3424,7 @@ def _masked_platform_response(cfg: dict) -> dict:
         {
             "key": "OBJECT_STORAGE",
             "label": "التخزين السحابي للصوتيات (Vercel Blob / S3 R2)",
-            "configured": bool(st_info["vercel_blob_configured"] or st_info["s3_configured"]),
+            "configured": has_obj_storage,
             "required": True,
         },
         {
@@ -3323,6 +3509,8 @@ def _masked_platform_response(cfg: dict) -> dict:
             "vercel_env": os.getenv("VERCEL_ENV") or ("production" if detected == "vercel" else "local"),
             "region": os.getenv("VERCEL_REGION") or "default",
             "ephemeral_warning": ephemeral_warn,
+            "db_ephemeral_warning": db_ephemeral_warn,
+            "storage_ephemeral_warning": storage_ephemeral_warn,
             "env_readiness": env_readiness,
             "supported_output_formats": list(OUTPUT_FORMAT_PRESETS.keys()),
         },

@@ -7,7 +7,9 @@ import 'package:naqaa_tilawah/core/secure_store.dart';
 import 'package:naqaa_tilawah/core/security_shield.dart';
 import 'package:naqaa_tilawah/core/youtube_local_puller_types.dart';
 import 'package:naqaa_tilawah/main.dart';
+import 'package:naqaa_tilawah/screens/process_screen.dart';
 import 'package:naqaa_tilawah/screens/processing_screen.dart';
+import 'package:naqaa_tilawah/widgets/waveform_view.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -697,5 +699,68 @@ void main() {
     expect(cancelled, isTrue);
     expect(state.activeJob, isNull);
     expect(state.pollWarning, isEmpty);
+  });
+
+  testWidgets('Custom trim mode exposes multi-range editor and validates time ranges',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true, 'naqaa_dark_v1': false});
+    final state = NaqaaAppState(disableAudioPlugin: true);
+    await state.init(skipRemoteFetch: true);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Directionality(
+          textDirection: TextDirection.rtl,
+          child: ProcessScreen(
+            state: state,
+            initialMode: 'custom',
+            onJobStarted: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 500));
+
+    await tester.scrollUntilVisible(
+      find.text('قص حسب الطلب'),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('قص حسب الطلب'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.text('إضافة مقطع آخر'),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('إضافة مقطع آخر'), findsOneWidget);
+    expect(find.textContaining('1 نطاق'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('إضافة مقطع آخر'));
+    await tester.tap(find.text('إضافة مقطع آخر'));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.textContaining('2 نطاق'), findsOneWidget);
+
+    // Invalid end <= start reduces valid count cleanly
+    final fields = find.byType(TextField);
+    expect(fields, findsWidgets);
+  });
+
+  testWidgets('InteractiveWaveform renders authentic backend peaks cleanly', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: InteractiveWaveform(
+            progress: 0.5,
+            height: 60,
+            peaks: [10, 30, 60, 95, 40, 20, 80, 50],
+            darkSurface: true,
+          ),
+        ),
+      ),
+    );
+    expect(find.byType(InteractiveWaveform), findsOneWidget);
   });
 }

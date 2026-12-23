@@ -114,6 +114,8 @@ class NaqaaAppState extends ChangeNotifier {
   DateTime? _lastTickAt;
 
   JobRecord? activeJob;
+  ProcessDraft? lastProcessDraft;
+  DateTime? _lastPosNotifyAt;
   JobRecord? currentPlayingJob;
   OutputAudioFile? currentPlayingFile;
   List<({JobRecord job, OutputAudioFile file})> playQueue = const [];
@@ -177,10 +179,12 @@ class NaqaaAppState extends ChangeNotifier {
       }
       final a = loopStart;
       final b = loopEnd;
+      bool abTriggered = false;
       if (a != null && b != null && b > a && pos >= b) {
         if (_lastAbSeekAt == null ||
             now.difference(_lastAbSeekAt!) > const Duration(milliseconds: 450)) {
           _lastAbSeekAt = now;
+          abTriggered = true;
           abRepeatsDone += 1;
           if (abRepeatTarget > 0 && abRepeatsDone >= abRepeatTarget) {
             abRepeatsDone = 0;
@@ -193,7 +197,12 @@ class NaqaaAppState extends ChangeNotifier {
           }
         }
       }
-      notifyListeners();
+      if (abTriggered ||
+          _lastPosNotifyAt == null ||
+          now.difference(_lastPosNotifyAt!) >= const Duration(milliseconds: 120)) {
+        _lastPosNotifyAt = now;
+        notifyListeners();
+      }
     });
     p.onDurationChanged.listen((d) {
       playerDur = d;
@@ -685,10 +694,25 @@ class NaqaaAppState extends ChangeNotifier {
     String outputFormat = 'mp3',
     String sensitivity = 'normal',
     double silenceGap = 0.8,
+    List<TrimRange> trimRanges = const [],
+    bool customMerged = true,
     void Function(double fraction)? onProgress,
     void Function(int doneChunks, int totalChunks, double fraction)? onChunkProgress,
     bool Function()? isCancelled,
   }) async {
+    lastProcessDraft = ProcessDraft(
+      mode: mode,
+      title: title,
+      removeFatiha: removeFatiha,
+      quality: quality,
+      outputFormat: outputFormat,
+      sensitivity: sensitivity,
+      silenceGap: silenceGap,
+      trimRanges: trimRanges,
+      customMerged: customMerged,
+      sourceTab: sourceType == 'youtube_local' ? 2 : (sourceType == 'url_local' ? 1 : 0),
+      sourceUrl: sourceUrl,
+    );
     if (api.token.isEmpty) {
       await ensureDeviceSession();
     }
@@ -710,6 +734,8 @@ class NaqaaAppState extends ChangeNotifier {
         outputFormat: outputFormat,
         sensitivity: sensitivity,
         silenceGap: silenceGap,
+        trimRanges: trimRanges,
+        customMerged: customMerged,
         onChunkProgress: onChunkProgress,
         isCancelled: isCancelled,
         onProgress: (p) {
@@ -739,6 +765,8 @@ class NaqaaAppState extends ChangeNotifier {
         outputFormat: outputFormat,
         sensitivity: sensitivity,
         silenceGap: silenceGap,
+        trimRanges: trimRanges,
+        customMerged: customMerged,
         onProgress: (p) {
           uploadProgress = p;
           onProgress?.call(p);
@@ -764,7 +792,22 @@ class NaqaaAppState extends ChangeNotifier {
     String outputFormat = 'mp3',
     String sensitivity = 'normal',
     double silenceGap = 0.8,
+    List<TrimRange> trimRanges = const [],
+    bool customMerged = true,
   }) async {
+    lastProcessDraft = ProcessDraft(
+      mode: mode,
+      title: title,
+      removeFatiha: removeFatiha,
+      quality: quality,
+      outputFormat: outputFormat,
+      sensitivity: sensitivity,
+      silenceGap: silenceGap,
+      trimRanges: trimRanges,
+      customMerged: customMerged,
+      sourceTab: url.contains('youtu') ? 2 : 1,
+      sourceUrl: url,
+    );
     if (api.token.isEmpty) {
       await ensureDeviceSession();
     }
@@ -777,6 +820,8 @@ class NaqaaAppState extends ChangeNotifier {
       outputFormat: outputFormat,
       sensitivity: sensitivity,
       silenceGap: silenceGap,
+      trimRanges: trimRanges,
+      customMerged: customMerged,
     );
     activeJob = job;
     _upsertJobLocal(job);

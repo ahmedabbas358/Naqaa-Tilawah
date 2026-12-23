@@ -12,6 +12,7 @@ class ResultsScreen extends StatefulWidget {
   final JobRecord job;
   final ValueChanged<OutputAudioFile> onPlayFile;
   final VoidCallback onOpenAnalysis;
+  final VoidCallback? onRecut;
 
   const ResultsScreen({
     super.key,
@@ -19,6 +20,7 @@ class ResultsScreen extends StatefulWidget {
     required this.job,
     required this.onPlayFile,
     required this.onOpenAnalysis,
+    this.onRecut,
   });
 
   @override
@@ -176,14 +178,16 @@ class _ResultsScreenState extends State<ResultsScreen> {
                         children: [
                           _SummaryBox(
                             icon: Icons.menu_book_outlined,
-                            label: 'السور/المقاطع',
-                            value: '${surahs.length}',
+                            label: job.mode == 'custom' ? 'المقاطع' : 'السور/المقاطع',
+                            value: job.mode == 'clean' ? '${files.length}' : '${surahs.length}',
                           ),
                           const SizedBox(width: 8),
                           _SummaryBox(
-                            icon: Icons.layers_outlined,
-                            label: 'عدد الركعات',
-                            value: '${job.rakahsDetected}',
+                            icon: job.mode == 'custom' ? Icons.content_cut_rounded : Icons.layers_outlined,
+                            label: job.mode == 'custom'
+                                ? 'نطاقات القص'
+                                : (job.mode == 'clean' ? 'النمط' : 'عدد الركعات'),
+                            value: job.mode == 'clean' ? 'تنقية' : '${job.rakahsDetected}',
                           ),
                           const SizedBox(width: 8),
                           _SummaryBox(
@@ -235,7 +239,11 @@ class _ResultsScreenState extends State<ResultsScreen> {
                                   color: NaqaaColors.gold.withValues(alpha: 0.22)),
                               _BeforeAfterMetric(
                                 label: 'المحرك',
-                                value: 'ML v${job.analysis.mlVersion}',
+                                value: job.mode == 'custom'
+                                    ? 'قص مخصص'
+                                    : (job.mode == 'clean'
+                                        ? 'تنقية FFmpeg'
+                                        : 'ML v${job.analysis.mlVersion}'),
                               ),
                             ],
                           ),
@@ -270,6 +278,7 @@ class _ResultsScreenState extends State<ResultsScreen> {
                         progress: fraction,
                         height: 54,
                         seed: job.jobId.hashCode,
+                        peaks: job.analysis.waveformPeaks,
                         darkSurface: Theme.of(context).brightness == Brightness.dark,
                       ),
                       const SizedBox(height: 18),
@@ -329,6 +338,17 @@ class _ResultsScreenState extends State<ResultsScreen> {
                           ),
                         ],
                       ),
+                      if (widget.onRecut != null) ...[
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            onPressed: widget.onRecut,
+                            icon: const Icon(Icons.content_cut_rounded, size: 18, color: NaqaaColors.gold),
+                            label: const Text('قص حسب الطلب / إعادة تعديل الخيارات'),
+                          ),
+                        ),
+                      ],
                       if (files.isNotEmpty) ...[
                         const SizedBox(height: 8),
                         SizedBox(

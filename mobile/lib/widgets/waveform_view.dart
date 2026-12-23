@@ -11,6 +11,7 @@ class InteractiveWaveform extends StatelessWidget {
   final bool showPlayhead;
   final double? loopStartFraction;
   final double? loopEndFraction;
+  final List<int> peaks;
 
   const InteractiveWaveform({
     super.key,
@@ -22,6 +23,7 @@ class InteractiveWaveform extends StatelessWidget {
     this.showPlayhead = true,
     this.loopStartFraction,
     this.loopEndFraction,
+    this.peaks = const [],
   });
 
   void _emitSeek(BuildContext context, double dx) {
@@ -48,6 +50,7 @@ class InteractiveWaveform extends StatelessWidget {
             showPlayhead: showPlayhead && onSeekFraction != null,
             loopStartFraction: loopStartFraction?.clamp(0.0, 1.0),
             loopEndFraction: loopEndFraction?.clamp(0.0, 1.0),
+            peaks: peaks,
           ),
         ),
       ),
@@ -62,6 +65,7 @@ class _WaveformPainter extends CustomPainter {
   final bool showPlayhead;
   final double? loopStartFraction;
   final double? loopEndFraction;
+  final List<int> peaks;
 
   _WaveformPainter({
     required this.progress,
@@ -70,6 +74,7 @@ class _WaveformPainter extends CustomPainter {
     required this.showPlayhead,
     this.loopStartFraction,
     this.loopEndFraction,
+    this.peaks = const [],
   });
 
   @override
@@ -131,8 +136,14 @@ class _WaveformPainter extends CustomPainter {
 
     for (int i = 0; i < barCount; i++) {
       final frac = i / barCount;
-      final env = math.sin(frac * math.pi) * 0.22 + 0.78;
-      final amp = (0.20 + 0.72 * (0.5 + 0.5 * math.sin(i * 0.48 + rng.nextDouble() * 1.4))) * env;
+      final double amp;
+      if (peaks.isNotEmpty) {
+        final pIdx = ((i * peaks.length) / barCount).floor().clamp(0, peaks.length - 1);
+        amp = (peaks[pIdx] / 100.0).clamp(0.10, 1.0);
+      } else {
+        final env = math.sin(frac * math.pi) * 0.22 + 0.78;
+        amp = (0.20 + 0.72 * (0.5 + 0.5 * math.sin(i * 0.48 + rng.nextDouble() * 1.4))) * env;
+      }
       final halfH = (size.height * 0.44) * amp;
       final x = i * barSlot + barSlot / 2;
       final paint = frac <= progress ? activePaint : inactivePaint;
@@ -161,6 +172,9 @@ class _WaveformPainter extends CustomPainter {
   bool shouldRepaint(covariant _WaveformPainter oldDelegate) =>
       oldDelegate.progress != progress ||
       oldDelegate.seed != seed ||
+      oldDelegate.darkSurface != darkSurface ||
+      oldDelegate.showPlayhead != showPlayhead ||
       oldDelegate.loopStartFraction != loopStartFraction ||
-      oldDelegate.loopEndFraction != loopEndFraction;
+      oldDelegate.loopEndFraction != loopEndFraction ||
+      oldDelegate.peaks != peaks;
 }

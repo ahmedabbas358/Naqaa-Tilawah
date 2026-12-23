@@ -1600,13 +1600,46 @@ class AppControlStore:
         )
         return int(getattr(cur, "rowcount", 0) or 0)
 
-    def purge_abandoned_upload_chunks(self, max_age_sec: int = 7200) -> int:
+    def pop_abandoned_upload_chunks(self, max_age_sec: int = 7200) -> list:
+        """
+        Remove expired `upload:*` KV rows and return their metadata (upload_id + blob_urls)
+        so callers can purge mirrored Vercel Blob/S3 chunks and local chunk directories.
+        """
         cutoff = time.time() - max(60, int(max_age_sec))
-        cur = self._exec(
-            "DELETE FROM system_kv WHERE SUBSTR(key, 1, 7)='upload:' AND updated_at < ?",
+        rows = self._fetchall(
+            "SELECT key, value_json FROM system_kv WHERE SUBSTR(key, 1, 7)='upload:' AND updated_at < ?",
             (cutoff,),
         )
-        return int(getattr(cur, "rowcount", 0) or 0)
+        popped = []
+        for r in rows:
+            meta = _safe_json_loads(r.get("value_json"), {})
+            if not isinstance(meta, dict):
+                meta = {}
+            uid = str(meta.get("upload_id") or str(r.get("key", ""))[7:]).strip()
+            blobs_raw = meta.get("blob_urls") or {}
+            if isinstance(blobs_raw, dict):
+                b_urls = [str(u) for u in blobs_raw.values() if u]
+            elif isinstance(blobs_raw, list):
+                b_urls = [str(u) for u in blobs_raw if u]
+            else:
+                b_urls = []
+            popped.append({"upload_id": uid, "blob_urls": b_urls})
+        if rows:
+            self._exec(
+                "DELETE FROM system_kv WHERE SUBSTR(key, 1, 7)='upload:' AND updated_at < ?",
+                (cutoff,),
+            )
+        return popped
+
+    def purge_abandoned_upload_chunks(self, max_age_sec: int = 7200) -> int:
+        return len(self.pop_abandoned_upload_chunks(max_age_sec=max_age_sec))
+
+    def list_all_job_ids_with_outputs(self) -> set:
+        """Return job_ids that still have output_files recorded in DB (safe guard for disk orphan cleanup)."""
+        rows = self._fetchall(
+            "SELECT job_id FROM app_jobs WHERE output_files_json != '[]' AND output_files_json != ''"
+        )
+        return {str(r["job_id"]) for r in rows if r.get("job_id")}
 
     def purge_expired_verifs_and_rate_limits(self, max_age_sec: int = 86400) -> int:
         now = time.time()

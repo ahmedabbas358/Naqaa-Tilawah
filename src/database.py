@@ -821,6 +821,11 @@ class BotDatabase:
         cur = self._exec("DELETE FROM ml_experiences WHERE id < ?", (cutoff_id,))
         return int(getattr(cur, "rowcount", 0) or 0)
 
+    def clear_ml_experiences(self) -> int:
+        """Delete all accumulated ML experience rows for a clean factory reset."""
+        cur = self._exec("DELETE FROM ml_experiences")
+        return int(getattr(cur, "rowcount", 0) or 0)
+
     def get_ml_stats(self) -> dict:
         by_task = {}
         for r in self._fetchall("SELECT task, source, COUNT(*) AS c FROM ml_experiences GROUP BY task, source"):

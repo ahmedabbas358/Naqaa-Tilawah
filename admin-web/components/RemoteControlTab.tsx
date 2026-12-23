@@ -142,7 +142,7 @@ export default function RemoteControlTab({
       }
       setAnnTitle("");
       setAnnBody("");
-      if (extraMsg) setSavedBanner(`تم نشر الإعلان داخل التطبيق${extraMsg}`);
+      setSavedBanner(`تم نشر الإعلان داخل التطبيق بنجاح${extraMsg}`);
       onAnnouncementsChanged();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "تعذر نشر الإعلان.");
@@ -549,7 +549,7 @@ export default function RemoteControlTab({
                 type="number"
                 min={1}
                 max={90}
-                value={draft.job_history_max_days ?? 7}
+                value={draft.job_history_max_days ?? 14}
                 onChange={(e) => setDraft({ ...draft, job_history_max_days: Number(e.target.value) })}
                 className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
               />

@@ -115,24 +115,47 @@ export default function MLTab({
           <button
             disabled={!!busy}
             onClick={async () => {
-              if (!confirm("إرجاع جميع أوزان التعلم الآلي لحالة المصنع؟")) return;
+              if (!confirm("إعادة بناء أوزان التعلم الآلي مع الاحتفاظ بعينات الخبرة المحفوظة؟")) return;
               setBusy("reset");
               setStatusMsg("");
               setErrorMsg("");
               try {
-                const res = await adminApi.resetMl();
+                const res = await adminApi.resetMl(false);
                 onUpdated(res.ml);
-                setStatusMsg("تمت تهيئة النموذج من البداية.");
+                setStatusMsg("تمت إعادة بناء أوزان النموذج من البداية مع الحفاظ على عينات الخبرة.");
               } catch (err) {
                 setErrorMsg(err instanceof Error ? err.message : "تعذر تصفير النموذج.");
               } finally {
                 setBusy("");
               }
             }}
-            className="rounded-xl bg-rose-500/15 hover:bg-rose-500/25 px-3.5 py-2 text-xs text-rose-300 font-bold flex items-center gap-1 border border-rose-500/25"
+            className="rounded-xl bg-amber-500/15 hover:bg-amber-500/25 px-3 py-2 text-xs text-amber-200 font-bold flex items-center gap-1 border border-amber-500/25"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            تصفير
+            تصفير الأوزان
+          </button>
+
+          <button
+            disabled={!!busy}
+            onClick={async () => {
+              if (!confirm("تصفير شامل لحالة المصنع؟ سيؤدي ذلك إلى مسح جميع عينات الخبرة المتراكمة وإعادة ضبط النموذج بالكامل.")) return;
+              setBusy("factory_reset");
+              setStatusMsg("");
+              setErrorMsg("");
+              try {
+                const res = await adminApi.resetMl(true);
+                onUpdated(res.ml);
+                setStatusMsg("تم التصفير الشامل وحذف عينات الخبرة القديمة والعودة لنسخة المصنع ✓");
+              } catch (err) {
+                setErrorMsg(err instanceof Error ? err.message : "تعذر التصفير الشامل.");
+              } finally {
+                setBusy("");
+              }
+            }}
+            className="rounded-xl bg-rose-500/15 hover:bg-rose-500/25 px-3 py-2 text-xs text-rose-300 font-bold flex items-center gap-1 border border-rose-500/25"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            تصفير شامل
           </button>
         </div>
       </div>

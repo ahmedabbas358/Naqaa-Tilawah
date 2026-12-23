@@ -25,15 +25,15 @@ logger = logging.getLogger(__name__)
 
 def _build_real_analysis(processor_obj: PrayerProcessor, meta: dict, acoustic_ctx: dict, out_files: list) -> tuple:
     """
-    Derive genuine acoustic purity score and per-Rakah breakdown directly
-    from `PrayerProcessor` telemetry (noise floor, removed non-recitation time,
-    Rakah segments, Surahs, and ML engine state).
+    Derive genuine acoustic purity score, waveform peaks, and per-Rakah breakdown
+    directly from `PrayerProcessor` telemetry.
     """
     dur_sec = float(meta.get("duration_sec", 0.0) or 0.0)
     fatiha_ranges = meta.get("fatiha_ranges") or []
     surah_ranges = meta.get("surah_ranges") or []
     surahs = meta.get("surahs") or []
     rakahs_cnt = int(meta.get("rakahs_detected", 0) or 0)
+    engine_used = str(meta.get("engine_used", "ml_acoustic") or "ml_acoustic")
 
     noise_floor_db = float(meta.get("noise_floor_db", -45.0))
     speech_p85_db = float(meta.get("speech_p85_db", -15.0))
@@ -41,24 +41,28 @@ def _build_real_analysis(processor_obj: PrayerProcessor, meta: dict, acoustic_ct
         noise_floor_db, _, speech_p85_db = _estimate_thresholds(acoustic_ctx["frame_db"])
     snr_db = max(6.0, min(42.0, speech_p85_db - noise_floor_db))
 
-    kept_ms = 0
-    if surah_ranges and processor_obj.remove_fatiha and processor_obj.last_run_meta.get("engine_used") != "ffmpeg_clean":
-        kept_ms = sum(max(0, e - s) for s, e in surah_ranges)
+    if meta.get("kept_sec") is not None and float(meta.get("kept_sec") or 0.0) > 0:
+        kept_sec = float(meta["kept_sec"])
+    elif surah_ranges and processor_obj.remove_fatiha and engine_used != "ffmpeg_clean":
+        kept_sec = sum(max(0, e - s) for s, e in surah_ranges) / 1000.0
     elif acoustic_ctx and acoustic_ctx.get("total_ms"):
-        kept_ms = int(acoustic_ctx["total_ms"])
+        kept_sec = int(acoustic_ctx["total_ms"]) / 1000.0
+    elif out_files:
+        kept_sec = sum(float(f.get("duration_sec", 0.0) or 0.0) for f in out_files) or dur_sec
     else:
-        kept_ms = int(dur_sec * 1000)
+        kept_sec = dur_sec
 
-    kept_sec = kept_ms / 1000.0
+    if dur_sec > 0:
+        kept_sec = min(dur_sec, max(0.0, kept_sec))
     removed_sec = max(0.0, dur_sec - kept_sec)
     removed_pct = round((removed_sec / dur_sec) * 100.0, 1) if dur_sec > 0 else 0.0
 
     # Weighted purity score grounded in real SNR, denoising applied, and segmentation integrity
     snr_component = min(100.0, 68.0 + (snr_db - 8.0) * 1.15)
-    seg_bonus = 4.0 if rakahs_cnt > 0 else 0.0
+    seg_bonus = 4.0 if (rakahs_cnt > 0 or engine_used == "custom_trim") else 0.0
     purity_score = max(72, min(99, int(round(snr_component + seg_bonus))))
 
-    # Pair Fatiha + Surah timelines cleanly per Rakah
+    # Pair Fatiha + Surah timelines cleanly per Rakah / custom clip
     segments = []
     full_count = max(len(surah_ranges), len(fatiha_ranges), rakahs_cnt)
     for idx in range(full_count):
@@ -68,7 +72,7 @@ def _build_real_analysis(processor_obj: PrayerProcessor, meta: dict, acoustic_ct
         if s_range or f_range:
             segments.append({
                 "rakah": idx + 1,
-                "surah": sname or f"الركعة {idx + 1}",
+                "surah": sname or (f"مقطع {idx + 1}" if engine_used == "custom_trim" else f"الركعة {idx + 1}"),
                 "fatiha_start_sec": round(f_range[0] / 1000.0, 2) if f_range else None,
                 "fatiha_end_sec": round(f_range[1] / 1000.0, 2) if f_range else None,
                 "surah_start_sec": round(s_range[0] / 1000.0, 2) if s_range else None,
@@ -76,15 +80,21 @@ def _build_real_analysis(processor_obj: PrayerProcessor, meta: dict, acoustic_ct
             })
 
     summary_notes = []
-    if processor_obj.remove_fatiha and fatiha_ranges:
-        summary_notes.append(f"تم عزل وقص الفاتحة من {len(fatiha_ranges)} ركعة بدقة")
-    if removed_sec >= 2.0:
-        summary_notes.append(f"تمت إزالة {removed_sec:.1f} ثانية من التكبيرات والركوع والسجود ({removed_pct}%)")
+    if engine_used == "custom_trim":
+        summary_notes.append(f"تم القص حسب الطلب بدقة ({len(segments)} مقطع، إجمالي {kept_sec:.1f} ثانية)")
+    elif engine_used == "ffmpeg_clean":
+        summary_notes.append("تمت تنقية الصوت وموازنة الشدة دون قص المقاطع")
+    else:
+        if processor_obj.remove_fatiha and fatiha_ranges:
+            summary_notes.append(f"تم عزل وقص الفاتحة من {len(fatiha_ranges)} ركعة بدقة")
+        if removed_sec >= 2.0:
+            summary_notes.append(f"تمت إزالة {removed_sec:.1f} ثانية من التكبيرات والركوع والسجود ({removed_pct}%)")
     if snr_db >= 18.0:
         summary_notes.append("وضوح صوتي ممتاز وتباين قوي للتلاوة بعد التنقية")
     else:
         summary_notes.append("تم تطبيق فلترة الضوضاء وموازنة الصوت (Loudnorm)")
 
+    peaks = meta.get("waveform_peaks") if isinstance(meta.get("waveform_peaks"), list) else []
     return purity_score, {
         "noise_floor_db": round(noise_floor_db, 1),
         "speech_level_db": round(speech_p85_db, 1),
@@ -94,16 +104,18 @@ def _build_real_analysis(processor_obj: PrayerProcessor, meta: dict, acoustic_ct
         "removed_sec": round(removed_sec, 2),
         "removed_pct": removed_pct,
         "ml_version": ml_engine.version,
-        "engine_used": meta.get("engine_used", "ml_acoustic"),
+        "engine_used": engine_used,
         "notes": summary_notes,
         "segments": segments,
+        "waveform_peaks": [int(max(0, min(100, p))) for p in peaks[:96]],
         "output_count": len(out_files),
     }
 
 
 def run_audio_job(job_id: str, input_path: str, title: str, mode: str,
                   source_type: str, source_url: str, user_settings: dict,
-                  sensitivity: str = "normal", cleanup_input: bool = True):
+                  sensitivity: str = "normal", cleanup_input: bool = True,
+                  trim_ranges: list = None, custom_merged: bool = True):
     """Execute a full download + DSP/ML segmentation + upload/store pipeline for an app job."""
     t_start = time.time()
     work_out_dir = tempfile.mkdtemp(prefix=f"naqaa_app_{job_id}_")
@@ -136,8 +148,10 @@ def run_audio_job(job_id: str, input_path: str, title: str, mode: str,
         app_store.update_job_progress(job_id, 38, "analyzing", "جاري تحليل الخريطة الصوتية ونموذج التعلم الآلي...")
 
         cfg = app_store.get_all_config()
-        # Sync runtime ML + AI + Pro quality/lossless format settings cleanly
+        # Apply per-job entitlements purely in memory — NEVER mutate shared global app_config!
         allow_ai = bool(cfg.get("allow_ai", True))
+        ml_enabled = bool(cfg.get("ml_enabled", True))
+        ml_blend_weight = float(cfg.get("ml_blend_weight", 0.45))
         effective_settings = dict(user_settings or {})
         raw_fmt = str(
             effective_settings.get("output_format") or cfg.get("default_output_format", "mp3")
@@ -151,27 +165,41 @@ def run_audio_job(job_id: str, input_path: str, title: str, mode: str,
                     effective_settings["quality"] = "medium"
                 if effective_settings.get("output_format") in ("flac", "wav"):
                     effective_settings["output_format"] = "mp3"
-        core_db.set_config("ml_enabled", bool(cfg.get("ml_enabled", True)))
-        core_db.set_config("ml_blend_weight", float(cfg.get("ml_blend_weight", 0.45)))
-        core_db.set_config("allow_ai", allow_ai)
 
         proc = PrayerProcessor({
             **effective_settings,
             "sensitivity": sensitivity if sensitivity in ("normal", "missed_fatiha", "clipped_surah", "kept_takbeer") else "normal",
             "allow_ai": allow_ai,
+            "ml_enabled": ml_enabled,
+            "ml_blend_weight": ml_blend_weight,
+            "enforce_telegram_limit": False,
         })
 
-        app_store.update_job_progress(job_id, 62, "segmenting", "جاري عزل الركعات وقص التكبيرات والركوع والسجود...")
-
-        if mode == "merged":
+        if mode == "custom":
+            app_store.update_job_progress(job_id, 62, "segmenting", "جاري قص المقاطع المحددة حسب الطلب...")
+            out_paths = proc.process_custom_trim(
+                local_audio,
+                title,
+                work_out_dir,
+                ranges=trim_ranges or [],
+                merged=bool(custom_merged),
+                denoise=True,
+                normalize_loudness=True,
+            )
+        elif mode == "merged":
+            app_store.update_job_progress(job_id, 62, "segmenting", "جاري عزل الركعات وقص التكبيرات والركوع والسجود...")
             out_paths = proc.process_recitation_only(local_audio, title, work_out_dir, merged=True)
         elif mode == "separate":
+            app_store.update_job_progress(job_id, 62, "segmenting", "جاري عزل الركعات وقص التكبيرات والركوع والسجود...")
             out_paths = proc.process_recitation_only(local_audio, title, work_out_dir, merged=False)
         elif mode == "rakahs":
+            app_store.update_job_progress(job_id, 62, "segmenting", "جاري عزل الركعات وقص التكبيرات والركوع والسجود...")
             out_paths = proc.process_split_rakahs(local_audio, title, work_out_dir)
         elif mode == "clean":
+            app_store.update_job_progress(job_id, 62, "segmenting", "جاري تنقية الصوت وموازنة الشدة...")
             out_paths = proc.process_clean(local_audio, title, work_out_dir)
         else:
+            app_store.update_job_progress(job_id, 62, "segmenting", "جاري عزل الركعات وقص التكبيرات والركوع والسجود...")
             out_paths = proc.process_recitation_only(local_audio, title, work_out_dir, merged=True)
 
         if not out_paths:
@@ -192,7 +220,6 @@ def run_audio_job(job_id: str, input_path: str, title: str, mode: str,
             uploaded_files.append(meta_file)
 
         meta = proc.last_run_meta or {}
-        # Build lightweight acoustic context from duration + noise stats without re-decoding full file
         purity_score, analysis = _build_real_analysis(proc, meta, {}, uploaded_files)
 
         proc_ms = int((time.time() - t_start) * 1000)
@@ -311,11 +338,11 @@ def _ml_keep_limit() -> int:
         return 150
 
 
-def count_local_tmp_debris() -> int:
-    """Count leftover temporary processing directories/files under OS temp & DOWNLOADS_DIR."""
+def count_local_tmp_debris(active_output_job_ids: set = None) -> int:
+    """Count leftover temporary processing directories/files under OS temp, DOWNLOADS_DIR, and orphan output/app_jobs."""
     cnt = 0
     tmp_root = tempfile.gettempdir()
-    prefixes = ("naqaa_app_", "naqaa_chunk_", "naqaa_yt_", "naqaa_url_")
+    prefixes = ("naqaa_app_", "naqaa_proc_", "naqaa_chunk_", "naqaa_yt_", "naqaa_url_")
     try:
         for name in os.listdir(tmp_root):
             if name.startswith(prefixes):
@@ -329,23 +356,31 @@ def count_local_tmp_debris() -> int:
                     cnt += 1
     except OSError:
         pass
+    if active_output_job_ids is not None:
+        from storage import APP_JOBS_DIR
+        try:
+            if os.path.isdir(APP_JOBS_DIR):
+                for name in os.listdir(APP_JOBS_DIR):
+                    if name not in active_output_job_ids and os.path.isdir(os.path.join(APP_JOBS_DIR, name)):
+                        cnt += 1
+        except OSError:
+            pass
     return cnt
 
 
-def sweep_local_tmp_debris(max_age_sec: int = 1800) -> int:
-    """Remove abandoned local temporary audio/chunk/youtube directories older than `max_age_sec`."""
+def sweep_local_tmp_debris(max_age_sec: int = 1800, active_output_job_ids: set = None) -> int:
+    """Remove abandoned local temporary audio/chunk/youtube/processor dirs and orphaned app_jobs dirs."""
     removed = 0
     cutoff = time.time() - max(0, int(max_age_sec))
     tmp_root = tempfile.gettempdir()
-    prefixes = ("naqaa_app_", "naqaa_chunk_", "naqaa_yt_", "naqaa_url_")
+    prefixes = ("naqaa_app_", "naqaa_proc_", "naqaa_chunk_", "naqaa_yt_", "naqaa_url_")
     try:
         for name in os.listdir(tmp_root):
             if not name.startswith(prefixes):
                 continue
             full = os.path.join(tmp_root, name)
             try:
-                mtime = os.path.getmtime(full)
-                if mtime < cutoff:
+                if os.path.getmtime(full) < cutoff:
                     if os.path.isdir(full):
                         shutil.rmtree(full, ignore_errors=True)
                     else:
@@ -371,6 +406,24 @@ def sweep_local_tmp_debris(max_age_sec: int = 1800) -> int:
                     pass
     except OSError:
         pass
+
+    if active_output_job_ids is not None:
+        from storage import APP_JOBS_DIR
+        try:
+            if os.path.isdir(APP_JOBS_DIR):
+                for name in os.listdir(APP_JOBS_DIR):
+                    if name in active_output_job_ids:
+                        continue
+                    full = os.path.join(APP_JOBS_DIR, name)
+                    if os.path.isdir(full):
+                        try:
+                            if os.path.getmtime(full) < cutoff:
+                                shutil.rmtree(full, ignore_errors=True)
+                                removed += 1
+                        except OSError:
+                            pass
+        except OSError:
+            pass
     return removed
 
 
@@ -380,7 +433,7 @@ def sync_ml_to_store():
     try:
         core_db.prune_ml_experiences(keep_latest=keep_limit)
         if app_store.get_all_config().get("ephemeral_mode", True):
-            app_store.clear_stale_trained_features(max_age_hours=1)
+            app_store.clear_stale_trained_features(max_age_hours=24)
     except Exception:
         pass
     if not app_store.is_postgres:
@@ -407,6 +460,8 @@ def sync_ml_to_store():
                     for e in reversed(exps)
                 ],
             )
+        else:
+            app_store.delete_system_kv("ml_experiences_snapshot")
     except Exception as e:
         logger.debug(f"Could not snapshot ML weights to store: {e}")
 

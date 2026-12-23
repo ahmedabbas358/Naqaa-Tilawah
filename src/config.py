@@ -44,7 +44,7 @@ DEFAULT_BOT_CONFIG = {
     "rate_limit_sec": 15,
     "max_concurrent": 3,
     "ml_enabled": True,
-    "ml_blend_weight": 0.38,
+    "ml_blend_weight": 0.45,
     "auto_retrain_every": 5,
     "allow_youtube": True,
 }

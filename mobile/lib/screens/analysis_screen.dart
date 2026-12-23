@@ -158,7 +158,14 @@ class _JobAnalysisTab extends StatelessWidget {
               _MetricBox('نسبة الإشارة للضجيج', '${a.snrDb.toStringAsFixed(1)} dB'),
               _MetricBox('الزمن المستبعد', '${a.removedSec.toStringAsFixed(1)} ث (${a.removedPct}%)'),
               _MetricBox('ضوضاء الخلفية', '${a.noiseFloorDb.toStringAsFixed(1)} dB'),
-              _MetricBox('نموذج التحليل', '${a.engineUsed} · ML v${a.mlVersion}'),
+              _MetricBox(
+                'نموذج التحليل',
+                a.engineUsed == 'custom_trim'
+                    ? 'قص مخصص حسب الطلب'
+                    : (a.engineUsed == 'ffmpeg_clean'
+                        ? 'تنقية وموازنة صوتية'
+                        : '${a.engineUsed} · ML v${a.mlVersion}'),
+              ),
             ],
           ),
         ),
@@ -192,8 +199,10 @@ class _JobAnalysisTab extends StatelessWidget {
 
         if (a.segments.isNotEmpty) ...[
           const SizedBox(height: 16),
-          const Text('الخريطة الزمنية للركعات',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+          Text(
+            a.engineUsed == 'custom_trim' ? 'المقاطع المقصوصة حسب الطلب' : 'الخريطة الزمنية للركعات',
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+          ),
           const SizedBox(height: 8),
           ...a.segments.map((s) => Card(
                 margin: const EdgeInsets.only(bottom: 8),
@@ -206,7 +215,9 @@ class _JobAnalysisTab extends StatelessWidget {
                   ),
                   title: Text(s.surah, style: const TextStyle(fontWeight: FontWeight.w700)),
                   subtitle: Text(
-                    'الفاتحة: ${s.fatihaStartSec ?? '-'}ث → ${s.fatihaEndSec ?? '-'}ث  |  السورة: ${s.surahStartSec ?? '-'}ث → ${s.surahEndSec ?? '-'}ث',
+                    a.engineUsed == 'custom_trim'
+                        ? 'النطاق: ${s.surahStartSec ?? '-'}ث → ${s.surahEndSec ?? '-'}ث'
+                        : 'الفاتحة: ${s.fatihaStartSec ?? '-'}ث → ${s.fatihaEndSec ?? '-'}ث  |  السورة: ${s.surahStartSec ?? '-'}ث → ${s.surahEndSec ?? '-'}ث',
                     style: const TextStyle(fontSize: 11.5),
                   ),
                 ),

@@ -12,16 +12,30 @@ import '../core/youtube_local_puller.dart';
 import '../widgets/cinematic_effects.dart';
 import '../widgets/pro_paywall_sheet.dart';
 
+class _TrimRowCtrl {
+  final TextEditingController start;
+  final TextEditingController end;
+  _TrimRowCtrl({String s = '00:00', String e = '01:00'})
+      : start = TextEditingController(text: s),
+        end = TextEditingController(text: e);
+  void dispose() {
+    start.dispose();
+    end.dispose();
+  }
+}
+
 class ProcessScreen extends StatefulWidget {
   final NaqaaAppState state;
   final ValueChanged<JobRecord> onJobStarted;
   final String? initialMode;
+  final ProcessDraft? initialDraft;
 
   const ProcessScreen({
     super.key,
     required this.state,
     required this.onJobStarted,
     this.initialMode,
+    this.initialDraft,
   });
 
   @override
@@ -37,6 +51,8 @@ class _ProcessScreenState extends State<ProcessScreen> {
   late double _silenceGap;
   String _sensitivity = 'normal';
   String _activePreset = '';
+  bool _customMerged = true;
+  final List<_TrimRowCtrl> _trimRows = [];
   bool _showAdvanced = false;
   bool _submitting = false;
   bool _cancelRequested = false;
@@ -84,18 +100,91 @@ class _ProcessScreenState extends State<ProcessScreen> {
     ('wav', 'WAV', true),
   ];
 
+  static String _fmtSecInput(double sec) {
+    final total = sec.round().clamp(0, 86400);
+    final m = (total ~/ 60).toString().padLeft(2, '0');
+    final s = (total % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  static double? _parseTimeSec(String raw) {
+    final clean = raw.trim().replaceAll('،', ':').replaceAll(',', '.');
+    if (clean.isEmpty) return null;
+    if (clean.contains(':')) {
+      final parts = clean.split(':').map((p) => p.trim()).toList();
+      if (parts.length == 2) {
+        final m = int.tryParse(parts[0]);
+        final s = double.tryParse(parts[1]);
+        if (m == null || s == null || m < 0 || s < 0 || s >= 60) return null;
+        return m * 60.0 + s;
+      }
+      if (parts.length == 3) {
+        final h = int.tryParse(parts[0]);
+        final m = int.tryParse(parts[1]);
+        final s = double.tryParse(parts[2]);
+        if (h == null || m == null || s == null || h < 0 || m < 0 || m >= 60 || s < 0 || s >= 60) {
+          return null;
+        }
+        return h * 3600.0 + m * 60.0 + s;
+      }
+      return null;
+    }
+    final val = double.tryParse(clean);
+    if (val == null || val < 0 || !val.isFinite) return null;
+    return val;
+  }
+
+  List<TrimRange> _collectValidRanges({bool throwOnError = false}) {
+    final out = <TrimRange>[];
+    for (int i = 0; i < _trimRows.length; i++) {
+      final s = _parseTimeSec(_trimRows[i].start.text);
+      final e = _parseTimeSec(_trimRows[i].end.text);
+      if (s == null || e == null) {
+        if (throwOnError) {
+          throw Exception('صيغة وقت النطاق ${i + 1} غير صحيحة؛ استخدم الثواني أو MM:SS مثل 01:30.');
+        }
+        continue;
+      }
+      if (e - s < 0.3) {
+        if (throwOnError) {
+          throw Exception('في النطاق ${i + 1} يجب أن تكون النهاية أكبر من البداية بـ 0.3 ثانية على الأقل.');
+        }
+        continue;
+      }
+      out.add(TrimRange(startSec: s, endSec: e));
+    }
+    if (throwOnError && out.isEmpty) {
+      throw Exception('أضف نطاق قص صالح واحد على الأقل.');
+    }
+    return out;
+  }
+
   @override
   void initState() {
     super.initState();
     final s = widget.state.effectiveSettings;
-    _selectedMode = widget.initialMode ?? 'merged';
-    _removeFatiha = s.removeFatiha;
-    _quality = s.quality;
+    final d = widget.initialDraft;
+    _selectedMode = d?.mode ?? widget.initialMode ?? 'merged';
+    _removeFatiha = d?.removeFatiha ?? s.removeFatiha;
+    _quality = d?.quality ?? s.quality;
     final cfgFmt = widget.state.remoteConfig.defaultOutputFormat;
-    _outputFormat = s.outputFormat.isNotEmpty
-        ? s.outputFormat
-        : (cfgFmt.isNotEmpty ? cfgFmt : 'mp3');
-    _silenceGap = s.silenceGap.clamp(0.2, 2.0);
+    _outputFormat = d?.outputFormat.isNotEmpty == true
+        ? d!.outputFormat
+        : (s.outputFormat.isNotEmpty ? s.outputFormat : (cfgFmt.isNotEmpty ? cfgFmt : 'mp3'));
+    _silenceGap = (d?.silenceGap ?? s.silenceGap).clamp(0.2, 2.0);
+    _sensitivity = d?.sensitivity ?? 'normal';
+    _customMerged = d?.customMerged ?? true;
+    if (d != null) {
+      _sourceTab = d.sourceTab;
+      if (d.title.isNotEmpty) _titleCtrl.text = d.title;
+      if (d.sourceUrl.isNotEmpty) _urlCtrl.text = d.sourceUrl;
+      for (final r in d.trimRanges) {
+        _trimRows.add(_TrimRowCtrl(s: _fmtSecInput(r.startSec), e: _fmtSecInput(r.endSec)));
+      }
+    }
+    if (_trimRows.isEmpty) {
+      _trimRows.add(_TrimRowCtrl(s: '00:00', e: '01:00'));
+    }
   }
 
   void _applyPreset(String id) {
@@ -176,6 +265,9 @@ class _ProcessScreenState extends State<ProcessScreen> {
     YoutubeLocalPuller.cancelMetadata();
     _urlCtrl.dispose();
     _titleCtrl.dispose();
+    for (final row in _trimRows) {
+      row.dispose();
+    }
     super.dispose();
   }
 
@@ -202,6 +294,10 @@ class _ProcessScreenState extends State<ProcessScreen> {
         return 'يُخرج كل ركعة كملف مستقل يبدأ بقراءة الركعة متصلة ومصانة.';
       case 'clean':
         return 'يزيل التشويش والضوضاء ويوازن الصوت بدون قص أو فصل بين الركعات.';
+      case 'custom':
+        return _customMerged
+            ? 'يقص النطاقات الزمنية التي تحددها يدوياً بدقة (MM:SS) ويدمجها في ملف واحد منقّى.'
+            : 'يقص كل نطاق زمني تحدده يدوياً ويُخرجه كملف مستقل منقّى وموازن الصوت.';
       default:
         return '';
     }
@@ -253,6 +349,9 @@ class _ProcessScreenState extends State<ProcessScreen> {
     });
     PulledYoutubeAudio? pulledYt;
     try {
+      final trimRanges = _selectedMode == 'custom'
+          ? _collectValidRanges(throwOnError: true)
+          : const <TrimRange>[];
       JobRecord job;
       if (_sourceTab > 0) {
         final normalizedRaw = YoutubeUrlHelper.normalizeUrl(_urlCtrl.text.trim());
@@ -309,6 +408,8 @@ class _ProcessScreenState extends State<ProcessScreen> {
             outputFormat: _outputFormat,
             sensitivity: _sensitivity,
             silenceGap: _silenceGap,
+            trimRanges: trimRanges,
+            customMerged: _customMerged,
             isCancelled: () => _cancelRequested,
             onChunkProgress: (done, total, _) {
               if (mounted) {
@@ -337,6 +438,8 @@ class _ProcessScreenState extends State<ProcessScreen> {
             outputFormat: _outputFormat,
             sensitivity: _sensitivity,
             silenceGap: _silenceGap,
+            trimRanges: trimRanges,
+            customMerged: _customMerged,
           );
         }
       } else {
@@ -354,6 +457,8 @@ class _ProcessScreenState extends State<ProcessScreen> {
             outputFormat: _outputFormat,
             sensitivity: _sensitivity,
             silenceGap: _silenceGap,
+            trimRanges: trimRanges,
+            customMerged: _customMerged,
             onProgress: (p) {
               if (mounted) setState(() => _uploadFraction = p);
             },
@@ -370,6 +475,8 @@ class _ProcessScreenState extends State<ProcessScreen> {
             outputFormat: _outputFormat,
             sensitivity: _sensitivity,
             silenceGap: _silenceGap,
+            trimRanges: trimRanges,
+            customMerged: _customMerged,
             isCancelled: () => _cancelRequested,
             onChunkProgress: (done, total, _) {
               if (mounted) {
@@ -783,6 +890,224 @@ class _ProcessScreenState extends State<ProcessScreen> {
           ),
 
           const SizedBox(height: 10),
+          StaggeredReveal(
+            index: 2,
+            child: CinematicTapScale(
+              onTap: () => setState(() => _selectedMode = 'custom'),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 220),
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(18),
+                  gradient: _selectedMode == 'custom'
+                      ? LinearGradient(
+                          colors: [
+                            NaqaaColors.emerald.withValues(alpha: 0.24),
+                            NaqaaColors.gold.withValues(alpha: 0.14),
+                          ],
+                        )
+                      : null,
+                  color: _selectedMode == 'custom'
+                      ? null
+                      : Theme.of(context).colorScheme.surface,
+                  border: Border.all(
+                    color: _selectedMode == 'custom'
+                        ? NaqaaColors.gold
+                        : NaqaaColors.emerald.withValues(alpha: 0.22),
+                    width: _selectedMode == 'custom' ? 1.8 : 1,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: NaqaaColors.gold.withValues(alpha: 0.16),
+                      ),
+                      child: Icon(
+                        Icons.content_cut_rounded,
+                        size: 22,
+                        color: _selectedMode == 'custom'
+                            ? NaqaaColors.gold
+                            : NaqaaColors.emeraldBright,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const Text(
+                                'قص حسب الطلب',
+                                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5),
+                              ),
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(8),
+                                  color: NaqaaColors.gold.withValues(alpha: 0.22),
+                                ),
+                                child: Text(
+                                  'دقيق يدوياً',
+                                  style: TextStyle(
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: NaqaaColors.goldAdaptive(context),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'حدد بداية ونهاية مقطع واحد أو عدة مقاطع (MM:SS) مع التنقية والدمج أو الفصل.',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.68),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (_selectedMode == 'custom')
+                      const Icon(Icons.check_circle_rounded, color: NaqaaColors.gold, size: 22),
+                  ],
+                ),
+              ),
+            ),
+          ),
+
+          if (_selectedMode == 'custom') ...[
+            const SizedBox(height: 12),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text(
+                          'نطاقات القص المطلوبة (MM:SS أو ثوانٍ)',
+                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+                        ),
+                        Builder(builder: (ctx) {
+                          final valid = _collectValidRanges(throwOnError: false);
+                          final totalSec = valid.fold<double>(0, (acc, r) => acc + r.durationSec);
+                          return Text(
+                            '${valid.length} نطاق · ${_fmtSecInput(totalSec)}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w800,
+                              color: NaqaaColors.emeraldAdaptive(ctx),
+                            ),
+                          );
+                        }),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    for (int i = 0; i < _trimRows.length; i++) ...[
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Row(
+                          children: [
+                            CircleAvatar(
+                              radius: 12,
+                              backgroundColor: NaqaaColors.emerald.withValues(alpha: 0.16),
+                              child: Text(
+                                '${i + 1}',
+                                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextField(
+                                controller: _trimRows[i].start,
+                                textDirection: TextDirection.ltr,
+                                textAlign: TextAlign.center,
+                                keyboardType: TextInputType.datetime,
+                                onChanged: (_) => setState(() {}),
+                                decoration: const InputDecoration(
+                                  labelText: 'من',
+                                  hintText: '00:00',
+                                  isDense: true,
+                                ),
+                              ),
+                            ),
+                            const Padding(
+                              padding: EdgeInsets.symmetric(horizontal: 6),
+                              child: Icon(Icons.arrow_back_rounded, size: 16, color: NaqaaColors.gold),
+                            ),
+                            Expanded(
+                              child: TextField(
+                                controller: _trimRows[i].end,
+                                textDirection: TextDirection.ltr,
+                                textAlign: TextAlign.center,
+                                keyboardType: TextInputType.datetime,
+                                onChanged: (_) => setState(() {}),
+                                decoration: const InputDecoration(
+                                  labelText: 'إلى',
+                                  hintText: '01:30',
+                                  isDense: true,
+                                ),
+                              ),
+                            ),
+                            if (_trimRows.length > 1)
+                              IconButton(
+                                tooltip: 'حذف النطاق',
+                                onPressed: () {
+                                  final removed = _trimRows.removeAt(i);
+                                  removed.dispose();
+                                  setState(() {});
+                                },
+                                icon: const Icon(Icons.delete_outline_rounded, size: 19, color: NaqaaColors.danger),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: _trimRows.length >= 20
+                                ? null
+                                : () {
+                                    final lastEnd = _parseTimeSec(_trimRows.last.end.text) ?? 60.0;
+                                    setState(() {
+                                      _trimRows.add(_TrimRowCtrl(
+                                        s: _fmtSecInput(lastEnd + 5),
+                                        e: _fmtSecInput(lastEnd + 65),
+                                      ));
+                                    });
+                                  },
+                            icon: const Icon(Icons.add_rounded, size: 18),
+                            label: const Text('إضافة مقطع آخر', style: TextStyle(fontSize: 12)),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        SegmentedButton<bool>(
+                          segments: const [
+                            ButtonSegment(value: true, label: Text('دمج', style: TextStyle(fontSize: 11))),
+                            ButtonSegment(value: false, label: Text('منفصل', style: TextStyle(fontSize: 11))),
+                          ],
+                          selected: {_customMerged},
+                          onSelectionChanged: (s) => setState(() => _customMerged = s.first),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+
+          const SizedBox(height: 10),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             decoration: BoxDecoration(
@@ -1032,7 +1357,11 @@ class _ProcessScreenState extends State<ProcessScreen> {
                   style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
                 ),
                 Text(
-                  _removeFatiha ? 'حذف الفاتحة ✓' : 'إبقاء الفاتحة',
+                  _selectedMode == 'custom'
+                      ? 'قص مخصص (${_collectValidRanges(throwOnError: false).length})'
+                      : (_selectedMode == 'clean'
+                          ? 'تنقية فقط'
+                          : (_removeFatiha ? 'حذف الفاتحة ✓' : 'إبقاء الفاتحة')),
                   style: TextStyle(
                     fontSize: 11.5,
                     fontWeight: FontWeight.w700,

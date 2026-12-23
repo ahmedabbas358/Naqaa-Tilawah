@@ -634,11 +634,18 @@ class PrayerMLEngine:
 
             return report
 
-    def reset_to_bootstrap(self) -> dict:
+    def reset_to_bootstrap(self, clear_experiences: bool = False) -> dict:
         with self._lock:
+            if clear_experiences:
+                try:
+                    db.clear_ml_experiences()
+                except Exception as exc:
+                    logger.warning("Could not clear ML experiences during reset: %s", exc)
             self.models = {}
             self.metrics = {}
             self.version = 1
+            self.last_trained_at = 0.0
+            self._new_since_train = 0
             return self.retrain(force_promote=True)
 
     def record_teacher_from_job(self, job_id: str, snapshot: dict,

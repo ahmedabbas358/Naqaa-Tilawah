@@ -139,6 +139,8 @@ export interface PlatformStatusPayload {
     vercel_env: string;
     region: string;
     ephemeral_warning: boolean;
+    db_ephemeral_warning?: boolean;
+    storage_ephemeral_warning?: boolean;
     env_readiness: EnvReadinessItem[];
     supported_output_formats: string[];
   };
@@ -160,6 +162,7 @@ export interface StorageDebrisStatus {
     rate_limit_entries: number;
     ml_experience_rows: number;
     tmp_artifacts_count: number;
+    cloud_tmp_blobs_count?: number;
   };
   policy: {
     ephemeral_mode: boolean;
@@ -526,7 +529,11 @@ export const adminApi = {
 
   benchmarkMl: () => req<{ results: Array<{ name: string; ok: boolean; rakahs: number; surah_dur: number[] }> }>("/api/v1/admin/ml/benchmark", { method: "POST" }),
 
-  resetMl: () => req<{ ml: Record<string, unknown> }>("/api/v1/admin/ml/reset", { method: "POST" }),
+  resetMl: (clear_experiences = false) =>
+    req<{ ml: Record<string, unknown>; cleared_experiences?: boolean }>("/api/v1/admin/ml/reset", {
+      method: "POST",
+      body: JSON.stringify({ clear_experiences }),
+    }),
 
   syncGithubRelease: (body: { repo?: string; force_min?: boolean }) =>
     req<{ config: RemoteConfig; synced_version: string; assets_count: number }>(

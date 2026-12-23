@@ -10,12 +10,14 @@ import '../widgets/waveform_view.dart';
 class ProcessingScreen extends StatefulWidget {
   final NaqaaAppState state;
   final VoidCallback onCancel;
+  final VoidCallback? onRetry;
   final ValueChanged<JobRecord> onDone;
 
   const ProcessingScreen({
     super.key,
     required this.state,
     required this.onCancel,
+    this.onRetry,
     required this.onDone,
   });
 
@@ -190,7 +192,11 @@ class _ProcessingScreenState extends State<ProcessingScreen> {
                           ),
                           onPressed: () {
                             widget.state.clearActiveJob();
-                            widget.onCancel();
+                            if (widget.onRetry != null) {
+                              widget.onRetry!();
+                            } else {
+                              widget.onCancel();
+                            }
                           },
                           icon: const Icon(Icons.refresh_rounded),
                           label: const Text(

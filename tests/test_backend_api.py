@@ -1761,6 +1761,169 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
             self.assertEqual(r_u.status_code, 200, msg=f"filter_type={ftype}: {r_u.text}")
             self.assertIn("users", r_u.json())
 
+    def test_98_isolation_custom_trim_abort_and_blob_cleanup(self):
+        import io
+        import json
+        import shutil
+        import subprocess
+        import tempfile
+        import time
+        from unittest.mock import patch
+        import main as backend_main
+
+        app_store = backend_main.app_store
+        adm_h = {"Authorization": f"Bearer {self.__class__.admin_token}"}
+        dev_r = self.client.post(
+            "/api/v1/auth/device",
+            json={"device_id": "dev_fix_verify_001", "display_name": "قارئ اختبار القص"},
+        )
+        self.assertEqual(dev_r.status_code, 200, msg=dev_r.text)
+        usr_h = {"Authorization": f"Bearer {dev_r.json()['access_token']}"}
+
+        # 1. Invalid mode rejected cleanly with 400
+        bad_mode = self.client.post(
+            "/api/v1/jobs/upload",
+            headers=usr_h,
+            data={"mode": "nonexistent_mode", "title": "x"},
+            files={"file": ("a.wav", io.BytesIO(b"RIFF1234WAVE"), "audio/wav")},
+        )
+        self.assertEqual(bad_mode.status_code, 400)
+
+        # 2. complete_chunked_upload enforces output_format gating for non-Pro when monetized
+        self.client.patch("/api/v1/admin/config", headers=adm_h, json={"monetization_enabled": True, "payments_frozen": False})
+        try:
+            # Put a legacy/tampered upload KV entry requesting flac
+            uid_gate = "upgateflac01"
+            app_store.set_system_kv(f"upload:{uid_gate}", {
+                "upload_id": uid_gate,
+                "user_id": dev_r.json()["user"]["user_id"],
+                "filename": "test.mp3",
+                "total_bytes": 100,
+                "total_chunks": 1,
+                "mode": "merged",
+                "title": "gate test",
+                "source_type": "file",
+                "settings": {"quality": "medium", "output_format": "flac"},
+                "blob_urls": {},
+            })
+            r_comp_gate = self.client.post(f"/api/v1/jobs/upload/{uid_gate}/complete", headers=usr_h)
+            self.assertEqual(r_comp_gate.status_code, 402, msg=r_comp_gate.text)
+            app_store.delete_system_kv(f"upload:{uid_gate}")
+
+            # 3. Free-user job must NEVER corrupt shared global core_db allow_ai!
+            backend_main.core_db.set_config("allow_ai", True)
+            with patch("worker.PrayerProcessor") as mock_proc_cls:
+                inst = mock_proc_cls.return_value
+                inst.remove_fatiha = True
+                inst.last_run_meta = {
+                    "duration_sec": 5.0, "kept_sec": 4.0, "rakahs_detected": 1,
+                    "engine_used": "ml_acoustic", "surahs": [], "waveform_peaks": [20, 50, 80],
+                }
+                inst._get_duration_ms.return_value = 4000.0
+                inst.process_recitation_only.side_effect = lambda _a, _b, od, merged=True: (
+                    open(os.path.join(od, "out.mp3"), "wb").write(b"ID3test") and [os.path.join(od, "out.mp3")]
+                )
+                j_iso = app_store.create_job("iso_job_1", dev_r.json()["user"]["user_id"], "iso", "merged")
+                backend_main.run_audio_job("iso_job_1", "", "iso", "merged", "file", "", {"quality": "high", "output_format": "flac"}, cleanup_input=False)
+                passed_cfg = mock_proc_cls.call_args[0][0]
+                self.assertFalse(passed_cfg["allow_ai"])
+                self.assertEqual(passed_cfg["quality"], "medium")
+                self.assertEqual(passed_cfg["output_format"], "mp3")
+                self.assertFalse(passed_cfg["enforce_telegram_limit"])
+                self.assertTrue(backend_main.core_db.get_config("allow_ai"))
+                app_store.delete_job("iso_job_1")
+        finally:
+            self.client.patch("/api/v1/admin/config", headers=adm_h, json={"monetization_enabled": False})
+
+        # 4. Abort chunked upload endpoint deletes local chunk dir, Blob URLs, and KV entry
+        r_init = self.client.post(
+            "/api/v1/jobs/upload/init",
+            headers=usr_h,
+            json={"filename": "abort.mp3", "total_bytes": 1000, "total_chunks": 1, "mode": "merged"},
+        )
+        self.assertEqual(r_init.status_code, 200, msg=r_init.text)
+        ab_uid = r_init.json()["upload_id"]
+        meta_ab = app_store.get_system_kv(f"upload:{ab_uid}")
+        meta_ab["blob_urls"] = {"0": "https://abc.public.blob.vercel-storage.com/naqaa-tmp/test.part"}
+        app_store.set_system_kv(f"upload:{ab_uid}", meta_ab)
+        ab_dir = os.path.join(backend_main.DOWNLOADS_DIR, "chunks", ab_uid)
+        os.makedirs(ab_dir, exist_ok=True)
+        with open(os.path.join(ab_dir, "00000.part"), "wb") as fh:
+            fh.write(b"abc")
+        with patch("main.delete_blob_urls") as mock_del_blobs:
+            r_abort = self.client.delete(f"/api/v1/jobs/upload/{ab_uid}", headers=usr_h)
+            self.assertEqual(r_abort.status_code, 200, msg=r_abort.text)
+            self.assertEqual(r_abort.json()["deleted_blobs"], 1)
+            mock_del_blobs.assert_called_once()
+        self.assertFalse(os.path.exists(ab_dir))
+        self.assertIsNone(app_store.get_system_kv(f"upload:{ab_uid}"))
+
+        # 5. Deep hygiene sweep purges abandoned chunk Blob URLs, naqaa-tmp/ prefix, and orphan app_jobs dir
+        from storage import APP_JOBS_DIR
+        stale_uid = "upstaleblob01"
+        app_store.set_system_kv(f"upload:{stale_uid}", {
+            "upload_id": stale_uid,
+            "blob_urls": {"0": "https://abc.public.blob.vercel-storage.com/naqaa-tmp/stale.part"},
+        })
+        app_store._exec("UPDATE system_kv SET updated_at=? WHERE key=?", (time.time() - 9999, f"upload:{stale_uid}"))
+        orphan_dir = os.path.join(APP_JOBS_DIR, "orphan_ghost_job_99")
+        os.makedirs(orphan_dir, exist_ok=True)
+        old_t = time.time() - 9999
+        os.utime(orphan_dir, (old_t, old_t))
+        with patch("main.delete_blob_urls") as mock_del_ab, patch("main.delete_orphaned_prefix_blobs", return_value=2) as mock_pref:
+            rep = backend_main.run_ephemeral_hygiene_sweep(deep=True, retrain_first=False)
+            mock_del_ab.assert_called_once()
+            mock_pref.assert_called_once()
+            self.assertEqual(rep["purged_orphan_chunks"], 1)
+            self.assertEqual(rep["purged_cloud_tmp_blobs"], 3)
+        self.assertFalse(os.path.exists(orphan_dir))
+
+        # 6. End-to-end custom trim job API + CORP cross-origin header on audio stream
+        if shutil.which("ffmpeg"):
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                wav_path = tf.name
+            try:
+                subprocess.run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "sine=frequency=520:duration=6",
+                    "-ar", "44100", "-ac", "1", wav_path,
+                ], check=True, timeout=30)
+                with open(wav_path, "rb") as fh:
+                    wav_bytes = fh.read()
+                r_cust = self.client.post(
+                    "/api/v1/jobs/upload",
+                    headers=usr_h,
+                    data={
+                        "mode": "custom",
+                        "title": "قص مخصص API",
+                        "trim_ranges": json.dumps([{"start_sec": 1.0, "end_sec": 3.0}]),
+                        "custom_merged": "true",
+                        "output_format": "mp3",
+                    },
+                    files={"file": ("clip.wav", io.BytesIO(wav_bytes), "audio/wav")},
+                )
+                self.assertEqual(r_cust.status_code, 200, msg=r_cust.text)
+                cust_jid = r_cust.json()["job"]["job_id"]
+                r_done = self.client.get(f"/api/v1/jobs/{cust_jid}", headers=usr_h)
+                self.assertEqual(r_done.status_code, 200)
+                j_done = r_done.json()["job"]
+                self.assertEqual(j_done["status"], "completed", msg=str(j_done))
+                self.assertEqual(j_done["analysis"]["engine_used"], "custom_trim")
+                self.assertEqual(len(j_done["analysis"]["waveform_peaks"]), 64)
+                stream_path = j_done["output_files"][0]["stream_path"]
+                r_stream = self.client.get(stream_path)
+                self.assertEqual(r_stream.status_code, 200)
+                self.assertEqual(r_stream.headers.get("cross-origin-resource-policy"), "cross-origin")
+                self.client.delete(f"/api/v1/jobs/{cust_jid}", headers=usr_h)
+            finally:
+                if os.path.exists(wav_path):
+                    os.remove(wav_path)
+
+        # 7. Admin ML reset accepts clear_experiences flag cleanly
+        r_rst = self.client.post("/api/v1/admin/ml/reset", headers=adm_h, json={"clear_experiences": True})
+        self.assertEqual(r_rst.status_code, 200, msg=r_rst.text)
+        self.assertTrue(r_rst.json().get("cleared_experiences"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

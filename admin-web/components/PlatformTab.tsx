@@ -134,7 +134,7 @@ export default function PlatformTab() {
       const res = await adminApi.purgeExpiredStorage({ retrain_first: true, deep: true });
       const r = (res.report || {}) as Record<string, unknown>;
       setBanner(
-        `تم التدريب والتطهير العميق بنجاح ✓ (ملفات محذوفة: ${Number(r.purged_cloud_files || 0)}، بصمات خام مفرّغة: ${Number(r.cleared_feature_snapshots || 0)}، صفوف ML مقلّصة: ${Number(r.pruned_ml_experiences || 0)}، مهام قديمة: ${Number(r.pruned_old_jobs || 0)}، مخلفات مؤقتة: ${Number(r.purged_tmp_artifacts || 0)}).`
+        `تم التدريب والتطهير العميق بنجاح ✓ (ملفات محذوفة: ${Number(r.purged_cloud_files || 0)}، أجزاء سحابية يتيمة: ${Number(r.purged_cloud_tmp_blobs || 0)}، بصمات خام مفرّغة: ${Number(r.cleared_feature_snapshots || 0)}، صفوف ML مقلّصة: ${Number(r.pruned_ml_experiences || 0)}، مهام قديمة: ${Number(r.pruned_old_jobs || 0)}، مخلفات مؤقتة: ${Number(r.purged_tmp_artifacts || 0)}).`
       );
       await load();
     } catch (err) {
@@ -231,10 +231,24 @@ export default function PlatformTab() {
           </div>
 
           {diag.ephemeral_warning && (
-            <div className="rounded-xl bg-amber-500/15 border border-amber-400/40 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-200">
+            <div className="rounded-xl bg-amber-500/15 border border-amber-400/40 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-200 space-y-1">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
-              <div>
-                <strong>تنبيه التخزين المؤقت على Vercel:</strong> التخزين السحابي (Blob / S3) غير مهيأ بالكامل بعد، ما يعني أن الملفات المؤقتة على `/tmp` قد تزول بعد انتهاء الجلسة. يُوصى بربط `BLOB_READ_WRITE_TOKEN` أو S3 متوافق لحفظ التلاوات بأمان.
+              <div className="space-y-1">
+                {diag.db_ephemeral_warning && (
+                  <div>
+                    <strong>تنبيه قاعدة البيانات المؤقتة:</strong> يعمل الخادم حالياً على SQLite محلية بدلاً من PostgreSQL (`DATABASE_URL`)، ما يعني أن البيانات والإعدادات قد تزول عند إعادة نشر الحاوية.
+                  </div>
+                )}
+                {diag.storage_ephemeral_warning && (
+                  <div>
+                    <strong>تنبيه التخزين السحابي للصوتيات:</strong> التخزين السحابي (`BLOB_READ_WRITE_TOKEN` أو S3/R2) غير مهيأ بعد، ما يعني أن الصوتيات المحفوظة محلياً قد تزول عند إعادة التشغيل.
+                  </div>
+                )}
+                {!diag.db_ephemeral_warning && !diag.storage_ephemeral_warning && (
+                  <div>
+                    <strong>تنبيه التخزين المؤقت:</strong> يُوصى بربط قاعدة بيانات PostgreSQL وتخزين سحابي (Blob أو S3) لضمان ثبات الملفات والإعدادات.
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -307,7 +321,7 @@ export default function PlatformTab() {
             </button>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 text-xs">
             <div className="rounded-xl bg-[#051a13] p-3 border border-[#1db983]/20">
               <div className="text-[#8cb6a3]">بصمات خام بالانتظار</div>
               <div className="font-extrabold text-[#f4df9b] mt-1 tabular-nums">{storageStats.debris.jobs_with_features}</div>
@@ -323,6 +337,10 @@ export default function PlatformTab() {
             <div className="rounded-xl bg-[#051a13] p-3 border border-[#1db983]/20">
               <div className="text-[#8cb6a3]">أجزاء رفع يتيمة</div>
               <div className="font-extrabold text-amber-300 mt-1 tabular-nums">{storageStats.debris.orphan_upload_chunks}</div>
+            </div>
+            <div className="rounded-xl bg-[#051a13] p-3 border border-[#1db983]/20">
+              <div className="text-[#8cb6a3]">مؤقتات Blob/S3</div>
+              <div className="font-extrabold text-sky-300 mt-1 tabular-nums">{storageStats.debris.cloud_tmp_blobs_count ?? 0}</div>
             </div>
             <div className="rounded-xl bg-[#051a13] p-3 border border-[#1db983]/20">
               <div className="text-[#8cb6a3]">تحققات/حدود منتهية</div>

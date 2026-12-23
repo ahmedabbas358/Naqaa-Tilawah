@@ -4,6 +4,7 @@ import math
 import os
 import py_compile
 import random
+import subprocess
 import sys
 import tempfile
 import types
@@ -624,6 +625,117 @@ class TestDownloaderHelpers(unittest.TestCase):
         self.assertEqual(downloader._extract_video_id("https://www.youtube.com/shorts/abcdef12345"), "abcdef12345")
         self.assertEqual(downloader._extract_video_id("https://www.youtube.com/live/xyz98765432"), "xyz98765432")
         self.assertIsNone(downloader.download_audio_from_url("not a url"))
+
+
+class TestCustomTrimAndAppReliability(unittest.TestCase):
+    def test_normalize_trim_ranges_merges_overlaps_and_clamps(self):
+        from processor import normalize_trim_ranges
+        rngs = normalize_trim_ranges(
+            [
+                {"start_sec": 6.0, "end_sec": 9.5},
+                {"start_sec": -2.0, "end_sec": 2.5},
+                {"start_sec": 2.0, "end_sec": 4.0},
+                {"start_sec": 5.0, "end_sec": 5.1},  # too short (<0.3s)
+            ],
+            total_ms=8000,
+        )
+        self.assertEqual(rngs, [(0, 4000), (6000, 8000)])
+
+    def test_real_ffmpeg_custom_trim_merged_and_separate_with_peaks(self):
+        import shutil
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg not installed")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_wav = os.path.join(tmpdir, "sample_10s.wav")
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+                    "-ar", "44100", "-ac", "1", src_wav,
+                ],
+                check=True,
+                timeout=30,
+            )
+            proc = PrayerProcessor({
+                "quality": "medium",
+                "output_format": "mp3",
+                "silence_gap": 0.4,
+                "enforce_telegram_limit": False,
+            })
+            # Merged overlapping + disjoint ranges -> 2 clean segments: [0.5-3.0] and [6.0-8.0] = 4.5s + 0.4s gap
+            merged_out = proc.process_custom_trim(
+                src_wav, "تجربة_قص", tmpdir,
+                ranges=[
+                    {"start_sec": 6.0, "end_sec": 8.0},
+                    {"start_sec": 0.5, "end_sec": 2.0},
+                    {"start_sec": 1.5, "end_sec": 3.0},
+                ],
+                merged=True,
+            )
+            self.assertEqual(len(merged_out), 1)
+            dur_s = proc._get_duration_ms(merged_out[0]) / 1000.0
+            self.assertAlmostEqual(dur_s, 4.9, delta=0.5)
+            self.assertEqual(proc.last_run_meta["engine_used"], "custom_trim")
+            self.assertEqual(proc.last_run_meta["kept_sec"], 4.5)
+            self.assertEqual(len(proc.last_run_meta["waveform_peaks"]), 64)
+            self.assertTrue(all(0 <= p <= 100 for p in proc.last_run_meta["waveform_peaks"]))
+
+            # Separate mode -> 2 independent clips
+            sep_out = proc.process_custom_trim(
+                src_wav, "تجربة_مفصل", tmpdir,
+                ranges=[
+                    {"start_sec": 0.5, "end_sec": 2.5},
+                    {"start_sec": 6.0, "end_sec": 8.5},
+                ],
+                merged=False,
+            )
+            self.assertEqual(len(sep_out), 2)
+            self.assertAlmostEqual(proc._get_duration_ms(sep_out[0]) / 1000.0, 2.0, delta=0.4)
+            self.assertAlmostEqual(proc._get_duration_ms(sep_out[1]) / 1000.0, 2.5, delta=0.4)
+
+    def test_enforce_telegram_limit_disabled_for_app_jobs(self):
+        proc_app = PrayerProcessor({"enforce_telegram_limit": False})
+        proc_tg = PrayerProcessor({"enforce_telegram_limit": True})
+        with patch.object(proc_app, "_enforce_telegram_limit") as m_app:
+            self.assertEqual(proc_app._maybe_limit_output("big.flac"), ["big.flac"])
+            m_app.assert_not_called()
+        with patch.object(proc_tg, "_enforce_telegram_limit", return_value=["big.mp3"]) as m_tg:
+            self.assertEqual(proc_tg._maybe_limit_output("big.flac"), ["big.mp3"])
+            m_tg.assert_called_once_with("big.flac")
+
+    def test_build_output_preserves_chronological_segment_order(self):
+        proc = PrayerProcessor({"output_format": "mp3", "enforce_telegram_limit": False})
+
+        def fake_expand(seg_s, seg_e, islands, frame_db, hop_ms, max_pause_ms=3000):
+            # Force segment 0 & 2 to split into 2 sub-ranges while segment 1 stays 1 sub-range
+            if seg_s in (0, 20000):
+                return [(seg_s, seg_s + 2000), (seg_s + 4000, seg_e)]
+            return [(seg_s, seg_e)]
+
+        def fake_export(filepath, ranges, out_path, **kwargs):
+            return True
+
+        def fake_batch(filepath, ranges, out_paths, **kwargs):
+            return list(out_paths)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("processor.compress_dead_air_ranges", side_effect=fake_expand):
+                with patch.object(proc, "_export_ranges_single_pass", side_effect=fake_export):
+                    with patch.object(proc, "_extract_batch_to_files", side_effect=fake_batch):
+                        files = proc._build_output(
+                            "in.wav",
+                            [(0, 8000), (10000, 18000), (20000, 28000)],
+                            ["الفلق", "الناس", "الإخلاص"],
+                            "صلاة",
+                            tmpdir,
+                            merged=False,
+                            label="الركعة",
+                            acoustic_ctx={"islands": [(0, 1)], "frame_db": [-10.0]},
+                        )
+        self.assertEqual(len(files), 3)
+        self.assertIn("الركعة_1", os.path.basename(files[0]))
+        self.assertIn("الركعة_2", os.path.basename(files[1]))
+        self.assertIn("الركعة_3", os.path.basename(files[2]))
 
 
 if __name__ == "__main__":

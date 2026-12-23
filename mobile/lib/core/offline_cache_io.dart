@@ -63,7 +63,7 @@ class OfflineAudioCache {
   static Future<String?> findExistingLocalPath(String jobId, String filename) async {
     try {
       final f = _targetFile(jobId, filename);
-      if (f.existsSync() && f.lengthSync() > 4096) {
+      if (f.existsSync() && f.lengthSync() > 256) {
         return f.path;
       }
     } catch (_) {}
@@ -80,7 +80,7 @@ class OfflineAudioCache {
           final files = entity
               .listSync()
               .whereType<File>()
-              .where((f) => !f.path.endsWith('.part') && f.lengthSync() > 4096);
+              .where((f) => !f.path.endsWith('.part') && f.lengthSync() > 256);
           if (files.isNotEmpty) {
             final name = entity.path.split(Platform.pathSeparator).last;
             if (name.isNotEmpty) ids.add(name);
@@ -99,7 +99,7 @@ class OfflineAudioCache {
   }) async {
     final file = _targetFile(jobId, filename);
     await file.parent.create(recursive: true);
-    if (await file.exists() && await file.length() > 4096) {
+    if (await file.exists() && await file.length() > 256) {
       onProgress?.call(1.0);
       return file.path;
     }
