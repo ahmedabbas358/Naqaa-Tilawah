@@ -81,7 +81,17 @@ jobs:
 
       - name: Build Android APKs & App Bundle
         working-directory: mobile
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > /tmp/naqaa-upload.jks
+            export ANDROID_KEYSTORE_PATH="/tmp/naqaa-upload.jks"
+            echo "Android Play release signing enabled."
+          fi
           VER="${{ needs.resolve-version.outputs.version }}"
           BN="${{ needs.resolve-version.outputs.build_number }}"
           API="${{ needs.resolve-version.outputs.api_base }}"

@@ -108,6 +108,10 @@ export default function SubscriptionsHubTab({
 
   // Gateway settings draft
   const [gwDraft, setGwDraft] = useState<RemoteConfig | null>(snapshot?.config || null);
+  const [gpSaJson, setGpSaJson] = useState("");
+  const [gpManualUid, setGpManualUid] = useState("");
+  const [gpManualSku, setGpManualSku] = useState("naqaa_pro_yearly");
+  const [gpManualToken, setGpManualToken] = useState("");
 
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
@@ -319,6 +323,89 @@ export default function SubscriptionsHubTab({
     }
   }
 
+  async function switchBillingMode(mode: "free_open" | "web_and_licenses" | "google_play_live") {
+    setBusy(true);
+    setMsg("");
+    setErr("");
+    try {
+      const res = await adminApi.setBillingMode(mode);
+      onConfigSaved(res.config);
+      setGwDraft(res.config);
+      await onReloadAll();
+      await refreshBilling();
+      const labels = {
+        free_open: "تم التبديل للوضع المجاني المفتوح وتجميد الدفع مؤقتاً ✓",
+        web_and_licenses: "تم تفعيل وضع الدفع الحالي (مفاتيح الترخيص + بوابة الويب، مع إغلاق Google Play حتى الرفع) ✓",
+        google_play_live: "تم تفعيل استقبال اشتراكات Google Play حياً عبر التطبيق ✓",
+      };
+      setMsg(labels[mode]);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "تعذر تبديل وضع الفوترة.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveGoogleSa() {
+    if (!gpSaJson.trim()) {
+      setErr("الصق محتوى ملف Google Play Service Account JSON أولاً.");
+      return;
+    }
+    setBusy(true);
+    setMsg("");
+    setErr("");
+    try {
+      const res = await adminApi.saveGooglePlayCredentials(gpSaJson.trim());
+      setGpSaJson("");
+      await refreshBilling();
+      setMsg(res.message);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "تعذر حفظ حساب خدمة Google Play.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTestGooglePlay() {
+    setBusy(true);
+    setMsg("");
+    setErr("");
+    try {
+      const res = await adminApi.testGooglePlayConnection();
+      setMsg(res.message);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "فشل اختبار الاتصال مع Google Play API.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleVerifyGoogleManual() {
+    if (!gpManualUid.trim() || !gpManualToken.trim()) {
+      setErr("أدخل معرّف المستخدم ورمز شراء Google Play (purchase_token).");
+      return;
+    }
+    setBusy(true);
+    setMsg("");
+    setErr("");
+    try {
+      const res = await adminApi.verifyGooglePlayManual({
+        user_id: gpManualUid.trim(),
+        product_id: gpManualSku.trim() || "naqaa_pro_yearly",
+        purchase_token: gpManualToken.trim(),
+        is_subscription: !gpManualSku.toLowerCase().includes("lifetime"),
+      });
+      setGpManualToken("");
+      await onReloadAll();
+      await refreshBilling();
+      setMsg(res.message);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "تعذر التحقق من إيصال Google Play.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const reports = localSnap?.reports;
   const gateways = localSnap?.gateways;
   const subscribers = localSnap?.subscribers || [];
@@ -378,32 +465,74 @@ export default function SubscriptionsHubTab({
         </div>
       </div>
 
-      {/* Store-Review Safety Banner */}
-      <div className="rounded-2xl bg-[#072017]/90 border border-[#dfb953]/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex items-center gap-2.5 text-[#f4df9b]">
-          <Lock className="w-4 h-4 shrink-0 text-[#dfb953]" />
-          <span>
-            <strong>حماية نشر المتاجر:</strong> بوابة الدفع عبر{" "}
-            <span className="font-mono">Google Play</span>{" "}
-            {gateways?.google_play.enabled ? (
-              <span className="text-emerald-300 font-bold">مفعّلة حياً</span>
-            ) : (
-              <span className="text-amber-300 font-bold">مغلقة حالياً من التحكم</span>
-            )}{" "}
-            · ووضع الربح العام{" "}
-            {gateways?.monetization_enabled && !gateways?.payments_frozen ? (
-              <span className="text-emerald-300 font-bold">نشط</span>
-            ) : (
-              <span className="text-sky-300 font-bold">مغلق (التطبيق يعمل بسلاسة دون حواجز دفع)</span>
-            )}
-          </span>
+      {/* Store-Review Safety Banner + 1-Click Mode Switcher */}
+      <div className="rounded-2xl bg-[#072017]/90 border border-[#dfb953]/30 px-4 py-3.5 space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-[#f4df9b]">
+            <Lock className="w-4 h-4 shrink-0 text-[#dfb953]" />
+            <span>
+              <strong>حماية نشر المتاجر:</strong> بوابة الدفع عبر{" "}
+              <span className="font-mono">Google Play</span>{" "}
+              {gateways?.google_play.enabled ? (
+                <span className="text-emerald-300 font-bold">مفعّلة حياً</span>
+              ) : (
+                <span className="text-amber-300 font-bold">مغلقة حالياً من التحكم</span>
+              )}{" "}
+              · ووضع الربح العام{" "}
+              {gateways?.monetization_enabled && !gateways?.payments_frozen ? (
+                <span className="text-emerald-300 font-bold">نشط</span>
+              ) : (
+                <span className="text-sky-300 font-bold">مغلق (التطبيق يعمل بسلاسة دون حواجز دفع)</span>
+              )}
+            </span>
+          </div>
+          <button
+            onClick={() => setSection("gateways")}
+            className="px-3 py-1 rounded-lg bg-[#0d3325] border border-[#1db983]/35 text-[#e6f0eb] hover:border-[#dfb953] font-bold"
+          >
+            ضبط البوابات & Google Play
+          </button>
         </div>
-        <button
-          onClick={() => setSection("gateways")}
-          className="px-3 py-1 rounded-lg bg-[#0d3325] border border-[#1db983]/35 text-[#e6f0eb] hover:border-[#dfb953] font-bold"
-        >
-          ضبط البوابات & Google Play
-        </button>
+
+        <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#1db983]/15">
+          <span className="text-[#9ac3b0] font-semibold">تبديل الوضع السريع:</span>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => switchBillingMode("free_open")}
+            className={`px-3 py-1.5 rounded-xl font-bold border transition ${
+              !gateways?.monetization_enabled || gateways?.payments_frozen
+                ? "bg-sky-500/20 text-sky-200 border-sky-400/45"
+                : "bg-[#051a13] text-[#9ac3b0] border-[#1db983]/20 hover:border-sky-400/40"
+            }`}
+          >
+            1) وضع مجاني مفتوح (بدون دفع)
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => switchBillingMode("web_and_licenses")}
+            className={`px-3 py-1.5 rounded-xl font-bold border transition ${
+              gateways?.monetization_enabled && !gateways?.payments_frozen && !gateways?.google_play.enabled
+                ? "bg-amber-500/20 text-[#f4df9b] border-[#dfb953]/50"
+                : "bg-[#051a13] text-[#9ac3b0] border-[#1db983]/20 hover:border-[#dfb953]/40"
+            }`}
+          >
+            2) الوضع الحالي (مفاتيح + ويب · Google Play مغلق)
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => switchBillingMode("google_play_live")}
+            className={`px-3 py-1.5 rounded-xl font-bold border transition ${
+              gateways?.monetization_enabled && !gateways?.payments_frozen && gateways?.google_play.enabled
+                ? "bg-emerald-500/25 text-emerald-200 border-emerald-400/50"
+                : "bg-[#051a13] text-[#9ac3b0] border-[#1db983]/20 hover:border-emerald-400/40"
+            }`}
+          >
+            3) وضع متجر Google Play حيّ
+          </button>
+        </div>
       </div>
 
       {/* Section Tabs */}
@@ -1231,6 +1360,103 @@ export default function SubscriptionsHubTab({
                   onChange={(e) => setGwDraft({ ...gwDraft, google_play_sku_b2b: e.target.value })}
                   className="w-full rounded-xl bg-[#051a13] border border-[#1db983]/30 px-3 py-2 text-[#f7f4ec] font-mono"
                 />
+              </div>
+            </div>
+
+            {/* Google Play Service Account Vault + Test + RTDN + Manual Receipt Receiver */}
+            <div className="rounded-xl bg-[#051a13] border border-[#1db983]/25 p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-bold text-[#f4df9b]">
+                  خزنة حساب خدمة Google Play (Service Account JSON) واختبار الربط
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleTestGooglePlay}
+                    className="px-3 py-1.5 rounded-lg bg-[#0d3325] border border-emerald-400/40 text-emerald-200 font-bold hover:brightness-110"
+                  >
+                    اختبار الاتصال الفعلي مع Google Play API
+                  </button>
+                  {gateways.google_play.credentials_configured && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        adminApi
+                          .clearGooglePlayCredentials()
+                          .then(async (r) => {
+                            setMsg(r.message);
+                            await refreshBilling();
+                          })
+                          .catch((e) => setErr(e.message));
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-rose-500/20 text-rose-200 font-bold"
+                    >
+                      مسح المفتاح المحفوظ
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-col md:flex-row gap-2 items-stretch">
+                <textarea
+                  rows={2}
+                  dir="ltr"
+                  value={gpSaJson}
+                  onChange={(e) => setGpSaJson(e.target.value)}
+                  placeholder='الصق محتوى ملف google-play-service-account.json هنا لحفظه بأمان في الخزنة (بدلاً من Vercel Env إذا أردت)...'
+                  className="flex-1 rounded-xl bg-[#04150f] border border-[#1db983]/25 p-2.5 text-[11px] font-mono text-[#e6f0eb]"
+                />
+                <button
+                  type="button"
+                  disabled={busy || !gpSaJson.trim()}
+                  onClick={handleSaveGoogleSa}
+                  className="btn-emerald px-4 py-2 rounded-xl text-white font-bold whitespace-nowrap disabled:opacity-45"
+                >
+                  حفظ حساب الخدمة
+                </button>
+              </div>
+              <div className="rounded-lg bg-[#041811] border border-[#1db983]/20 px-3 py-2 text-[11px] text-[#9ac3b0]" dir="ltr">
+                Google Play RTDN (Pub/Sub Cancellation & Renewal Webhook):{" "}
+                {(process.env.NEXT_PUBLIC_API_URL || (typeof window !== "undefined" ? window.location.origin : "https://naqaa-tilawah.vercel.app")).replace(/\/+$/, "")}
+                /api/v1/webhooks/google-play
+              </div>
+
+              <div className="pt-2 border-t border-[#1db983]/15 grid grid-cols-1 md:grid-cols-4 gap-2 items-center">
+                <select
+                  value={gpManualUid}
+                  onChange={(e) => setGpManualUid(e.target.value)}
+                  className="rounded-lg bg-[#041811] border border-[#1db983]/25 px-2.5 py-2 text-[#f7f4ec]"
+                >
+                  <option value="">-- تلقي/تفعيل إيصال Play لمستخدم --</option>
+                  {nonAdminUsers.map((u) => (
+                    <option key={u.user_id} value={u.user_id}>
+                      {u.display_name} ({u.user_id})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  dir="ltr"
+                  value={gpManualSku}
+                  onChange={(e) => setGpManualSku(e.target.value)}
+                  placeholder="naqaa_pro_yearly"
+                  className="rounded-lg bg-[#041811] border border-[#1db983]/25 px-2.5 py-2 text-[#f7f4ec] font-mono"
+                />
+                <input
+                  dir="ltr"
+                  value={gpManualToken}
+                  onChange={(e) => setGpManualToken(e.target.value)}
+                  placeholder="Google Play purchaseToken..."
+                  className="rounded-lg bg-[#041811] border border-[#1db983]/25 px-2.5 py-2 text-[#f7f4ec] font-mono"
+                />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleVerifyGoogleManual}
+                  className="rounded-lg bg-[#0b3828] border border-[#dfb953]/40 px-3 py-2 text-[#f4df9b] font-bold hover:bg-[#104934]"
+                >
+                  فحص وتلقي إيصال Google Play
+                </button>
               </div>
             </div>
           </div>

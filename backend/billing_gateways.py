@@ -38,8 +38,37 @@ def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
+_KV_SA_PROVIDER = None
+
+
+def set_kv_service_account_provider(fn):
+    """Register optional vault/KV callback for loading admin-uploaded Google Play SA JSON."""
+    global _KV_SA_PROVIDER
+    _KV_SA_PROVIDER = fn
+
+
+def validate_google_service_account_json(raw_json: str) -> tuple[Optional[dict], str]:
+    """Parse and cryptographically validate a Google Play Service Account JSON key."""
+    clean = (raw_json or "").strip()
+    if not clean:
+        return None, "محتوى حساب خدمة Google Play فارغ."
+    try:
+        parsed = json.loads(clean)
+    except Exception:
+        return None, "صيغة JSON غير صالحة لملف حساب الخدمة."
+    if not isinstance(parsed, dict) or not parsed.get("client_email") or not parsed.get("private_key"):
+        return None, "يجب أن يحتوي الملف على client_email و private_key."
+    try:
+        from cryptography.hazmat.primitives import serialization
+        pem = str(parsed["private_key"]).replace("\\n", "\n").encode("utf-8")
+        serialization.load_pem_private_key(pem, password=None)
+    except Exception:
+        return None, "المفتاح الخاص RSA داخل ملف الخدمة غير صالح."
+    return parsed, ""
+
+
 def _load_google_service_account() -> Optional[dict]:
-    """Load Google Play Service Account credentials from env (raw JSON or base64 JSON)."""
+    """Load Google Play Service Account credentials from env or encrypted admin KV vault."""
     raw = os.getenv("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON", "").strip()
     if not raw:
         b64 = os.getenv("GOOGLE_PLAY_SERVICE_ACCOUNT_B64", "").strip()
@@ -48,6 +77,15 @@ def _load_google_service_account() -> Optional[dict]:
                 raw = base64.b64decode(b64).decode("utf-8")
             except Exception:
                 return None
+    if not raw and callable(_KV_SA_PROVIDER):
+        try:
+            kv_val = _KV_SA_PROVIDER()
+            if isinstance(kv_val, dict) and kv_val.get("client_email") and kv_val.get("private_key"):
+                return kv_val
+            if isinstance(kv_val, str) and kv_val.strip():
+                raw = kv_val.strip()
+        except Exception:
+            pass
     if not raw:
         return None
     try:
@@ -61,6 +99,58 @@ def _load_google_service_account() -> Optional[dict]:
 
 def is_google_play_credentials_configured() -> bool:
     return _load_google_service_account() is not None
+
+
+def test_google_play_connection() -> tuple[bool, dict, str]:
+    """Verify live RS256 OAuth2 token exchange against Google Play Publisher API."""
+    sa = _load_google_service_account()
+    if not sa:
+        return False, {}, "لم يتم ضبط بيانات حساب خدمة Google Play (من Vercel Env أو لوحة التحكم) بعد."
+    email = str(sa.get("client_email") or "")
+    masked = email
+    if "@" in email:
+        local, dom = email.split("@", 1)
+        masked = f"{local[:4]}***@{dom}"
+    tok, err = _fetch_google_access_token(sa)
+    if not tok:
+        return False, {"service_account_hint": masked}, err
+    return True, {"service_account_hint": masked, "token_acquired": True}, "تم الاتصال بمصادقة Google Play بنجاح ✓"
+
+
+def parse_google_rtdn_notification(raw_body: bytes) -> Optional[dict]:
+    """Decode Google Cloud Pub/Sub Real-Time Developer Notification payload safely."""
+    try:
+        envelope = json.loads(raw_body.decode("utf-8"))
+        msg = envelope.get("message") or {}
+        b64_data = str(msg.get("data") or "").strip()
+        if not b64_data:
+            return None
+        pad = "=" * ((4 - len(b64_data) % 4) % 4)
+        decoded = json.loads(base64.b64decode(b64_data + pad).decode("utf-8"))
+        if not isinstance(decoded, dict):
+            return None
+        pkg = str(decoded.get("packageName") or "").strip()
+        sub_notif = decoded.get("subscriptionNotification")
+        prod_notif = decoded.get("oneTimeProductNotification")
+        if isinstance(sub_notif, dict):
+            return {
+                "kind": "subscription",
+                "package_name": pkg,
+                "notification_type": int(sub_notif.get("notificationType", 0)),
+                "purchase_token": str(sub_notif.get("purchaseToken") or "").strip(),
+                "product_id": str(sub_notif.get("subscriptionId") or "").strip(),
+            }
+        if isinstance(prod_notif, dict):
+            return {
+                "kind": "one_time",
+                "package_name": pkg,
+                "notification_type": int(prod_notif.get("notificationType", 0)),
+                "purchase_token": str(prod_notif.get("purchaseToken") or "").strip(),
+                "product_id": str(prod_notif.get("sku") or "").strip(),
+            }
+        return {"kind": "test", "package_name": pkg, "notification_type": 0, "purchase_token": "", "product_id": ""}
+    except Exception:
+        return None
 
 
 def _sign_rs256_jwt(header: dict, claims: dict, private_key_pem: str) -> str:

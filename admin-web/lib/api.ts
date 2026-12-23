@@ -52,6 +52,9 @@ export interface RemoteConfig {
   free_offline_limit?: number;
   free_retention_days?: number;
   pro_retention_days?: number;
+  ephemeral_mode?: boolean;
+  ml_experience_max_rows?: number;
+  job_history_max_days?: number;
   monetization_enabled?: boolean;
   payments_frozen?: boolean;
   google_play_enabled?: boolean;
@@ -140,6 +143,30 @@ export interface PlatformStatusPayload {
     supported_output_formats: string[];
   };
   vercel_deployments: VercelDeploymentItem[];
+}
+
+export interface StorageDebrisStatus {
+  storage: {
+    provider: string;
+    vercel_blob_configured: boolean;
+    s3_configured: boolean;
+  };
+  debris: {
+    total_jobs: number;
+    jobs_with_features: number;
+    jobs_with_cloud_outputs: number;
+    orphan_upload_chunks: number;
+    expired_verifications: number;
+    rate_limit_entries: number;
+    ml_experience_rows: number;
+    tmp_artifacts_count: number;
+  };
+  policy: {
+    ephemeral_mode: boolean;
+    free_retention_days: number;
+    ml_experience_max_rows: number;
+    job_history_max_days: number;
+  };
 }
 
 export interface AuditLogEntry {
@@ -549,9 +576,17 @@ export const adminApi = {
       body: JSON.stringify({ message }),
     }),
 
-  purgeExpiredStorage: () =>
-    req<{ ok: boolean; purged_jobs: number }>("/api/v1/admin/storage/purge-expired", {
+  getStorageStatus: () => req<StorageDebrisStatus>("/api/v1/admin/storage/status"),
+
+  purgeExpiredStorage: (opts?: { retrain_first?: boolean; deep?: boolean }) =>
+    req<{
+      ok: boolean;
+      purged_jobs: number;
+      report?: Record<string, unknown>;
+      debris?: StorageDebrisStatus["debris"];
+    }>("/api/v1/admin/storage/purge-expired", {
       method: "POST",
+      body: JSON.stringify(opts || { retrain_first: true, deep: true }),
     }),
 
   releaseLicenseSeat: (keyCode: string, userId: string) =>
@@ -669,6 +704,56 @@ export const adminApi = {
       {
         method: "POST",
         body: JSON.stringify({ freeze, reason }),
+      }
+    ),
+
+  setBillingMode: (mode: "free_open" | "web_and_licenses" | "google_play_live") =>
+    req<{ ok: boolean; mode: string; config: RemoteConfig; gateways: PaymentGatewayStatus }>(
+      "/api/v1/admin/billing/set-mode",
+      {
+        method: "POST",
+        body: JSON.stringify({ mode }),
+      }
+    ),
+
+  saveGooglePlayCredentials: (serviceAccountJson: string) =>
+    req<{ ok: boolean; gateways: PaymentGatewayStatus; message: string }>(
+      "/api/v1/admin/billing/google-play/credentials",
+      {
+        method: "POST",
+        body: JSON.stringify({ action: "save", service_account_json: serviceAccountJson }),
+      }
+    ),
+
+  clearGooglePlayCredentials: () =>
+    req<{ ok: boolean; gateways: PaymentGatewayStatus; message: string }>(
+      "/api/v1/admin/billing/google-play/credentials",
+      {
+        method: "POST",
+        body: JSON.stringify({ action: "clear" }),
+      }
+    ),
+
+  testGooglePlayConnection: () =>
+    req<{ ok: boolean; info: Record<string, unknown>; message: string }>(
+      "/api/v1/admin/billing/google-play/test",
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    ),
+
+  verifyGooglePlayManual: (body: {
+    user_id: string;
+    product_id: string;
+    purchase_token: string;
+    is_subscription?: boolean;
+  }) =>
+    req<{ ok: boolean; user: AdminUser; transaction: PaymentTransaction; order_id: string; message: string }>(
+      "/api/v1/admin/billing/google-play/verify-manual",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
       }
     ),
 

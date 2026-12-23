@@ -66,17 +66,24 @@ from auth import (
 from billing_gateways import (
     get_payment_gateways_status,
     is_google_play_credentials_configured,
+    parse_google_rtdn_notification,
+    set_kv_service_account_provider,
+    test_google_play_connection,
+    validate_google_service_account_json,
     verify_google_play_purchase,
     verify_web_payment_signature,
 )
 from config import DOWNLOADS_DIR, OUTPUT_FORMAT_PRESETS
+from database import db as core_db
 from emailer import get_email_delivery_status, send_verification_email, validate_real_email
 from errors import sanitize_public_error
 from ml_benchmark import run_ml_benchmark
 from ml_engine import ml_engine
 from storage import delete_blob_urls, delete_job_files, get_storage_status, is_trusted_storage_url, resolve_local_job_file, upload_bytes_blob
 from store import DEFAULT_REMOTE_CONFIG, app_store
-from worker import record_app_feedback, restore_ml_from_store, run_audio_job, sync_ml_to_store
+from worker import count_local_tmp_debris, record_app_feedback, restore_ml_from_store, run_audio_job, sweep_local_tmp_debris, sync_ml_to_store
+
+set_kv_service_account_provider(lambda: app_store.get_system_kv("google_play_sa_secret"))
 
 
 def _ensure_ffmpeg():
@@ -437,9 +444,7 @@ def _decorate_job_urls(job: Optional[dict]) -> Optional[dict]:
 def _purge_expired_free_cloud_jobs(limit: int = 100) -> int:
     """Clean expired cloud/disk audio outputs of free-tier jobs older than free_retention_days."""
     cfg = app_store.get_all_config()
-    days = int(cfg.get("free_retention_days", 0) or 0)
-    if days <= 0:
-        return 0
+    days = int(cfg.get("free_retention_days", 1) or 0)
     expired = app_store.list_expired_free_jobs(days, limit=limit)
     purged = 0
     for j in expired:
@@ -452,12 +457,72 @@ def _purge_expired_free_cloud_jobs(limit: int = 100) -> int:
     return purged
 
 
+def run_ephemeral_hygiene_sweep(*, deep: bool = False, retrain_first: bool = False) -> dict:
+    """
+    Reclaim Vercel Postgres, Vercel Blob/S3, and /tmp storage cleanly:
+      1) Optionally retrain ML weights from accumulated experiences before pruning.
+      2) Clear absorbed/stale raw `features_json` snapshots after ML distillation.
+      3) Delete expired cloud audio files and obsolete failed/canceled/aged job records.
+      4) Remove orphaned chunked upload records, expired OTPs, rate-limit rows, and /tmp debris.
+    """
+    cfg = app_store.get_all_config()
+    retrained = False
+    if retrain_first:
+        try:
+            ml_engine.retrain(force_promote=False)
+            sync_ml_to_store()
+            retrained = True
+        except Exception:
+            pass
+
+    purged_files = _purge_expired_free_cloud_jobs(limit=250 if deep else 60)
+    ephemeral_on = bool(cfg.get("ephemeral_mode", True))
+    cleared_features = app_store.clear_stale_trained_features(
+        max_age_hours=(1 if deep else (6 if ephemeral_on else 24))
+    )
+    pruned_ml = core_db.prune_ml_experiences(
+        keep_latest=int(cfg.get("ml_experience_max_rows", 150) or 150)
+    )
+    if retrained or pruned_ml > 0:
+        sync_ml_to_store()
+
+    orphan_chunks = app_store.purge_abandoned_upload_chunks(max_age_sec=(300 if deep else 7200))
+    expired_auth = app_store.purge_expired_verifs_and_rate_limits(max_age_sec=(3600 if deep else 86400))
+
+    hist_days = int(cfg.get("job_history_max_days", 7) or 7)
+    old_jobs = app_store.list_prunable_old_jobs(
+        history_max_days=hist_days,
+        failed_max_hours=(1 if deep else 48),
+        limit=(200 if deep else 60),
+    )
+    pruned_jobs = 0
+    for oj in old_jobs:
+        try:
+            delete_job_files(oj["job_id"], oj.get("output_files", []))
+            app_store.delete_job(oj["job_id"])
+            pruned_jobs += 1
+        except Exception:
+            pass
+
+    tmp_cleaned = sweep_local_tmp_debris(max_age_sec=(60 if deep else 1800))
+    return {
+        "retrained": retrained,
+        "purged_cloud_files": purged_files,
+        "cleared_feature_snapshots": cleared_features,
+        "pruned_ml_experiences": pruned_ml,
+        "purged_orphan_chunks": orphan_chunks,
+        "purged_expired_auth_rows": expired_auth,
+        "pruned_old_jobs": pruned_jobs,
+        "purged_tmp_artifacts": tmp_cleaned,
+    }
+
+
 def _maybe_auto_purge_cloud_files():
     try:
         last_ts = float(app_store.get_system_kv("last_cloud_purge_at", 0) or 0)
-        if time.time() - last_ts >= 21600:
+        if time.time() - last_ts >= 900:
             app_store.set_system_kv("last_cloud_purge_at", time.time())
-            _purge_expired_free_cloud_jobs(limit=40)
+            run_ephemeral_hygiene_sweep(deep=False, retrain_first=False)
     except Exception:
         pass
 
@@ -1619,11 +1684,108 @@ async def billing_payment_webhook(
     }
 
 
+@app.post("/api/v1/webhooks/google-play")
+async def google_play_rtdn_webhook(
+    request: Request,
+    token: Optional[str] = None,
+    x_goog_channel_token: Optional[str] = Header(default=None),
+):
+    """Receive Google Play Real-Time Developer Notifications (Cloud Pub/Sub) for renewals & cancellations."""
+    expected_tok = os.getenv("GOOGLE_PLAY_RTDN_SECRET", "").strip()
+    if expected_tok:
+        provided = (x_goog_channel_token or token or "").strip()
+        if not provided or not hmac.compare_digest(provided, expected_tok):
+            raise HTTPException(status_code=401, detail="رمز توثيق Google Play RTDN غير صالح.")
+
+    raw_body = await request.body()
+    ev = parse_google_rtdn_notification(raw_body)
+    if not ev:
+        raise HTTPException(status_code=400, detail="حمولة إشعار Google Play غير صالحة.")
+
+    if ev.get("kind") == "test" or not ev.get("purchase_token"):
+        return {"ok": True, "acknowledged": True, "kind": "test"}
+
+    cfg = app_store.get_all_config()
+    pkg = ev.get("package_name") or str(cfg.get("google_play_package_name") or "com.naqaatilawah.naqaa_tilawah")
+    ntype = int(ev.get("notification_type", 0))
+    ptoken = ev["purchase_token"]
+    sku = ev.get("product_id") or str(cfg.get("google_play_sku_yearly") or "naqaa_pro_yearly")
+    tok_hash = hashlib.sha256(ptoken.encode("utf-8")).hexdigest()[:40]
+
+    # Google Play RTDN types: 3=CANCELED, 12=REVOKED, 13=EXPIRED (and 20=SUBSCRIPTION_PENDING_PURCHASE_CANCELED)
+    if ev["kind"] == "subscription" and ntype in (3, 12, 13):
+        tx = app_store.find_latest_transaction_by_token_hash(tok_hash)
+        revoked_uid = ""
+        if tx and tx.get("user_id"):
+            revoked_uid = tx["user_id"]
+            if tx.get("status") == "completed":
+                app_store.cancel_or_refund_transaction(
+                    tx["tx_id"],
+                    action="refunded" if ntype == 12 else "cancelled",
+                    reason=f"Google Play RTDN (#{ntype})",
+                    actor_admin="google_play_rtdn",
+                )
+            else:
+                app_store.revoke_user_subscription(
+                    revoked_uid,
+                    reason=f"Google Play RTDN (#{ntype})",
+                    actor_admin="google_play_rtdn",
+                )
+        app_store.record_audit_log(
+            "google_play_rtdn_revoke",
+            actor_id="google_play_rtdn",
+            target=revoked_uid or sku,
+            details={"notification_type": ntype, "product_id": sku},
+            ip_addr=_client_ip(request),
+        )
+        return {"ok": True, "action": "revoked", "user_id": revoked_uid}
+
+    # Renewals / Recoveries / Re-purchases (1=RECOVERED, 2=RENEWED, 4=PURCHASED, 7=RESTARTED)
+    if ev["kind"] == "subscription" and ntype in (1, 2, 4, 7):
+        ok, details, _ = verify_google_play_purchase(
+            package_name=pkg,
+            product_id=sku,
+            purchase_token=ptoken,
+            is_subscription=True,
+        )
+        tx = app_store.find_latest_transaction_by_token_hash(tok_hash)
+        if ok and tx and tx.get("user_id"):
+            app_store.grant_vip_subscription(
+                tx["user_id"],
+                duration_days=int(details.get("duration_days") or 30),
+                vip_source="google_play",
+                vip_plan=tx.get("plan_id") or "yearly",
+                expires_at=details.get("expires_at"),
+            )
+            return {"ok": True, "action": "extended", "user_id": tx["user_id"]}
+
+    return {"ok": True, "acknowledged": True, "notification_type": ntype}
+
+
 @app.put("/api/v1/users/me/settings")
 def update_my_settings(body: SettingsUpdateIn, user: dict = Depends(get_active_user)):
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
     updated = app_store.update_user_settings(user["user_id"], updates)
     return {"user": updated}
+
+
+@app.delete("/api/v1/users/me/data")
+def delete_my_ephemeral_data(request: Request, user: dict = Depends(get_active_user)):
+    """Google Play Data Deletion Compliance: erase all user's server jobs and cloud files immediately."""
+    if user.get("role") == "admin":
+        raise HTTPException(status_code=400, detail="حذف البيانات الفوري مخصص لأجهزة وتلاوات المستخدمين.")
+    jobs = app_store.list_user_all_jobs(user["user_id"])
+    for j in jobs:
+        delete_job_files(j["job_id"], j.get("output_files", []))
+    deleted_count = app_store.delete_user_all_jobs(user["user_id"])
+    app_store.record_audit_log(
+        "user_self_data_delete",
+        actor_id=user["user_id"],
+        target=user["user_id"],
+        details={"deleted_jobs": deleted_count},
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "deleted_jobs": deleted_count, "message": "تم مسح جميع ملفاتك وسجل معالجاتك من الخادم نهائياً ✓"}
 
 
 # ═══════════════════════════════════════
@@ -2682,11 +2844,207 @@ def admin_list_jobs(status: str = "all", limit: int = 50, _admin: dict = Depends
     return {"jobs": [_decorate_job_urls(j) for j in app_store.list_jobs(user_id=None, status=status, limit=min(100, limit))]}
 
 
+@app.get("/api/v1/admin/storage/status")
+def admin_get_storage_status(_admin: dict = Depends(require_admin)):
+    """Inspect real-time DB debris, ML buffer size, local temp artifacts, and cloud storage posture."""
+    debris = app_store.get_storage_debris_metrics()
+    debris["ml_experience_rows"] = core_db.count_ml_experiences()
+    debris["tmp_artifacts_count"] = count_local_tmp_debris()
+    cfg = app_store.get_all_config()
+    return {
+        "storage": get_storage_status(),
+        "debris": debris,
+        "policy": {
+            "ephemeral_mode": bool(cfg.get("ephemeral_mode", True)),
+            "free_retention_days": int(cfg.get("free_retention_days", 1) or 0),
+            "ml_experience_max_rows": int(cfg.get("ml_experience_max_rows", 150) or 150),
+            "job_history_max_days": int(cfg.get("job_history_max_days", 7) or 7),
+        },
+    }
+
+
 @app.post("/api/v1/admin/storage/purge-expired")
-def admin_purge_expired_storage(_admin: dict = Depends(require_admin)):
-    """Delete expired cloud/disk files of free-tier jobs older than free_retention_days."""
-    purged = _purge_expired_free_cloud_jobs(limit=250)
-    return {"ok": True, "purged_jobs": purged}
+def admin_purge_expired_storage(
+    body: Optional[dict] = None,
+    _admin: dict = Depends(require_admin),
+):
+    """Run deep ephemeral hygiene: optional ML retrain, ML buffer pruning, feature wiping & leftover cleanup."""
+    opts = body or {}
+    report = run_ephemeral_hygiene_sweep(
+        deep=bool(opts.get("deep", True)),
+        retrain_first=bool(opts.get("retrain_first", True)),
+    )
+    debris = app_store.get_storage_debris_metrics()
+    debris["ml_experience_rows"] = core_db.count_ml_experiences()
+    debris["tmp_artifacts_count"] = count_local_tmp_debris()
+    return {
+        "ok": True,
+        "purged_jobs": report["purged_cloud_files"] + report["pruned_old_jobs"],
+        "report": report,
+        "debris": debris,
+    }
+
+
+@app.post("/api/v1/admin/billing/set-mode")
+def admin_set_billing_mode(
+    body: dict,
+    request: Request,
+    admin_user: dict = Depends(require_admin),
+):
+    """Unified billing mode switch: 'free_open' | 'web_and_licenses' | 'google_play_live'."""
+    mode = str((body or {}).get("mode") or "").strip().lower()
+    if mode not in ("free_open", "web_and_licenses", "google_play_live"):
+        raise HTTPException(status_code=400, detail="وضع الفوترة غير معروف.")
+
+    if mode == "free_open":
+        patch = {
+            "monetization_enabled": False,
+            "payments_frozen": True,
+            "google_play_enabled": False,
+            "apple_iap_enabled": False,
+            "web_checkout_enabled": False,
+        }
+    elif mode == "web_and_licenses":
+        patch = {
+            "monetization_enabled": True,
+            "payments_frozen": False,
+            "google_play_enabled": False,
+            "apple_iap_enabled": False,
+            "web_checkout_enabled": True,
+            "license_keys_enabled": True,
+        }
+    else:
+        patch = {
+            "monetization_enabled": True,
+            "payments_frozen": False,
+            "google_play_enabled": True,
+            "license_keys_enabled": True,
+        }
+
+    updated = app_store.update_config(patch)
+    app_store.record_audit_log(
+        "admin_billing_mode_switch",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target="billing_gateways",
+        details={"mode": mode},
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "mode": mode, "config": updated, "gateways": get_payment_gateways_status(updated)}
+
+
+@app.post("/api/v1/admin/billing/google-play/credentials")
+def admin_save_google_play_credentials(
+    body: dict,
+    request: Request,
+    admin_user: dict = Depends(require_admin),
+):
+    """Save or clear Google Play Service Account JSON inside Admin KV vault securely (never leaked back)."""
+    action = str((body or {}).get("action") or "save").strip().lower()
+    if action == "clear":
+        app_store.delete_system_kv("google_play_sa_secret")
+        app_store.record_audit_log(
+            "admin_google_play_sa_clear",
+            actor_id=admin_user["user_id"],
+            actor_email=admin_user.get("email") or "",
+            target="google_play",
+            ip_addr=_client_ip(request),
+        )
+        return {"ok": True, "gateways": get_payment_gateways_status(app_store.get_all_config()), "message": "تم مسح مفتاح Google Play من الخزنة."}
+
+    raw_json = str((body or {}).get("service_account_json") or "").strip()
+    parsed, err = validate_google_service_account_json(raw_json)
+    if not parsed:
+        raise HTTPException(status_code=400, detail=err)
+
+    app_store.set_system_kv("google_play_sa_secret", parsed)
+    app_store.record_audit_log(
+        "admin_google_play_sa_save",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target="google_play",
+        details={"client_email_prefix": str(parsed.get("client_email", ""))[:12]},
+        ip_addr=_client_ip(request),
+    )
+    return {
+        "ok": True,
+        "gateways": get_payment_gateways_status(app_store.get_all_config()),
+        "message": "تم حفظ حساب خدمة Google Play والتحقق من المفتاح الخاص بنجاح ✓",
+    }
+
+
+@app.post("/api/v1/admin/billing/google-play/test")
+def admin_test_google_play_api(admin_user: dict = Depends(require_admin)):
+    """Test real OAuth2 JWT signing & token exchange with Google Play Publisher API."""
+    ok, info, msg = test_google_play_connection()
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"ok": True, "info": info, "message": msg}
+
+
+@app.post("/api/v1/admin/billing/google-play/verify-manual")
+def admin_verify_google_play_manual(
+    body: dict,
+    request: Request,
+    admin_user: dict = Depends(require_admin),
+):
+    """Admin helper to verify and receive a Google Play purchase token onto any user account directly."""
+    uid = str((body or {}).get("user_id") or "").strip()
+    sku = str((body or {}).get("product_id") or "").strip()
+    ptoken = str((body or {}).get("purchase_token") or "").strip()
+    is_sub = bool((body or {}).get("is_subscription", True))
+    if not uid or not sku or len(ptoken) < 10:
+        raise HTTPException(status_code=400, detail="أدخل معرّف المستخدم، SKU الباقة، ورمز الشراء purchase_token بشكل صحيح.")
+    target = app_store.get_user(uid)
+    if not target:
+        raise HTTPException(status_code=404, detail="المستخدم المحدد غير موجود.")
+
+    cfg = app_store.get_all_config()
+    pkg = str(cfg.get("google_play_package_name") or "com.naqaatilawah.naqaa_tilawah")
+    ok, details, gp_err = verify_google_play_purchase(
+        package_name=pkg,
+        product_id=sku,
+        purchase_token=ptoken,
+        is_subscription=is_sub,
+    )
+    if not ok:
+        raise HTTPException(status_code=int(details.get("code") or 402), detail=gp_err)
+
+    tok_hash = hashlib.sha256(ptoken.encode("utf-8")).hexdigest()[:40]
+    order_id = str(details.get("order_id") or f"gp_{tok_hash[:12]}")
+    sku_low = sku.lower()
+    plan_id = "lifetime" if ("lifetime" in sku_low) else ("b2b" if ("b2b" in sku_low or "mosque" in sku_low) else ("yearly" if "year" in sku_low else "monthly"))
+    est_cents = {"monthly": 299, "yearly": 1999, "lifetime": 3499, "b2b": 7900}.get(plan_id, 1999)
+
+    updated = app_store.grant_vip_subscription(
+        uid,
+        duration_days=int(details.get("duration_days") or 30),
+        vip_source="google_play",
+        vip_plan=plan_id,
+        expires_at=details.get("expires_at"),
+    )
+    tx = app_store.record_payment_transaction(
+        user_id=uid,
+        platform="android",
+        gateway="google_play",
+        plan_id=plan_id,
+        amount_cents=est_cents,
+        currency="USD",
+        status="completed",
+        external_order_id=order_id,
+        purchase_token_hash=tok_hash,
+        note=f"Google Play Verified by Admin ({sku})",
+        actor_admin=admin_user.get("email") or admin_user["user_id"],
+    )
+    app_store.record_audit_log(
+        "admin_google_play_verify_manual",
+        actor_id=admin_user["user_id"],
+        actor_email=admin_user.get("email") or "",
+        target=uid,
+        details={"product_id": sku, "order_id": order_id},
+        ip_addr=_client_ip(request),
+    )
+    return {"ok": True, "user": updated, "transaction": tx, "order_id": order_id, "message": "تم التحقق من إيصال Google Play واستلام الاشتراك بنجاح ✓"}
 
 
 @app.delete("/api/v1/admin/jobs/{job_id}")

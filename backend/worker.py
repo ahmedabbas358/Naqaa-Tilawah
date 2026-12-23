@@ -218,6 +218,10 @@ def run_audio_job(job_id: str, input_path: str, title: str, mode: str,
                 meta.get("surah_ranges", []),
             )
             sync_ml_to_store()
+            if app_store.get_all_config().get("ephemeral_mode", True):
+                app_store.clear_job_features(job_id)
+
+        # In strict non-hybrid ephemeral runs, raw input/work dirs are purged right below in `finally`
 
     except Exception as e:
         logger.error(f"App job {job_id} failed: {e}", exc_info=True)
@@ -284,11 +288,92 @@ def record_app_feedback(job_id: str, feedback: str) -> int:
         core_db.add_ml_experiences(items)
         ml_engine._maybe_auto_retrain(len(items))
         sync_ml_to_store()
+    if app_store.get_all_config().get("ephemeral_mode", True):
+        # Data has been distilled into ML experiences/weights; purge heavy raw job snapshot immediately
+        app_store.clear_job_features(job_id)
     return len(items)
 
 
+def _ml_keep_limit() -> int:
+    try:
+        cfg = app_store.get_all_config()
+        return max(30, min(500, int(cfg.get("ml_experience_max_rows", 150) or 150)))
+    except Exception:
+        return 150
+
+
+def count_local_tmp_debris() -> int:
+    """Count leftover temporary processing directories/files under OS temp & DOWNLOADS_DIR."""
+    cnt = 0
+    tmp_root = tempfile.gettempdir()
+    prefixes = ("naqaa_app_", "naqaa_chunk_", "naqaa_yt_", "naqaa_url_")
+    try:
+        for name in os.listdir(tmp_root):
+            if name.startswith(prefixes):
+                cnt += 1
+    except OSError:
+        pass
+    try:
+        if os.path.isdir(DOWNLOADS_DIR):
+            for name in os.listdir(DOWNLOADS_DIR):
+                if not name.startswith("."):
+                    cnt += 1
+    except OSError:
+        pass
+    return cnt
+
+
+def sweep_local_tmp_debris(max_age_sec: int = 1800) -> int:
+    """Remove abandoned local temporary audio/chunk/youtube directories older than `max_age_sec`."""
+    removed = 0
+    cutoff = time.time() - max(0, int(max_age_sec))
+    tmp_root = tempfile.gettempdir()
+    prefixes = ("naqaa_app_", "naqaa_chunk_", "naqaa_yt_", "naqaa_url_")
+    try:
+        for name in os.listdir(tmp_root):
+            if not name.startswith(prefixes):
+                continue
+            full = os.path.join(tmp_root, name)
+            try:
+                mtime = os.path.getmtime(full)
+                if mtime < cutoff:
+                    if os.path.isdir(full):
+                        shutil.rmtree(full, ignore_errors=True)
+                    else:
+                        os.remove(full)
+                    removed += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+    try:
+        if os.path.isdir(DOWNLOADS_DIR):
+            for name in os.listdir(DOWNLOADS_DIR):
+                full = os.path.join(DOWNLOADS_DIR, name)
+                try:
+                    if os.path.getmtime(full) < cutoff:
+                        if os.path.isdir(full):
+                            shutil.rmtree(full, ignore_errors=True)
+                        else:
+                            os.remove(full)
+                        removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed
+
+
 def sync_ml_to_store():
-    """Persist retrained ML weights and collected experiences in Postgres (`system_kv`) when configured."""
+    """Prune old trained experiences and persist compact weights + rolling buffer in Postgres (`system_kv`)."""
+    keep_limit = _ml_keep_limit()
+    try:
+        core_db.prune_ml_experiences(keep_latest=keep_limit)
+        if app_store.get_all_config().get("ephemeral_mode", True):
+            app_store.clear_stale_trained_features(max_age_hours=1)
+    except Exception:
+        pass
     if not app_store.is_postgres:
         return
     try:
@@ -297,7 +382,7 @@ def sync_ml_to_store():
             import json
             with open(weights_path, "r", encoding="utf-8") as fh:
                 app_store.set_system_kv("ml_weights_snapshot", json.load(fh))
-        exps = core_db.get_ml_experiences(limit=1000)
+        exps = core_db.get_ml_experiences(limit=keep_limit)
         if exps:
             app_store.set_system_kv(
                 "ml_experiences_snapshot",

@@ -499,6 +499,21 @@ class NaqaaApiClient {
     await _handle(res);
   }
 
+  Future<String> deleteMyData() async {
+    try {
+      final res = await _client
+          .delete(
+            Uri.parse('$cleanBase/api/v1/users/me/data'),
+            headers: _headers(jsonBody: false),
+          )
+          .timeout(_timeout);
+      final data = await _handle(res);
+      return (data['message'] ?? 'تم مسح بياناتك من الخادم بنجاح ✓').toString();
+    } catch (e) {
+      throw _wrapTransportError(e);
+    }
+  }
+
   Future<int> sendFeedback(String jobId, String feedback) async {
     final res = await _client
         .post(

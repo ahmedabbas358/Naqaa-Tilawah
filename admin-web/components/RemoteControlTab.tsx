@@ -95,8 +95,11 @@ export default function RemoteControlTab({
     setSavedBanner("");
     setErrorBanner("");
     try {
-      const res = await adminApi.purgeExpiredStorage();
-      setSavedBanner(`تم تطهير ${res.purged_jobs} عملية منتهية الصلاحية للباقة المجانية من التخزين السحابي.`);
+      const res = await adminApi.purgeExpiredStorage({ retrain_first: true, deep: true });
+      const r = (res.report || {}) as Record<string, unknown>;
+      setSavedBanner(
+        `تم تدريب النموذج وتطهير المخلفات نهائياً (ملفات منتهية: ${res.purged_jobs}، بصمات خام محذوفة: ${Number(r.cleared_feature_snapshots || 0)}، أجزاء رفع يتيمة: ${Number(r.purged_orphan_chunks || 0)}).`
+      );
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "تعذر تنظيف التخزين السحابي.");
     } finally {
@@ -517,7 +520,7 @@ export default function RemoteControlTab({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs items-end pt-1">
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs items-end pt-1">
             <div>
               <label className="block text-[#8fb8a4] mb-1">حد الحفظ أوفلاين للمجاني (ملفات)</label>
               <input
@@ -530,13 +533,24 @@ export default function RemoteControlTab({
               />
             </div>
             <div>
-              <label className="block text-[#8fb8a4] mb-1">بقاء ملفات المجاني بالسحابة (أيام · 0=دائم)</label>
+              <label className="block text-[#8fb8a4] mb-1">بقاء ملفات المجاني بالسحابة (أيام · 0=مؤقت فوري)</label>
               <input
                 type="number"
                 min={0}
                 max={365}
-                value={draft.free_retention_days ?? 7}
+                value={draft.free_retention_days ?? 1}
                 onChange={(e) => setDraft({ ...draft, free_retention_days: Number(e.target.value) })}
+                className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
+              />
+            </div>
+            <div>
+              <label className="block text-[#8fb8a4] mb-1">حفظ سجل العمليات (أيام)</label>
+              <input
+                type="number"
+                min={1}
+                max={90}
+                value={draft.job_history_max_days ?? 7}
+                onChange={(e) => setDraft({ ...draft, job_history_max_days: Number(e.target.value) })}
                 className="w-full rounded-lg bg-[#051811] border border-[#1ca675]/30 px-3 py-1.5 text-[#f6f3ea]"
               />
             </div>
@@ -546,9 +560,21 @@ export default function RemoteControlTab({
               disabled={purgingStorage}
               className="rounded-xl bg-[#0b3828] border border-[#dfb953]/35 px-3.5 py-2 text-xs font-bold text-[#f4df9b] hover:bg-[#104934] disabled:opacity-50"
             >
-              {purgingStorage ? "جاري التطهير..." : "تطهير الأرشيف المنتهي (Blob Cleanup)"}
+              {purgingStorage ? "جاري التدريب والتطهير..." : "تدريب النموذج + تطهير المخلفات نهائياً"}
             </button>
           </div>
+
+          <label className="flex items-center justify-between rounded-xl bg-[#051811] p-3 border border-[#1ca675]/25 cursor-pointer text-xs">
+            <span className="text-[#cde3d8] font-semibold">
+              الوضع المؤقت التلقائي (حذف البصمات الخام والملفات الزائدة فوراً بعد استيعاب التعلم الآلي لتوفير مساحة Vercel)
+            </span>
+            <input
+              type="checkbox"
+              checked={draft.ephemeral_mode !== false}
+              onChange={(e) => setDraft({ ...draft, ephemeral_mode: e.target.checked })}
+              className="w-4 h-4 accent-[#1ca675]"
+            />
+          </label>
         </div>
 
         {/* Telegram Bot Companion Differences Panel */}

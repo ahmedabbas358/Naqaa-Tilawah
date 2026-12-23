@@ -1606,6 +1606,135 @@ class TestBackendControlAndAudioAPI(unittest.TestCase):
                 json={"monetization_enabled": False, "payments_frozen": False, "google_play_enabled": False, "apple_iap_enabled": False},
             )
 
+    def test_16_ephemeral_hygiene_google_play_rtdn_mode_switch_and_data_deletion(self):
+        import base64
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from database import db as core_db
+        from store import app_store
+
+        c_adm = TestClient(app)
+        app_store.clear_auth_failures("login", f"testclient|{self.admin_email}")
+        self.assertEqual(
+            c_adm.post("/api/v1/auth/login", json={"email": self.admin_email, "password": "StrongTestPassword!1"}).status_code,
+            200,
+        )
+        adm_h = {"X-Naqaa-CSRF": "1"}
+
+        c_dev = TestClient(app)
+        r_dev = c_dev.post("/api/v1/auth/device", json={"device_id": "dev-eph-play-0001", "display_name": "EphemeralTester"})
+        self.assertEqual(r_dev.status_code, 200, msg=r_dev.text)
+        dev_uid = r_dev.json()["user"]["user_id"]
+        dev_h = {"Authorization": f"Bearer {r_dev.json()['access_token']}"}
+
+        # 1. Feedback triggers ML distillation & immediately strips raw `features_json` snapshot in ephemeral mode
+        jid = "jobeph001"
+        app_store.create_job(jid, dev_uid, "سورة الفجر", "merged")
+        app_store.complete_job(
+            job_id=jid,
+            duration_sec=30.0,
+            rakahs_detected=1,
+            surahs=["الفجر"],
+            purity_score=94,
+            analysis={"kept_sec": 28.0, "removed_sec": 2.0},
+            output_files=[{"filename": "out.mp3", "size_bytes": 12000, "blob_url": ""}],
+            features_snapshot={
+                "islands": [{"features": [0.1] * 8, "predicted_transition": False, "dur_ms": 4000}],
+                "fatiha_gaps": [{"g_start": 14000, "g_end": 15000, "gap_dur": 1000, "t_rel": 14500, "features": [0.2] * 9, "chosen": True}],
+                "boundaries": [],
+            },
+        )
+        r_fb = c_dev.post(f"/api/v1/jobs/{jid}/feedback", headers=dev_h, json={"feedback": "good"})
+        self.assertEqual(r_fb.status_code, 200, msg=r_fb.text)
+        self.assertGreaterEqual(r_fb.json()["learned_samples"], 2)
+        job_after_fb = app_store.get_job(jid, include_features=True)
+        self.assertEqual(job_after_fb["features"], {})
+
+        # 2. ML pruning caps rolling experience table & Storage Purge clears orphan chunks + status telemetry
+        core_db.add_ml_experiences([("transition", 0, [0.1] * 8, "test_prune", 1.0, "") for _ in range(40)])
+        pruned_cnt = core_db.prune_ml_experiences(keep_latest=25)
+        self.assertGreater(pruned_cnt, 0)
+        self.assertLessEqual(core_db.count_ml_experiences(), 25)
+
+        app_store.set_system_kv("upload:orphan_test_1", {"user_id": dev_uid})
+        app_store._exec("UPDATE system_kv SET updated_at=? WHERE key=?", (time.time() - 9000, "upload:orphan_test_1"))
+        r_st = c_adm.get("/api/v1/admin/storage/status", headers=adm_h)
+        self.assertEqual(r_st.status_code, 200, msg=r_st.text)
+        self.assertGreaterEqual(r_st.json()["debris"]["orphan_upload_chunks"], 1)
+
+        r_purge = c_adm.post("/api/v1/admin/storage/purge-expired", headers=adm_h, json={"retrain_first": True, "deep": True})
+        self.assertEqual(r_purge.status_code, 200, msg=r_purge.text)
+        self.assertGreaterEqual(r_purge.json()["report"]["purged_orphan_chunks"], 1)
+
+        # 3. User self-data deletion (Google Play Data Safety)
+        r_del_me = c_dev.delete("/api/v1/users/me/data", headers=dev_h)
+        self.assertEqual(r_del_me.status_code, 200, msg=r_del_me.text)
+        self.assertIsNone(app_store.get_job(jid))
+
+        # 4. Billing 1-click Mode Switcher + Google Play Service Account Vault + RTDN Cancellation Webhook
+        try:
+            r_m1 = c_adm.post("/api/v1/admin/billing/set-mode", headers=adm_h, json={"mode": "web_and_licenses"})
+            self.assertEqual(r_m1.status_code, 200, msg=r_m1.text)
+            self.assertTrue(r_m1.json()["config"]["monetization_enabled"])
+            self.assertTrue(r_m1.json()["config"]["web_checkout_enabled"])
+            self.assertFalse(r_m1.json()["config"]["google_play_enabled"])
+
+            r_m2 = c_adm.post("/api/v1/admin/billing/set-mode", headers=adm_h, json={"mode": "google_play_live"})
+            self.assertEqual(r_m2.status_code, 200, msg=r_m2.text)
+            self.assertTrue(r_m2.json()["config"]["google_play_enabled"])
+
+            # Save synthetic RSA Google Play Service Account JSON securely (masked in status, never leaked)
+            priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            pem = priv.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            ).decode("utf-8")
+            sa_payload = json.dumps({"client_email": "play-verifier@naqaa-tilawah.iam.gserviceaccount.com", "private_key": pem})
+            r_sa = c_adm.post(
+                "/api/v1/admin/billing/google-play/credentials",
+                headers=adm_h,
+                json={"action": "save", "service_account_json": sa_payload},
+            )
+            self.assertEqual(r_sa.status_code, 200, msg=r_sa.text)
+            self.assertTrue(r_sa.json()["gateways"]["google_play"]["credentials_configured"])
+            self.assertNotIn("BEGIN PRIVATE KEY", r_sa.text)
+
+            # Simulate existing Google Play Pro user + transaction & test RTDN CANCELED webhook revokes access
+            fake_ptok = "gplay_tok_rtdn_test_99887766"
+            tok_hash = hashlib.sha256(fake_ptok.encode("utf-8")).hexdigest()[:40]
+            app_store.grant_vip_subscription(dev_uid, duration_days=365, vip_source="google_play", vip_plan="yearly")
+            app_store.record_payment_transaction(
+                user_id=dev_uid,
+                platform="android",
+                gateway="google_play",
+                plan_id="yearly",
+                amount_cents=1999,
+                currency="USD",
+                status="completed",
+                external_order_id="GPA.1234-5678",
+                purchase_token_hash=tok_hash,
+            )
+            rtdn_inner = json.dumps({
+                "packageName": "com.naqaatilawah.naqaa_tilawah",
+                "subscriptionNotification": {
+                    "notificationType": 3,
+                    "purchaseToken": fake_ptok,
+                    "subscriptionId": "naqaa_pro_yearly",
+                },
+            }).encode("utf-8")
+            r_rtdn = c_dev.post(
+                "/api/v1/webhooks/google-play",
+                json={"message": {"data": base64.b64encode(rtdn_inner).decode("ascii")}},
+            )
+            self.assertEqual(r_rtdn.status_code, 200, msg=r_rtdn.text)
+            self.assertEqual(r_rtdn.json()["action"], "revoked")
+            self.assertFalse(app_store.get_user(dev_uid)["is_pro"])
+        finally:
+            c_adm.post("/api/v1/admin/billing/google-play/credentials", headers=adm_h, json={"action": "clear"})
+            c_adm.post("/api/v1/admin/billing/set-mode", headers=adm_h, json={"mode": "free_open"})
+            c_adm.patch("/api/v1/admin/config", headers=adm_h, json={"payments_frozen": False})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

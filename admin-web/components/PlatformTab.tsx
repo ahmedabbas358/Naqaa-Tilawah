@@ -15,8 +15,9 @@ import {
   ShieldAlert,
   Sparkles,
   Terminal,
+  Trash2,
 } from "lucide-react";
-import { adminApi, PlatformStatusPayload } from "@/lib/api";
+import { adminApi, PlatformStatusPayload, StorageDebrisStatus } from "@/lib/api";
 
 const PROVIDERS = [
   { id: "vercel", label: "Vercel Serverless", note: "الاستضافة الرئيسية الحالية (FastAPI + Admin Web)" },
@@ -29,6 +30,8 @@ const PROVIDERS = [
 
 export default function PlatformTab() {
   const [data, setData] = useState<PlatformStatusPayload | null>(null);
+  const [storageStats, setStorageStats] = useState<StorageDebrisStatus | null>(null);
+  const [purging, setPurging] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [deploying, setDeploying] = useState(false);
@@ -49,8 +52,12 @@ export default function PlatformTab() {
     setLoading(true);
     setError("");
     try {
-      const res = await adminApi.getPlatformStatus();
+      const [res, st] = await Promise.all([
+        adminApi.getPlatformStatus(),
+        adminApi.getStorageStatus().catch(() => null),
+      ]);
       setData(res);
+      setStorageStats(st);
       setActiveProvider(res.config.active_provider || "vercel");
       setStandbyProvider(res.config.standby_provider || "railway");
       setStandbyUrl(res.config.standby_api_base_url || "");
@@ -117,6 +124,24 @@ export default function PlatformTab() {
       setCopiedKey(key);
       setTimeout(() => setCopiedKey(""), 2000);
     });
+  }
+
+  async function runDeepPurge() {
+    setPurging(true);
+    setBanner("");
+    setError("");
+    try {
+      const res = await adminApi.purgeExpiredStorage({ retrain_first: true, deep: true });
+      const r = (res.report || {}) as Record<string, unknown>;
+      setBanner(
+        `تم التدريب والتطهير العميق بنجاح ✓ (ملفات محذوفة: ${Number(r.purged_cloud_files || 0)}، بصمات خام مفرّغة: ${Number(r.cleared_feature_snapshots || 0)}، صفوف ML مقلّصة: ${Number(r.pruned_ml_experiences || 0)}، مهام قديمة: ${Number(r.pruned_old_jobs || 0)}، مخلفات مؤقتة: ${Number(r.purged_tmp_artifacts || 0)}).`
+      );
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "تعذر تنفيذ التطهير العميق للمخلفات.");
+    } finally {
+      setPurging(false);
+    }
   }
 
   if (loading && !data) {
@@ -253,6 +278,61 @@ export default function PlatformTab() {
                   </span>
                 </div>
               ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Ephemeral Storage & Zero-Leftovers Hygiene Panel */}
+      {storageStats && (
+        <div className="card-glass rounded-2xl p-6 space-y-4 border border-[#1db983]/30">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-base font-extrabold text-[#f7f4ec] flex items-center gap-2">
+                <Trash2 className="w-5 h-5 text-[#4ce0a8]" />
+                نظام التخزين المؤقت وتطهير مخلفات Vercel والذكاء الآلي
+              </h3>
+              <p className="text-xs text-[#8fb8a4] mt-1">
+                بعد تدريب النموذج وحفظ أوزانه المضغوطة، تُفرَّغ البصمات الخام ومخلفات الرفع المؤقتة تلقائياً لضمان بقاء المساحة شبه صفرية.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={runDeepPurge}
+              disabled={purging}
+              className="rounded-xl bg-gradient-to-l from-[#1ca675] to-[#12704e] px-4 py-2 text-xs font-extrabold text-white flex items-center gap-1.5 hover:brightness-110 disabled:opacity-50"
+            >
+              <Trash2 className={`w-3.5 h-3.5 ${purging ? "animate-pulse" : ""}`} />
+              {purging ? "جاري التدريب والتطهير..." : "تدريب وتطهير المخلفات نهائياً الآن"}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+            <div className="rounded-xl bg-[#051a13] p-3 border border-[#1db983]/20">
+              <div className="text-[#8cb6a3]">بصمات خام بالانتظار</div>
+              <div className="font-extrabold text-[#f4df9b] mt-1 tabular-nums">{storageStats.debris.jobs_with_features}</div>
+            </div>
+            <div className="rounded-xl bg-[#051a13] p-3 border border-[#1db983]/20">
+              <div className="text-[#8cb6a3]">عينات ML (حد {storageStats.policy.ml_experience_max_rows})</div>
+              <div className="font-extrabold text-[#4ce0a8] mt-1 tabular-nums">{storageStats.debris.ml_experience_rows}</div>
+            </div>
+            <div className="rounded-xl bg-[#051a13] p-3 border border-[#1db983]/20">
+              <div className="text-[#8cb6a3]">ملفات سحابية نشطة</div>
+              <div className="font-extrabold text-[#f7f4ec] mt-1 tabular-nums">{storageStats.debris.jobs_with_cloud_outputs}</div>
+            </div>
+            <div className="rounded-xl bg-[#051a13] p-3 border border-[#1db983]/20">
+              <div className="text-[#8cb6a3]">أجزاء رفع يتيمة</div>
+              <div className="font-extrabold text-amber-300 mt-1 tabular-nums">{storageStats.debris.orphan_upload_chunks}</div>
+            </div>
+            <div className="rounded-xl bg-[#051a13] p-3 border border-[#1db983]/20">
+              <div className="text-[#8cb6a3]">تحققات/حدود منتهية</div>
+              <div className="font-extrabold text-[#cce3d8] mt-1 tabular-nums">
+                {storageStats.debris.expired_verifications + storageStats.debris.rate_limit_entries}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#051a13] p-3 border border-[#1db983]/20">
+              <div className="text-[#8cb6a3]">مخلفات /tmp المحلية</div>
+              <div className="font-extrabold text-[#f7f4ec] mt-1 tabular-nums">{storageStats.debris.tmp_artifacts_count}</div>
             </div>
           </div>
         </div>

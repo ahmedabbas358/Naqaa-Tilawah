@@ -23,7 +23,7 @@ class OfflineQuotaExceededException implements Exception {
 class NaqaaAppState extends ChangeNotifier {
   static const String appVersion = String.fromEnvironment(
     'NAQAA_APP_VERSION',
-    defaultValue: '1.8.0',
+    defaultValue: '1.8.1',
   );
   static const String defaultApiBase = String.fromEnvironment(
     'NAQAA_API_BASE',
@@ -787,6 +787,19 @@ class NaqaaAppState extends ChangeNotifier {
     await OfflineAudioCache.clearAll();
     cachedJobIds = <String>{};
     notifyListeners();
+  }
+
+  Future<String> deleteMyServerData() async {
+    if (api.token.isEmpty) {
+      await ensureDeviceSession();
+    }
+    final msg = await api.deleteMyData();
+    await clearAllOfflineCache();
+    jobs = const [];
+    activeJob = null;
+    analytics = const UserAnalytics();
+    notifyListeners();
+    return msg;
   }
 
   // ── Audio Player Controls ──

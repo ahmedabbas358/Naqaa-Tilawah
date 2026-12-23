@@ -196,6 +196,13 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('التلاوات المحفوظة بدون إنترنت'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('الخصوصية وحذف البيانات من الخادم'),
+      180,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('الخصوصية وحذف البيانات من الخادم'), findsOneWidget);
 
     await tester.ensureVisible(find.text('حول التطبيق'));
     await tester.pumpAndSettle();

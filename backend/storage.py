@@ -18,7 +18,7 @@ import uuid
 
 import requests
 
-from config import OUTPUT_DIR
+from config import OUTPUT_DIR, OUTPUT_FORMAT_PRESETS
 
 logger = logging.getLogger(__name__)
 
@@ -269,10 +269,12 @@ def upload_job_file(job_id: str, local_path: str, filename: str) -> dict:
     if has_vercel_blob() and os.path.exists(local_path):
         try:
             ext = os.path.splitext(filename)[1].lower() or ".mp3"
+            fmt_key = ext.lstrip(".")
+            mime = (OUTPUT_FORMAT_PRESETS.get(fmt_key) or {}).get("mime", "audio/mpeg")
             pathname = f"naqaa-jobs/{job_id}/audio_{uuid.uuid4().hex[:8]}{ext}"
             with open(local_path, "rb") as fh:
                 data_bytes = fh.read()
-            blob_url = upload_bytes_blob(pathname, data_bytes, content_type="audio/mpeg")
+            blob_url = upload_bytes_blob(pathname, data_bytes, content_type=mime)
             if blob_url:
                 return {
                     "filename": filename,

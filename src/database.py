@@ -804,6 +804,23 @@ class BotDatabase:
                 pass
         return out
 
+    def count_ml_experiences(self) -> int:
+        row = self._fetchone("SELECT COUNT(*) AS c FROM ml_experiences")
+        return int(row["c"]) if row else 0
+
+    def prune_ml_experiences(self, keep_latest: int = 150) -> int:
+        """Delete older ML experience rows already distilled into weights, keeping a compact rolling window."""
+        keep = max(20, min(1000, int(keep_latest)))
+        total = self.count_ml_experiences()
+        if total <= keep:
+            return 0
+        rows = self._fetchall("SELECT id FROM ml_experiences ORDER BY id DESC LIMIT 1 OFFSET ?", (keep - 1,))
+        if not rows:
+            return 0
+        cutoff_id = int(rows[0]["id"])
+        cur = self._exec("DELETE FROM ml_experiences WHERE id < ?", (cutoff_id,))
+        return int(getattr(cur, "rowcount", 0) or 0)
+
     def get_ml_stats(self) -> dict:
         by_task = {}
         for r in self._fetchall("SELECT task, source, COUNT(*) AS c FROM ml_experiences GROUP BY task, source"):

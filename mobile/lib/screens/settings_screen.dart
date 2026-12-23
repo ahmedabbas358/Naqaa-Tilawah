@@ -74,6 +74,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  void _showPrivacyAndDeleteDialog(AppStrings str) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(str.en ? 'Privacy & Data Deletion' : 'الخصوصية وحذف البيانات'),
+        content: Text(
+          str.en
+              ? 'Naqaa Tilawah works without accounts, ads, or trackers. Uploaded recitations are automatically purged after temporary processing. You can also erase all your server jobs and local cache immediately.'
+              : 'يعمل «نقاء التلاوة» بلا حسابات وبلا إعلانات وبلا تتبع. تُحذف الملفات المؤقتة والبصمات الصوتية الخام تلقائياً بعد المعالجة.\n\nيمكنك مسح كل تلاواتك وسجلك من الخادم والجهاز فوراً بضغطة واحدة.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(str.en ? 'Close' : 'إغلاق'),
+          ),
+          FilledButton.tonal(
+            style: FilledButton.styleFrom(
+              foregroundColor: NaqaaColors.danger,
+            ),
+            onPressed: () async {
+              final messenger = ScaffoldMessenger.of(context);
+              Navigator.pop(ctx);
+              try {
+                final msg = await widget.state.deleteMyServerData();
+                messenger.showSnackBar(SnackBar(content: Text(msg)));
+              } catch (e) {
+                messenger.showSnackBar(
+                  SnackBar(content: Text(NaqaaAppState.sanitizeUiError(e))),
+                );
+              }
+            },
+            child: Text(str.en ? 'Delete All My Data' : 'حذف بياناتي وسجلي الآن'),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _openAboutPage() {
     Navigator.of(context).push(
       buildCinematicRoute(
@@ -501,6 +539,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     trailing: const Icon(Icons.open_in_new, size: 18),
                     onTap: () => widget.state
                         .openExternalUrl(widget.state.currentPlatformReleaseUrl),
+                  ),
+                  const Divider(height: 1),
+                  ListTile(
+                    leading: const Icon(Icons.privacy_tip_outlined,
+                        color: NaqaaColors.emeraldMint),
+                    title: Text(str.en ? 'Privacy & Data Deletion' : 'الخصوصية وحذف البيانات من الخادم'),
+                    subtitle: Text(
+                      str.en
+                          ? 'Auto-expiring cloud storage · Erase my server jobs'
+                          : 'ملفات مؤقتة تلقائية الحذف · مسح سجلي فوراً',
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _showPrivacyAndDeleteDialog(str),
                   ),
                   const Divider(height: 1),
                   ListTile(

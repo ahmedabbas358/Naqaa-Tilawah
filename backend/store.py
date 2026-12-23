@@ -43,8 +43,11 @@ DEFAULT_REMOTE_CONFIG = {
     "default_daily_quota": 50,
     "free_daily_quota": 5,
     "free_offline_limit": 5,
-    "free_retention_days": 7,
+    "free_retention_days": 1,
     "pro_retention_days": 0,
+    "ephemeral_mode": True,
+    "ml_experience_max_rows": 150,
+    "job_history_max_days": 7,
     "monetization_enabled": False,
     "payments_frozen": False,
     "google_play_enabled": False,
@@ -1324,6 +1327,17 @@ class AppControlStore:
         )
         return self.get_payment_transaction(tx_id)
 
+        return self._fetchone("SELECT * FROM payment_transactions WHERE tx_id=?", (tx_id,))
+
+    def find_latest_transaction_by_token_hash(self, token_hash: str) -> Optional[dict]:
+        clean = (token_hash or "").strip()
+        if not clean:
+            return None
+        return self._fetchone(
+            "SELECT * FROM payment_transactions WHERE purchase_token_hash=? ORDER BY created_at DESC LIMIT 1",
+            (clean,),
+        )
+
     def get_payment_transaction(self, tx_id: str) -> Optional[dict]:
         return self._fetchone("SELECT * FROM payment_transactions WHERE tx_id=?", (tx_id,))
 
@@ -1546,11 +1560,15 @@ class AppControlStore:
             return None
         return self._hydrate_user(self._fetchone("SELECT * FROM app_users WHERE device_id=?", (clean,)))
 
-    def list_expired_free_jobs(self, older_than_days: int, limit: int = 100) -> list:
+    def list_expired_free_jobs(self, older_than_days: int, limit: int = 100, older_than_hours: Optional[int] = None) -> list:
         """Return completed jobs owned by non-Pro users whose cloud audio outputs expired."""
-        if older_than_days <= 0:
-            return []
-        cutoff = time.time() - int(older_than_days) * 86400
+        if older_than_hours is not None and older_than_hours > 0:
+            cutoff = time.time() - int(older_than_hours) * 3600
+        elif older_than_days <= 0:
+            # Strict 0-day ephemeral mode still gives a short 2h grace window to stream/download before purging
+            cutoff = time.time() - 7200
+        else:
+            cutoff = time.time() - int(older_than_days) * 86400
         rows = self._fetchall(
             """
             SELECT j.* FROM app_jobs j
@@ -1565,6 +1583,93 @@ class AppControlStore:
             (cutoff, int(limit)),
         )
         return [self._hydrate_job(r) for r in rows]
+
+    def clear_job_features(self, job_id: str):
+        """Strip heavy raw acoustic snapshot JSON once ML training/distillation has ingested it."""
+        self._exec("UPDATE app_jobs SET features_json='{}' WHERE job_id=?", (job_id,))
+
+    def clear_stale_trained_features(self, max_age_hours: int = 24) -> int:
+        """Remove unconsumed raw feature snapshots older than `max_age_hours` or already evaluated via feedback."""
+        cutoff = time.time() - max(0, int(max_age_hours)) * 3600
+        cur = self._exec(
+            """
+            UPDATE app_jobs
+            SET features_json='{}'
+            WHERE features_json != '{}' AND features_json != ''
+              AND (feedback != '' OR COALESCE(completed_at, created_at) < ?)
+            """,
+            (cutoff,),
+        )
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+    def purge_abandoned_upload_chunks(self, max_age_sec: int = 7200) -> int:
+        cutoff = time.time() - max(60, int(max_age_sec))
+        cur = self._exec(
+            "DELETE FROM system_kv WHERE SUBSTR(key, 1, 7)='upload:' AND updated_at < ?",
+            (cutoff,),
+        )
+        return int(getattr(cur, "rowcount", 0) or 0)
+
+    def purge_expired_verifs_and_rate_limits(self, max_age_sec: int = 86400) -> int:
+        now = time.time()
+        c1 = self._exec(
+            "DELETE FROM app_email_verifications WHERE expires_at < ? OR (consumed_at IS NOT NULL AND consumed_at < ?)",
+            (now - max(60, int(max_age_sec)), now - 3600),
+        )
+        c2 = self._exec(
+            "DELETE FROM system_kv WHERE SUBSTR(key, 1, 8)='auth_rl:' AND updated_at < ?",
+            (now - max(300, int(max_age_sec)),),
+        )
+        return int(getattr(c1, "rowcount", 0) or 0) + int(getattr(c2, "rowcount", 0) or 0)
+
+    def list_prunable_old_jobs(self, history_max_days: int = 7, failed_max_hours: int = 48, limit: int = 200) -> list:
+        """Identify obsolete finished/failed/canceled job rows whose blobs & DB records should be retired."""
+        now = time.time()
+        hist_cutoff = now - max(1, int(history_max_days)) * 86400
+        fail_cutoff = now - max(1, int(failed_max_hours)) * 3600
+        rows = self._fetchall(
+            """
+            SELECT job_id, output_files_json, status FROM app_jobs
+            WHERE (status IN ('failed', 'canceled') AND COALESCE(completed_at, created_at) < ?)
+               OR (status = 'completed' AND COALESCE(completed_at, created_at) < ?)
+            ORDER BY created_at ASC
+            LIMIT ?
+            """,
+            (fail_cutoff, hist_cutoff, int(limit)),
+        )
+        return [self._hydrate_job(r) for r in rows]
+
+    def get_storage_debris_metrics(self) -> dict:
+        total_jobs = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs")["c"])
+        feat_jobs = int(
+            self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE features_json != '{}' AND features_json != ''")["c"]
+        )
+        cloud_jobs = int(self._fetchone("SELECT COUNT(*) AS c FROM app_jobs WHERE output_files_json != '[]'")["c"])
+        orphan_chunks = int(
+            self._fetchone("SELECT COUNT(*) AS c FROM system_kv WHERE SUBSTR(key, 1, 7)='upload:'")["c"]
+        )
+        expired_verifs = int(
+            self._fetchone("SELECT COUNT(*) AS c FROM app_email_verifications WHERE expires_at < ?", (time.time(),))["c"]
+        )
+        stale_rl = int(
+            self._fetchone("SELECT COUNT(*) AS c FROM system_kv WHERE SUBSTR(key, 1, 8)='auth_rl:'")["c"]
+        )
+        return {
+            "total_jobs": total_jobs,
+            "jobs_with_features": feat_jobs,
+            "jobs_with_cloud_outputs": cloud_jobs,
+            "orphan_upload_chunks": orphan_chunks,
+            "expired_verifications": expired_verifs,
+            "rate_limit_entries": stale_rl,
+        }
+
+    def list_user_all_jobs(self, user_id: str) -> list:
+        rows = self._fetchall("SELECT * FROM app_jobs WHERE user_id=?", (user_id,))
+        return [self._hydrate_job(r) for r in rows]
+
+    def delete_user_all_jobs(self, user_id: str) -> int:
+        cur = self._exec("DELETE FROM app_jobs WHERE user_id=?", (user_id,))
+        return int(getattr(cur, "rowcount", 0) or 0)
 
     def mark_job_cloud_expired(self, job_id: str):
         self._exec(

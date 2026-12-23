@@ -1,12 +1,34 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val keystoreProperties = Properties().apply {
+    val kpFile = rootProject.file("key.properties")
+    if (kpFile.exists()) {
+        FileInputStream(kpFile).use { load(it) }
+    }
+}
+
+val envKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+val envStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.trim().orEmpty()
+val envKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.trim().orEmpty()
+val envKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")?.trim().orEmpty()
+
+val releaseStoreFilePath = keystoreProperties.getProperty("storeFile")?.trim()?.takeIf { it.isNotEmpty() }
+    ?: envKeystorePath.takeIf { it.isNotEmpty() }
+val hasReleaseSigning = releaseStoreFilePath != null &&
+    file(releaseStoreFilePath).exists() &&
+    ((keystoreProperties.getProperty("storePassword")?.isNotEmpty() == true) || envStorePassword.isNotEmpty()) &&
+    ((keystoreProperties.getProperty("keyAlias")?.isNotEmpty() == true) || envKeyAlias.isNotEmpty())
+
 android {
     namespace = "com.naqaatilawah.naqaa_tilawah"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = maxOf(flutter.compileSdkVersion, 35)
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -15,25 +37,32 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.naqaatilawah.naqaa_tilawah"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = maxOf(flutter.minSdkVersion, 24)
-        targetSdk = flutter.targetSdkVersion
-        // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
-        // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
-        // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
-        // flag during build.
+        targetSdk = maxOf(flutter.targetSdkVersion, 35)
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStoreFilePath!!)
+                storePassword = keystoreProperties.getProperty("storePassword") ?: envStorePassword
+                keyAlias = keystoreProperties.getProperty("keyAlias") ?: envKeyAlias
+                keyPassword = keystoreProperties.getProperty("keyPassword")?.takeIf { it.isNotEmpty() }
+                    ?: envKeyPassword.ifEmpty { storePassword }
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }
