@@ -9,6 +9,7 @@ import 'package:naqaa_tilawah/core/youtube_local_puller_types.dart';
 import 'package:naqaa_tilawah/main.dart';
 import 'package:naqaa_tilawah/screens/process_screen.dart';
 import 'package:naqaa_tilawah/screens/processing_screen.dart';
+import 'package:naqaa_tilawah/screens/results_screen.dart';
 import 'package:naqaa_tilawah/widgets/waveform_view.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -712,6 +713,7 @@ void main() {
         home: Directionality(
           textDirection: TextDirection.rtl,
           child: ProcessScreen(
+            key: const ValueKey('ps_custom'),
             state: state,
             initialMode: 'custom',
             onJobStarted: (_) {},
@@ -762,5 +764,119 @@ void main() {
       ),
     );
     expect(find.byType(InteractiveWaveform), findsOneWidget);
+  });
+
+  testWidgets('Custom trim accepts Eastern Arabic digits, rakahs preserves Fatiha, and ResultsScreen sums multi-file duration',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({'naqaa_onboarded_v1': true, 'naqaa_dark_v1': false});
+    final state = NaqaaAppState(disableAudioPlugin: true);
+    await state.init(skipRemoteFetch: true);
+
+    // JobRecord parses source_url
+    final parsed = JobRecord.fromJson({
+      'job_id': 'j_url',
+      'title': 'تلاوة يوتيوب',
+      'mode': 'custom',
+      'source_type': 'youtube_local',
+      'source_url': 'https://www.youtube.com/watch?v=3L_Ml0Av1I4',
+      'status': 'completed',
+      'progress': 100,
+    });
+    expect(parsed.sourceUrl, 'https://www.youtube.com/watch?v=3L_Ml0Av1I4');
+
+    // ProcessScreen rakahs mode shows 'الفاتحة محفوظة'
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Directionality(
+          textDirection: TextDirection.rtl,
+          child: ProcessScreen(
+            key: const ValueKey('ps_rakahs'),
+            state: state,
+            initialMode: 'rakahs',
+            onJobStarted: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.scrollUntilVisible(
+      find.text('الفاتحة محفوظة'),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('الفاتحة محفوظة'), findsOneWidget);
+
+    // ProcessScreen custom mode parses Eastern Arabic digits '٠١:٣٠' to '٠٢:٤٥' (01:15 total)
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Directionality(
+          textDirection: TextDirection.rtl,
+          child: ProcessScreen(
+            key: const ValueKey('ps_custom'),
+            state: state,
+            initialMode: 'custom',
+            onJobStarted: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.scrollUntilVisible(
+      find.text('إضافة مقطع آخر'),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    final tfs = find.byType(TextField);
+    await tester.enterText(tfs.at(0), '٠١:٣٠');
+    await tester.enterText(tfs.at(1), '٠٢:٤٥');
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.textContaining('1 نطاق · 01:15'), findsOneWidget);
+
+    // ResultsScreen sums multi-file duration and hides ML feedback chips for custom mode
+    const multiCustomJob = JobRecord(
+      jobId: 'mc1',
+      title: 'قص متعدد',
+      mode: 'custom',
+      sourceType: 'file',
+      status: 'completed',
+      progress: 100,
+      stage: 'completed',
+      stageMsg: 'ok',
+      durationSec: 120,
+      rakahsDetected: 2,
+      surahs: ['مقطع 1', 'مقطع 2'],
+      purityScore: 95,
+      analysis: AnalysisReport(
+        originalSec: 120,
+        keptSec: 90,
+        removedSec: 30,
+        engineUsed: 'custom_trim',
+      ),
+      outputFiles: [
+        OutputAudioFile(filename: 'c1.mp3', sizeBytes: 1000, durationSec: 40, blobUrl: '', streamPath: '/a'),
+        OutputAudioFile(filename: 'c2.mp3', sizeBytes: 1000, durationSec: 50, blobUrl: '', streamPath: '/b'),
+      ],
+      feedback: '',
+      errorMsg: '',
+      createdAt: 0,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Directionality(
+          textDirection: TextDirection.rtl,
+          child: ResultsScreen(
+            state: state,
+            job: multiCustomJob,
+            onPlayFile: (_) {},
+            onOpenAnalysis: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('01:30'), findsOneWidget);
+    expect(find.text('إجمالي المدة'), findsOneWidget);
+    expect(find.text('بقيت الفاتحة'), findsNothing);
+    expect(find.text('بقي تكبير/ركوع'), findsNothing);
   });
 }

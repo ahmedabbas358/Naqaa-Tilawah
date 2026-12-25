@@ -550,6 +550,7 @@ class JobRecord {
   final String title;
   final String mode;
   final String sourceType;
+  final String sourceUrl;
   final String status;
   final int progress;
   final String stage;
@@ -569,6 +570,7 @@ class JobRecord {
     required this.title,
     required this.mode,
     required this.sourceType,
+    this.sourceUrl = '',
     required this.status,
     required this.progress,
     required this.stage,
@@ -595,6 +597,7 @@ class JobRecord {
       title: (json['title'] ?? 'تلاوة صلاة').toString(),
       mode: (json['mode'] ?? 'merged').toString(),
       sourceType: (json['source_type'] ?? 'file').toString(),
+      sourceUrl: (json['source_url'] ?? '').toString(),
       status: (json['status'] ?? 'completed').toString(),
       progress: (json['progress'] as num?)?.toInt() ?? 0,
       stage: (json['stage'] ?? '').toString(),
@@ -616,6 +619,7 @@ class JobRecord {
         'title': title,
         'mode': mode,
         'source_type': sourceType,
+        'source_url': sourceUrl,
         'status': status,
         'progress': progress,
         'stage': stage,

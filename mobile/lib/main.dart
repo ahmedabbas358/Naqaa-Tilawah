@@ -153,6 +153,23 @@ class _RootRouterState extends State<_RootRouter> with WidgetsBindingObserver {
           );
         },
         onRecut: () {
+          final srcUrl = job.sourceUrl.trim();
+          final srcTab = (job.sourceType == 'youtube_local' ||
+                  (job.sourceType == 'url' && srcUrl.contains('youtu')))
+              ? 2
+              : ((job.sourceType == 'url_local' || job.sourceType == 'url') ? 1 : 0);
+          final savedRanges = job.mode == 'custom'
+              ? job.analysis.segments
+                  .where((seg) =>
+                      seg.surahStartSec != null &&
+                      seg.surahEndSec != null &&
+                      seg.surahEndSec! > seg.surahStartSec!)
+                  .map((seg) => TrimRange(
+                        startSec: seg.surahStartSec!,
+                        endSec: seg.surahEndSec!,
+                      ))
+                  .toList()
+              : const <TrimRange>[];
           _openNewProcess(
             'custom',
             draft: ProcessDraft(
@@ -162,6 +179,10 @@ class _RootRouterState extends State<_RootRouter> with WidgetsBindingObserver {
               outputFormat: widget.state.effectiveSettings.outputFormat,
               removeFatiha: widget.state.effectiveSettings.removeFatiha,
               silenceGap: widget.state.effectiveSettings.silenceGap,
+              trimRanges: savedRanges,
+              customMerged: job.outputFiles.length <= 1,
+              sourceTab: srcUrl.isNotEmpty ? srcTab : 0,
+              sourceUrl: srcUrl,
             ),
           );
         },

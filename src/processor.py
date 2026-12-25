@@ -65,6 +65,26 @@ BYTES_PER_SAMPLE = 2
 
 FADE_IN_S = 0.25
 FADE_OUT_S = 0.30
+INTRA_FADE_IN_S = 0.06
+INTRA_FADE_OUT_S = 0.08
+EXPORT_SAMPLE_RATE = 44100
+EXPORT_CHANNELS = 2
+EXPORT_FRAME_BYTES = EXPORT_CHANNELS * BYTES_PER_SAMPLE  # 4 bytes per stereo s16le frame
+
+
+def _ensure_ffmpeg_on_path():
+    """Fallback to static_ffmpeg binaries when system ffmpeg/ffprobe are not on PATH."""
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        return
+    try:
+        import static_ffmpeg
+
+        static_ffmpeg.add_paths()
+    except Exception:
+        pass
+
+
+_ensure_ffmpeg_on_path()
 
 # Structural Arabic markers (used after full normalization & punctuation strip)
 FATIHA_PHRASES = (
@@ -91,7 +111,7 @@ FATIHA_STRONG_PHRASES = (
     "غير المغضوب",
     "ولا الضالين",
 )
-FATIHA_END_EXACT = {"الضالين", "الظالين", "ولالضالين", "والضالين"}
+FATIHA_END_EXACT = {"الضالين", "الظالين", "ولالضالين", "والضالين", "ولاالضالين", "والظالين"}
 AMIN_EXACT = {"امين", "امبن"}
 TAKBEER_1_EXACT = {"الله", "اللة"}
 TAKBEER_2_EXACT = {"اكبر"}
@@ -420,11 +440,16 @@ def compute_waveform_peaks(frame_db: list, bars: int = 64) -> list:
     return peaks
 
 
-def normalize_trim_ranges(raw_ranges: list, total_ms: int, min_len_ms: int = 300) -> list:
+def normalize_trim_ranges(raw_ranges: list, total_ms: int, min_len_ms: int = 300,
+                          stats: dict = None) -> list:
     """
     Validate, clamp, sort, and merge user-requested custom trim ranges [(start_ms, end_ms)].
     Accepts dicts with start_sec/end_sec or start_ms/end_ms, or 2-tuples/lists in ms.
+    Optionally populates `stats` with `clamped_count` and `dropped_count`.
     """
+    if stats is not None:
+        stats["clamped_count"] = 0
+        stats["dropped_count"] = 0
     if not raw_ranges or total_ms <= 0:
         return []
     parsed = []
@@ -445,13 +470,23 @@ def normalize_trim_ranges(raw_ranges: list, total_ms: int, min_len_ms: int = 300
             s_ms = float(item[0])
             e_ms = float(item[1])
         if s_ms is None or e_ms is None:
+            if stats is not None:
+                stats["dropped_count"] += 1
             continue
         if not (math.isfinite(s_ms) and math.isfinite(e_ms)):
+            if stats is not None:
+                stats["dropped_count"] += 1
             continue
-        c_s = max(0, min(int(total_ms), int(round(s_ms))))
-        c_e = max(0, min(int(total_ms), int(round(e_ms))))
+        raw_s = int(round(s_ms))
+        raw_e = int(round(e_ms))
+        c_s = max(0, min(int(total_ms), raw_s))
+        c_e = max(0, min(int(total_ms), raw_e))
         if c_e - c_s >= min_len_ms:
+            if stats is not None and (c_s != raw_s or c_e != raw_e):
+                stats["clamped_count"] += 1
             parsed.append((c_s, c_e))
+        elif stats is not None:
+            stats["dropped_count"] += 1
 
     if not parsed:
         return []
@@ -493,9 +528,18 @@ def prune_transition_islands(islands: list, total_ms: int, frame_db: list = None
 
     sens_bias = 0.0
     if sensitivity == "kept_takbeer":
-        sens_bias = 0.12
+        sens_bias = 0.22
     elif sensitivity == "clipped_surah":
-        sens_bias = -0.14
+        sens_bias = -0.22
+
+    mid_min_gap = 1600 if sensitivity == "kept_takbeer" else (3000 if sensitivity == "clipped_surah" else 2000)
+    mid_max_dur = 5800 if sensitivity == "kept_takbeer" else (4200 if sensitivity == "clipped_surah" else 5200)
+    open_max_dur = 3000 if sensitivity == "kept_takbeer" else (1600 if sensitivity == "clipped_surah" else 2400)
+    open_min_gap = 300 if sensitivity == "kept_takbeer" else (650 if sensitivity == "clipped_surah" else 350)
+    trail_max_dur = 2800 if sensitivity == "kept_takbeer" else (1200 if sensitivity == "clipped_surah" else 2200)
+    trail_min_after = 2200 if sensitivity == "kept_takbeer" else (3600 if sensitivity == "clipped_surah" else 2800)
+    close_max_dur = 5800 if sensitivity == "kept_takbeer" else (4200 if sensitivity == "clipped_surah" else 5200)
+    close_min_before = 1100 if sensitivity == "kept_takbeer" else (2200 if sensitivity == "clipped_surah" else 1400)
 
     kept = []
     for k, (s_ms, e_ms) in enumerate(islands):
@@ -507,10 +551,10 @@ def prune_transition_islands(islands: list, total_ms: int, frame_db: list = None
         is_quiet_edited_takbeer = False
 
         # 1. Middle Ruku/Sujud/Sitting burst (Takbeer / Tasmi')
-        if dur <= 5200:
-            if gap_before >= 2000 and gap_after >= 2000:
+        if dur <= mid_max_dur:
+            if gap_before >= mid_min_gap and gap_after >= mid_min_gap:
                 heur_trans = True
-            elif (gap_before >= 2800 and gap_after >= 1200) or (gap_after >= 2800 and gap_before >= 1200):
+            elif (gap_before >= mid_min_gap + 800 and gap_after >= 1200) or (gap_after >= mid_min_gap + 800 and gap_before >= 1200):
                 heur_trans = True
 
         # 1b. Edited-compilation inter-Rakah Takbeer (bowing/rising off-axis voice
@@ -533,28 +577,34 @@ def prune_transition_islands(islands: list, total_ms: int, frame_db: list = None
                 is_quiet_edited_takbeer = True
 
         # 2. Opening Takbeer at file start
-        if not heur_trans and k == 0 and dur <= 2400 and gap_after >= 350 and n > 1:
-            heur_trans = True
+        if not heur_trans and k == 0 and dur <= open_max_dur and gap_after >= open_min_gap and n > 1:
+            if sensitivity == "clipped_surah" and frame_db:
+                cur_db = _island_mean_db(s_ms, e_ms)
+                nxt_db = _island_mean_db(*islands[1])
+                if cur_db <= nxt_db - 2.0 or dur <= 1050:
+                    heur_trans = True
+            else:
+                heur_trans = True
 
         # 3. Trailing Takbeer attached before a clear Ruku/Sujud silence (>=2.8s);
         # guard full-voice final Surah verses preceded by only a short breath pause.
-        if not heur_trans and dur <= 2200 and gap_before >= 450 and gap_after >= 2800:
+        if not heur_trans and dur <= trail_max_dur and gap_before >= 450 and gap_after >= trail_min_after:
             if frame_db:
                 cur_db = _island_mean_db(s_ms, e_ms)
                 prev_db = _island_mean_db(*islands[k - 1]) if k > 0 else speech_p85
-                if cur_db <= prev_db - 2.5 or dur <= 1350:
+                if cur_db <= prev_db - 2.5 or dur <= (1700 if sensitivity == "kept_takbeer" else 1350):
                     heur_trans = True
             else:
                 heur_trans = True
 
         # 4. Rising Takbeer right after a Ruku/Sujud cluster (>=2.8s silence + prior break)
-        if not heur_trans and k > 0 and dur <= 2200 and gap_before >= 2800 and gap_after >= 300:
+        if not heur_trans and k > 0 and dur <= trail_max_dur and gap_before >= trail_min_after and gap_after >= 300:
             if gap_before >= 4500 or (k >= 2 and (s_ms - islands[k - 2][1]) >= 5000):
                 heur_trans = True
 
         # 5. Final Tasleem / closing Takbeer at end of recording (require real break or softer level)
-        if not heur_trans and k == n - 1 and dur <= 5200 and gap_before >= 1400 and n > 1:
-            if gap_before >= 2200:
+        if not heur_trans and k == n - 1 and dur <= close_max_dur and gap_before >= close_min_before and n > 1:
+            if gap_before >= 2200 or (sensitivity == "kept_takbeer" and gap_before >= 1500):
                 heur_trans = True
             elif frame_db and dur <= 3600:
                 cur_db = _island_mean_db(s_ms, e_ms)
@@ -751,7 +801,7 @@ def split_edited_taraweeh_group(group: list) -> list:
         return [group]
 
     f0_dur = group[major_idx[0]][1] - group[major_idx[0]][0]
-    if not (15000 <= f0_dur <= 55000):
+    if not (15000 <= f0_dur <= 68000):
         return [group]
 
     rakah_start_majors = [0]  # indices into `major_idx`
@@ -826,17 +876,18 @@ def find_fatiha_split_acoustic(sub_islands: list, frame_db: list, hop_ms: int,
     if rec_dur < 18000:
         return -1
 
+    long_rakah_max = min(92000, rec_dur - 15000) if rec_dur >= 120000 else 65000
     if sensitivity == "missed_fatiha":
         min_offset = 6000 if rec_dur < 32000 else 9000
-        max_offset = min(72000, rec_dur - 3000)
+        max_offset = min(max(85000, long_rakah_max), rec_dur - 3000)
         min_gap_gate = 220
     elif sensitivity == "clipped_surah":
         min_offset = 7500 if rec_dur < 32000 else 14000
-        max_offset = min(62000, rec_dur - 4500)
+        max_offset = min(max(62000, min(long_rakah_max, 80000)), rec_dur - 4500)
         min_gap_gate = 350
     else:
         min_offset = 6500 if rec_dur < 32000 else 12000
-        max_offset = min(65000, rec_dur - 4000)
+        max_offset = min(long_rakah_max, rec_dur - 4000)
         min_gap_gate = 280
 
     if max_offset <= min_offset:
@@ -868,10 +919,12 @@ def find_fatiha_split_acoustic(sub_islands: list, frame_db: list, hop_ms: int,
         if rec_dur < 32000:
             weight = 1.25 if 7000 <= t_rel <= 19000 else 0.90
         else:
-            if 18000 <= t_rel <= 48000:
+            if 18000 <= t_rel <= 52000:
                 weight = 1.30
-            elif 13000 <= t_rel < 18000 or 48000 < t_rel <= 58000:
+            elif 13000 <= t_rel < 18000 or 52000 < t_rel <= 68000:
                 weight = 1.05
+            elif 68000 < t_rel <= 92000 and rec_dur >= 120000:
+                weight = 0.92
             else:
                 weight = 0.80
 
@@ -1886,6 +1939,10 @@ class PrayerProcessor:
             else:
                 keep = full
 
+            self.last_run_meta["mode"] = "merged" if merged else "separate"
+            self.last_run_meta["remove_fatiha_applied"] = bool(
+                self.remove_fatiha and surah and self.last_run_meta.get("fatiha_ranges")
+            )
             self.last_run_meta["kept_sec"] = round(sum(max(0, e - s) for s, e in keep) / 1000.0, 2)
             return self._build_output(filepath, keep, surah_names, title, output_dir, merged, "تلاوة", ctx)
         finally:
@@ -1911,6 +1968,8 @@ class PrayerProcessor:
                     raise RuntimeError("تعذر قراءة الملف الصوتي؛ تأكد من سلامته وأنه غير تالف.")
                 return self._export_single(filepath, title, output_dir, "ركعة")
 
+            self.last_run_meta["mode"] = "rakahs"
+            self.last_run_meta["remove_fatiha_applied"] = False
             self.last_run_meta["kept_sec"] = round(sum(max(0, e - s) for s, e in full) / 1000.0, 2)
             return self._build_output(filepath, full, surah_names, title, output_dir, False, "الركعة", ctx)
         finally:
@@ -1926,11 +1985,13 @@ class PrayerProcessor:
                 raise RuntimeError("تعذر قراءة الملف الصوتي؛ تأكد من سلامته وأنه غير تالف.")
             dur_s = round(total_ms / 1000.0, 2)
             frame_db = []
-            if os.path.isfile(filepath):
+            if os.path.isfile(filepath) and total_ms <= 300_000:
                 frame_db, _ = self._extract_acoustic_map(filepath, total_ms)
             noise_floor_db, _, speech_p85_db = _estimate_thresholds(frame_db) if frame_db else (-45.0, -30.0, -15.0)
             peaks = compute_waveform_peaks(frame_db, bars=64) if frame_db else []
             self.last_run_meta = {
+                "mode": "clean",
+                "remove_fatiha_applied": False,
                 "duration_sec": dur_s,
                 "kept_sec": dur_s,
                 "rakahs_detected": 0,
@@ -1962,30 +2023,16 @@ class PrayerProcessor:
             if total_ms <= 0:
                 raise RuntimeError("تعذر قراءة الملف الصوتي؛ تأكد من سلامته وأنه غير تالف.")
 
-            norm_ranges = normalize_trim_ranges(ranges, int(round(total_ms)))
+            norm_stats = {}
+            norm_ranges = normalize_trim_ranges(ranges, int(round(total_ms)), stats=norm_stats)
             if not norm_ranges:
-                raise RuntimeError("يرجى تحديد نطاق قص صالح (البداية أقل من النهاية وضمن مدة التسجيل).")
-
-            frame_db, _ = self._extract_acoustic_map(filepath, total_ms)
-            noise_floor_db, _, speech_p85_db = _estimate_thresholds(frame_db) if frame_db else (-45.0, -30.0, -15.0)
-            peaks = compute_waveform_peaks(frame_db, bars=64) if frame_db else []
+                dur_disp = int(round(total_ms / 1000.0))
+                raise RuntimeError(
+                    f"نطاقات القص المحددة تقع خارج مدة التسجيل ({dur_disp // 60:02d}:{dur_disp % 60:02d}) أو أقصر من 0.3 ثانية."
+                )
 
             kept_ms = sum(e - s for s, e in norm_ranges)
             dur_s = round(total_ms / 1000.0, 2)
-            self.last_run_meta = {
-                "duration_sec": dur_s,
-                "kept_sec": round(kept_ms / 1000.0, 2),
-                "rakahs_detected": len(norm_ranges),
-                "engine_used": "custom_trim",
-                "surahs": [f"مقطع {i + 1}" for i in range(len(norm_ranges))],
-                "fatiha_ranges": [],
-                "surah_ranges": norm_ranges,
-                "noise_floor_db": round(noise_floor_db, 2),
-                "speech_p85_db": round(speech_p85_db, 2),
-                "waveform_peaks": peaks,
-                "features_snapshot": {},
-            }
-
             safe_title = self._safe(title)
             date = datetime.now().strftime("%Y-%m-%d")
             codec_args = self._resolve_codec_args(filepath)
@@ -2000,29 +2047,59 @@ class PrayerProcessor:
                     gap_s=self.silence_gap if len(norm_ranges) > 1 else 0.0,
                     denoise=denoise,
                     normalize_loudness=normalize_loudness,
+                    total_ms=total_ms,
                 )
-                return self._maybe_limit_output(out_path) if ok else []
+                results = self._maybe_limit_output(out_path) if ok else []
+            else:
+                out_paths = []
+                for idx, _ in enumerate(norm_ranges):
+                    name_parts = [p for p in (safe_title, f"مقطع_{idx + 1}", date) if p]
+                    op = os.path.join(output_dir, f"{'_'.join(name_parts)}{self.output_ext}")
+                    if os.path.exists(op):
+                        op = os.path.join(output_dir, f"{'_'.join(name_parts)}_{uuid.uuid4().hex[:4]}{self.output_ext}")
+                    out_paths.append(op)
 
-            out_paths = []
-            for idx, _ in enumerate(norm_ranges):
-                name_parts = [p for p in (safe_title, f"مقطع_{idx + 1}", date) if p]
-                op = os.path.join(output_dir, f"{'_'.join(name_parts)}{self.output_ext}")
-                if os.path.exists(op):
-                    op = os.path.join(output_dir, f"{'_'.join(name_parts)}_{uuid.uuid4().hex[:4]}{self.output_ext}")
-                out_paths.append(op)
+                results = []
+                for b_start in range(0, len(norm_ranges), 8):
+                    done = self._extract_batch_to_files(
+                        filepath,
+                        norm_ranges[b_start:b_start + 8],
+                        out_paths[b_start:b_start + 8],
+                        codec_args=codec_args,
+                        apply_loudnorm=normalize_loudness,
+                        denoise=denoise,
+                        total_ms=total_ms,
+                    )
+                    for op in done:
+                        results.extend(self._maybe_limit_output(op))
 
-            results = []
-            for b_start in range(0, len(norm_ranges), 8):
-                done = self._extract_batch_to_files(
-                    filepath,
-                    norm_ranges[b_start:b_start + 8],
-                    out_paths[b_start:b_start + 8],
-                    codec_args=codec_args,
-                    apply_loudnorm=normalize_loudness,
-                    denoise=denoise,
-                )
-                for op in done:
-                    results.extend(self._maybe_limit_output(op))
+            # Avoid decoding multi-hour originals just to draw UI waveform peaks
+            frame_db = []
+            if total_ms <= 300_000:
+                frame_db, _ = self._extract_acoustic_map(filepath, total_ms)
+            elif results and os.path.isfile(results[0]) and kept_ms <= 300_000:
+                frame_db, _ = self._extract_acoustic_map(results[0], float(kept_ms))
+            noise_floor_db, _, speech_p85_db = _estimate_thresholds(frame_db) if frame_db else (-45.0, -30.0, -15.0)
+            peaks = compute_waveform_peaks(frame_db, bars=64) if frame_db else []
+
+            self.last_run_meta = {
+                "mode": "custom",
+                "custom_merged": bool(merged),
+                "remove_fatiha_applied": False,
+                "clamped_count": int(norm_stats.get("clamped_count", 0)),
+                "dropped_count": int(norm_stats.get("dropped_count", 0)),
+                "duration_sec": dur_s,
+                "kept_sec": round(kept_ms / 1000.0, 2),
+                "rakahs_detected": len(norm_ranges),
+                "engine_used": "custom_trim",
+                "surahs": [f"مقطع {i + 1}" for i in range(len(norm_ranges))],
+                "fatiha_ranges": [],
+                "surah_ranges": norm_ranges,
+                "noise_floor_db": round(noise_floor_db, 2),
+                "speech_p85_db": round(speech_p85_db, 2),
+                "waveform_peaks": peaks,
+                "features_snapshot": {},
+            }
             return results
         finally:
             self._exit_tmp_scope(tmp_dir)
@@ -2031,75 +2108,112 @@ class PrayerProcessor:
     #   SAMPLE-ACCURATE FFMPEG EXPORT & TELEGRAM SIZE HANDLING
     # ═══════════════════════════════════════════════════════════════
 
+    def _extract_single_segment_fast(self, filepath: str, s_ms: int, e_ms: int, out_path: str,
+                                     codec_args: list, apply_loudnorm: bool = False,
+                                     denoise: bool = True, raw_pcm: bool = False,
+                                     total_ms: float = 0.0,
+                                     fade_in_s: float = FADE_IN_S,
+                                     fade_out_s: float = FADE_OUT_S) -> bool:
+        """
+        Extract a single segment using fast two-stage input seeking (`-ss pre_s -i`)
+        followed by sample-accurate `atrim` in O(1) RAM (no `asplit` full-file buffering).
+        Falls back gracefully without `afftdn` and/or `loudnorm` if a filter fails.
+        """
+        s_s = max(0.0, s_ms / 1000.0)
+        e_s = max(s_s + 0.05, e_ms / 1000.0)
+        if total_ms > 0:
+            max_s = total_ms / 1000.0
+            s_s = min(s_s, max(0.0, max_s - 0.05))
+            e_s = min(max_s, max(s_s + 0.05, e_s))
+        dur_s = e_s - s_s
+        if dur_s < 0.05:
+            return False
+
+        pre_s = max(0.0, s_s - 3.0) if s_s > 5.0 else 0.0
+        fine_s = max(0.0, s_s - pre_s)
+        fine_e = fine_s + dur_s
+        fi = min(fade_in_s, dur_s / 4.0)
+        fo = min(fade_out_s, dur_s / 4.0)
+        fo_start = max(0.0, dur_s - fo)
+        avail = _get_available_filters()
+
+        attempts = [(bool(denoise), bool(apply_loudnorm))]
+        if denoise:
+            attempts.append((False, bool(apply_loudnorm)))
+        if apply_loudnorm:
+            attempts.append((False, False))
+
+        last_err = None
+        for use_dn, use_ln in attempts:
+            af_parts = [
+                f"atrim=start={fine_s:.3f}:end={fine_e:.3f}",
+                "asetpts=PTS-STARTPTS",
+                f"aformat=sample_rates={EXPORT_SAMPLE_RATE}:channel_layouts=stereo",
+            ]
+            if not avail or "highpass" in avail:
+                af_parts.append("highpass=f=80")
+            if use_dn and (not avail or "afftdn" in avail):
+                af_parts.append("afftdn=nf=-25")
+            if fi >= 0.01:
+                af_parts.append(f"afade=t=in:st=0:d={fi:.3f}")
+            if fo >= 0.01:
+                af_parts.append(f"afade=t=out:st={fo_start:.3f}:d={fo:.3f}")
+            if use_ln and dur_s >= 3.0 and (not avail or "loudnorm" in avail):
+                af_parts.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+            if pre_s > 0:
+                cmd += ["-ss", f"{pre_s:.3f}"]
+            cmd += ["-i", filepath, "-vn", "-af", ",".join(af_parts)]
+            if raw_pcm:
+                cmd += ["-f", "s16le", "-ac", str(EXPORT_CHANNELS), "-ar", str(EXPORT_SAMPLE_RATE), out_path]
+            else:
+                cmd += [*codec_args, out_path]
+            try:
+                subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=180)
+                if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                    return True
+            except Exception as e:
+                last_err = e
+                if os.path.exists(out_path):
+                    try:
+                        os.remove(out_path)
+                    except OSError:
+                        pass
+                logger.warning(
+                    "Segment FFmpeg failed (dn=%s, ln=%s, %s); retrying fallback if available",
+                    use_dn, use_ln, type(e).__name__,
+                )
+        if last_err is not None:
+            logger.error("Segment FFmpeg extraction failed after fallbacks: %s", last_err)
+        return False
+
     def _extract_batch_to_files(self, filepath: str, ranges: list, out_paths: list,
                                 codec_args: list, apply_loudnorm: bool = False,
-                                denoise: bool = True) -> list:
+                                denoise: bool = True, total_ms: float = 0.0,
+                                fade_in_s: float = FADE_IN_S,
+                                fade_out_s: float = FADE_OUT_S) -> list:
         """
-        Extract up to 8 segments in a single sequential read of `filepath`
-        using sample-accurate `atrim` without `asplit+concat` RAM buffering.
+        Extract segments using two-stage fast seeking per segment so memory stays O(1)
+        even for multi-hour recordings without full-file `asplit` buffering.
         """
         if not ranges or len(ranges) != len(out_paths):
             return []
-
-        avail = _get_available_filters()
-        pre_chain = ["aformat=sample_rates=44100:channel_layouts=stereo"]
-        if not avail or "highpass" in avail:
-            pre_chain.append("highpass=f=80")
-        if denoise and "afftdn" in avail:
-            pre_chain.append("afftdn=nf=-25")
-
-        n = len(ranges)
-        lines = []
-        if n == 1:
-            lines.append(f"[0:a]{','.join(pre_chain)}[prep0]")
-        else:
-            split_labels = "".join(f"[prep{k}]" for k in range(n))
-            lines.append(f"[0:a]{','.join(pre_chain)},asplit={n}{split_labels}")
-
-        for k, (s_ms, e_ms) in enumerate(ranges):
-            s_s = max(0.0, s_ms / 1000.0)
-            e_s = max(s_s + 0.3, e_ms / 1000.0)
-            dur_s = e_s - s_s
-            fi = min(FADE_IN_S, dur_s / 4.0)
-            fo = min(FADE_OUT_S, dur_s / 4.0)
-            fo_start = max(0.0, dur_s - fo)
-            tail = (
-                f",loudnorm=I=-16:TP=-1.5:LRA=11"
-                if (apply_loudnorm and dur_s >= 3.0 and (not avail or "loudnorm" in avail))
-                else ""
+        done = []
+        for (s_ms, e_ms), op in zip(ranges, out_paths):
+            ok = self._extract_single_segment_fast(
+                filepath, s_ms, e_ms, op,
+                codec_args=codec_args,
+                apply_loudnorm=apply_loudnorm,
+                denoise=denoise,
+                raw_pcm=False,
+                total_ms=total_ms,
+                fade_in_s=fade_in_s,
+                fade_out_s=fade_out_s,
             )
-            lines.append(
-                f"[prep{k}]atrim=start={s_s:.3f}:end={e_s:.3f},asetpts=PTS-STARTPTS,"
-                f"afade=t=in:st=0:d={fi:.3f},afade=t=out:st={fo_start:.3f}:d={fo:.3f}{tail}[seg{k}]"
-            )
-
-        script_path = os.path.join(self._get_tmp_dir(), f"fc_{uuid.uuid4().hex[:8]}.txt")
-        try:
-            with open(script_path, "w", encoding="utf-8") as f:
-                f.write(";\n".join(lines))
-
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", filepath,
-                   "-filter_complex_script", script_path]
-            for k, op in enumerate(out_paths):
-                cmd += ["-map", f"[seg{k}]", *codec_args, op]
-
-            subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=180)
-            return [op for op in out_paths if os.path.exists(op) and os.path.getsize(op) > 0]
-        except Exception as e:
-            if denoise:
-                logger.warning(f"Batch FFmpeg with afftdn failed ({type(e).__name__}); retrying without afftdn")
-                return self._extract_batch_to_files(
-                    filepath, ranges, out_paths, codec_args,
-                    apply_loudnorm=apply_loudnorm, denoise=False,
-                )
-            logger.error(f"Batch FFmpeg extraction failed: {e}")
-            return []
-        finally:
-            if os.path.exists(script_path):
-                try:
-                    os.remove(script_path)
-                except OSError:
-                    pass
+            if ok:
+                done.append(op)
+        return done
 
     def _resolve_codec_args(self, filepath: str) -> list:
         """Return FFmpeg codec flags matching the selected `output_format` and bitrate ceiling."""
@@ -2117,95 +2231,117 @@ class PrayerProcessor:
 
     def _export_ranges_single_pass(self, filepath: str, ranges: list, out_path: str,
                                    gap_s: float = 0.0, denoise: bool = True,
-                                   normalize_loudness: bool = True) -> bool:
+                                   normalize_loudness: bool = True,
+                                   gaps_s: list = None,
+                                   total_ms: float = 0.0,
+                                   fade_profiles: list = None) -> bool:
         """
-        Extract and optionally concatenate multiple [start_ms, end_ms] ranges
-        with sample-accurate `atrim` and low memory footprint.
+        Extract and seamlessly concatenate multiple [start_ms, end_ms] ranges
+        using O(1)-RAM raw stereo s16le PCM assembly (unlimited segments, zero click/drift)
+        and one final streaming encode pass with optional EBU R128 loudness normalization.
         """
         if not ranges:
             return False
 
         codec_args = self._resolve_codec_args(filepath)
         if len(ranges) == 1:
+            fi, fo = fade_profiles[0] if (fade_profiles and len(fade_profiles) == 1) else (FADE_IN_S, FADE_OUT_S)
             ok = self._extract_batch_to_files(
                 filepath, ranges, [out_path],
                 codec_args=codec_args,
                 apply_loudnorm=normalize_loudness,
                 denoise=denoise,
+                total_ms=total_ms,
+                fade_in_s=fi,
+                fade_out_s=fo,
             )
             return bool(ok)
 
-        # Multi-segment merge: extract lossless intermediate FLACs in batches of 8,
-        # then concatenate sequentially with a single optional loudness normalization pass.
         tmp_dir = self._get_tmp_dir()
-        temp_files = []
-        gap_file = ""
+        part_files = []
+        merged_pcm = os.path.join(tmp_dir, f"merged_{uuid.uuid4().hex[:8]}.pcm")
         try:
-            for b_start in range(0, len(ranges), 8):
-                batch_ranges = ranges[b_start:b_start + 8]
-                batch_outs = [
-                    os.path.join(tmp_dir, f"part_{uuid.uuid4().hex[:8]}.flac")
-                    for _ in batch_ranges
-                ]
-                done = self._extract_batch_to_files(
-                    filepath, batch_ranges, batch_outs,
-                    codec_args=["-c:a", "flac"],
+            for idx, (s_ms, e_ms) in enumerate(ranges):
+                pf = os.path.join(tmp_dir, f"part_{uuid.uuid4().hex[:8]}.pcm")
+                fi, fo = (
+                    fade_profiles[idx]
+                    if (fade_profiles and idx < len(fade_profiles))
+                    else (FADE_IN_S, FADE_OUT_S)
+                )
+                ok = self._extract_single_segment_fast(
+                    filepath, s_ms, e_ms, pf,
+                    codec_args=[],
                     apply_loudnorm=False,
                     denoise=denoise,
+                    raw_pcm=True,
+                    total_ms=total_ms,
+                    fade_in_s=fi,
+                    fade_out_s=fo,
                 )
-                if len(done) != len(batch_ranges):
+                if not ok:
                     return False
-                temp_files.extend(done)
+                part_files.append(pf)
 
-            if gap_s > 0.05:
-                gap_file = os.path.join(tmp_dir, f"gap_{uuid.uuid4().hex[:8]}.flac")
-                subprocess.run([
-                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                    "-f", "lavfi", "-t", f"{gap_s:.3f}",
-                    "-i", "anullsrc=r=44100:cl=stereo",
-                    "-c:a", "flac", gap_file,
-                ], capture_output=True, text=True, check=True, timeout=30)
+            # Bit-exact frame-aligned PCM concatenation with per-boundary gaps (zero subprocess overhead)
+            with open(merged_pcm, "wb") as out_fh:
+                for idx, pf in enumerate(part_files):
+                    with open(pf, "rb") as in_fh:
+                        shutil.copyfileobj(in_fh, out_fh, length=65536)
+                    if idx < len(part_files) - 1:
+                        b_gap = float(gaps_s[idx]) if (gaps_s and idx < len(gaps_s)) else float(gap_s)
+                        if b_gap > 0.02:
+                            zero_frames = int(round(b_gap * EXPORT_SAMPLE_RATE))
+                            remaining = zero_frames * EXPORT_FRAME_BYTES
+                            zero_block = b"\x00" * 65536
+                            while remaining > 0:
+                                write_n = min(remaining, len(zero_block))
+                                out_fh.write(zero_block[:write_n])
+                                remaining -= write_n
 
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
-            inputs_order = []
-            for idx, tf in enumerate(temp_files):
-                inputs_order.append(tf)
-                if gap_file and idx < len(temp_files) - 1:
-                    inputs_order.append(gap_file)
+            if not os.path.exists(merged_pcm) or os.path.getsize(merged_pcm) == 0:
+                return False
 
-            for ip in inputs_order:
-                cmd += ["-i", ip]
-
-            total_dur_s = sum((e - s) / 1000.0 for s, e in ranges)
+            total_dur_s = os.path.getsize(merged_pcm) / float(EXPORT_SAMPLE_RATE * EXPORT_FRAME_BYTES)
             avail = _get_available_filters()
-            in_labels = "".join(f"[{i}:a]" for i in range(len(inputs_order)))
-            if normalize_loudness and total_dur_s >= 3.0 and (not avail or "loudnorm" in avail):
-                fc = f"{in_labels}concat=n={len(inputs_order)}:v=0:a=1,loudnorm=I=-16:TP=-1.5:LRA=11[outa]"
-            else:
-                fc = f"{in_labels}concat=n={len(inputs_order)}:v=0:a=1[outa]"
-
-            cmd += ["-filter_complex", fc, "-map", "[outa]", *codec_args, out_path]
-            subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=240)
-            return os.path.exists(out_path) and os.path.getsize(out_path) > 0
+            use_ln_options = (
+                [True, False]
+                if (normalize_loudness and total_dur_s >= 3.0 and (not avail or "loudnorm" in avail))
+                else [False]
+            )
+            for use_ln in use_ln_options:
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "s16le", "-ar", str(EXPORT_SAMPLE_RATE), "-ac", str(EXPORT_CHANNELS),
+                    "-i", merged_pcm,
+                ]
+                if use_ln:
+                    cmd += ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"]
+                cmd += [*codec_args, out_path]
+                try:
+                    subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=240)
+                    if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                        return True
+                except Exception as e:
+                    logger.warning("Merged PCM encode failed (ln=%s, %s)", use_ln, type(e).__name__)
+                    if os.path.exists(out_path):
+                        try:
+                            os.remove(out_path)
+                        except OSError:
+                            pass
+            return False
         except Exception as e:
-            if denoise:
-                logger.warning(f"Merged FFmpeg with afftdn failed ({type(e).__name__}); retrying without afftdn")
-                return self._export_ranges_single_pass(
-                    filepath, ranges, out_path, gap_s=gap_s, denoise=False,
-                    normalize_loudness=normalize_loudness,
-                )
-            logger.error(f"Merged FFmpeg export failed: {e}")
+            logger.error("Merged FFmpeg export failed: %s", e)
             return False
         finally:
-            for tf in temp_files:
-                if os.path.exists(tf):
+            for pf in part_files:
+                if os.path.exists(pf):
                     try:
-                        os.remove(tf)
+                        os.remove(pf)
                     except OSError:
                         pass
-            if gap_file and os.path.exists(gap_file):
+            if os.path.exists(merged_pcm):
                 try:
-                    os.remove(gap_file)
+                    os.remove(merged_pcm)
                 except OSError:
                     pass
 
@@ -2228,17 +2364,30 @@ class PrayerProcessor:
         date = datetime.now().strftime("%Y-%m-%d")
         islands = (acoustic_ctx or {}).get("islands", [])
         frame_db = (acoustic_ctx or {}).get("frame_db", [])
+        total_ms = float((acoustic_ctx or {}).get("total_ms", 0.0) or 0.0)
+        intra_gap_s = min(0.35, max(0.18, self.silence_gap * 0.4))
 
-        # Optionally strip >3s dead-air gaps inside each kept segment
+        # Compress >3.5s dead-air gaps inside each kept recitation block cleanly
         def _expand_dead_air(seg_s: int, seg_e: int) -> list:
             if islands and frame_db:
-                return compress_dead_air_ranges(seg_s, seg_e, islands, frame_db, HOP_MS, max_pause_ms=3000)
+                return compress_dead_air_ranges(seg_s, seg_e, islands, frame_db, HOP_MS, max_pause_ms=3500)
             return [(seg_s, seg_e)]
 
         if merged:
             expanded = []
-            for s, e in segments:
-                expanded.extend(_expand_dead_air(s, e))
+            gaps_s = []
+            fade_profiles = []
+            for seg_idx, (s, e) in enumerate(segments):
+                subs = _expand_dead_air(s, e)
+                for sub_i, rng in enumerate(subs):
+                    fi = FADE_IN_S if sub_i == 0 else INTRA_FADE_IN_S
+                    fo = FADE_OUT_S if sub_i == len(subs) - 1 else INTRA_FADE_OUT_S
+                    expanded.append(rng)
+                    fade_profiles.append((fi, fo))
+                    if sub_i < len(subs) - 1:
+                        gaps_s.append(intra_gap_s)
+                    elif seg_idx < len(segments) - 1:
+                        gaps_s.append(self.silence_gap)
 
             detected_surahs = [n for n in surah_names if n]
             unique_surahs = list(dict.fromkeys(detected_surahs))
@@ -2254,7 +2403,13 @@ class PrayerProcessor:
             if os.path.exists(out_path):
                 out_path = os.path.join(output_dir, f"{'_'.join(parts_name)}_{uuid.uuid4().hex[:4]}{self.output_ext}")
 
-            ok = self._export_ranges_single_pass(filepath, expanded, out_path, gap_s=self.silence_gap)
+            ok = self._export_ranges_single_pass(
+                filepath, expanded, out_path,
+                gap_s=self.silence_gap,
+                gaps_s=gaps_s,
+                total_ms=total_ms,
+                fade_profiles=fade_profiles,
+            )
             if not ok:
                 return []
             return self._maybe_limit_output(out_path)
@@ -2274,7 +2429,21 @@ class PrayerProcessor:
             if len(sub_ranges) == 1:
                 single_batch.append((idx, sub_ranges[0], out_path))
             else:
-                if self._export_ranges_single_pass(filepath, sub_ranges, out_path, gap_s=0.6):
+                sub_fades = [
+                    (
+                        FADE_IN_S if si == 0 else INTRA_FADE_IN_S,
+                        FADE_OUT_S if si == len(sub_ranges) - 1 else INTRA_FADE_OUT_S,
+                    )
+                    for si in range(len(sub_ranges))
+                ]
+                sub_gaps = [intra_gap_s] * (len(sub_ranges) - 1)
+                if self._export_ranges_single_pass(
+                    filepath, sub_ranges, out_path,
+                    gap_s=intra_gap_s,
+                    gaps_s=sub_gaps,
+                    total_ms=total_ms,
+                    fade_profiles=sub_fades,
+                ):
                     ordered_outputs[idx] = self._maybe_limit_output(out_path)
 
         codec_args = self._resolve_codec_args(filepath)
@@ -2287,6 +2456,7 @@ class PrayerProcessor:
                 codec_args=codec_args,
                 apply_loudnorm=True,
                 denoise=True,
+                total_ms=total_ms,
             )
             done_set = set(done)
             for idx, _, op in chunk:
@@ -2310,22 +2480,22 @@ class PrayerProcessor:
 
         dur_s = max(1.0, self._get_duration_ms(filepath) / 1000.0)
         codec_args = self._resolve_codec_args(filepath)
-        af = _build_clean_filters(dur_s=dur_s, denoise=True, normalize_loudness=True)
-        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", filepath, "-vn"]
-        if af:
-            cmd += ["-af", af]
-        cmd += [*codec_args, path]
-
-        try:
-            subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=240)
-        except Exception as e:
-            logger.warning(f"Single export with afftdn failed ({type(e).__name__}); retrying without afftdn")
-            af_safe = _build_clean_filters(dur_s=dur_s, denoise=False, normalize_loudness=True)
-            cmd_safe = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", filepath, "-vn"]
-            if af_safe:
-                cmd_safe += ["-af", af_safe]
-            cmd_safe += [*codec_args, path]
-            subprocess.run(cmd_safe, capture_output=True, text=True, check=True, timeout=240)
+        last_err = None
+        for use_dn, use_ln in ((True, True), (False, True), (False, False)):
+            af = _build_clean_filters(dur_s=dur_s, denoise=use_dn, normalize_loudness=use_ln)
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", filepath, "-vn"]
+            if af:
+                cmd += ["-af", af]
+            cmd += [*codec_args, path]
+            try:
+                subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=240)
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                logger.warning("Single export failed (dn=%s, ln=%s, %s); trying fallback", use_dn, use_ln, type(e).__name__)
+        if last_err is not None:
+            raise last_err
         return self._maybe_limit_output(path)
 
     def _enforce_telegram_limit(self, filepath: str) -> list:

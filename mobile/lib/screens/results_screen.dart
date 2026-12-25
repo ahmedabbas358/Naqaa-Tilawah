@@ -101,9 +101,10 @@ class _ResultsScreenState extends State<ResultsScreen> {
     final surahs = job.surahs.isNotEmpty
         ? job.surahs
         : List.generate(job.rakahsDetected, (i) => 'الركعة ${i + 1}');
-    final outputDur = primaryFile != null && primaryFile.durationSec > 0
-        ? primaryFile.durationSec
-        : job.analysis.keptSec;
+    final outputDur = files.isNotEmpty
+        ? files.fold<double>(0, (acc, f) => acc + (f.durationSec > 0 ? f.durationSec : 0))
+        : 0.0;
+    final resolvedOutputDur = outputDur > 0 ? outputDur : job.analysis.keptSec;
 
     final playingThis = widget.state.currentPlayingJob?.jobId == job.jobId;
     final fraction = (playingThis && widget.state.playerDur.inMilliseconds > 0)
@@ -192,8 +193,8 @@ class _ResultsScreenState extends State<ResultsScreen> {
                           const SizedBox(width: 8),
                           _SummaryBox(
                             icon: Icons.timer_outlined,
-                            label: 'مدة التلاوة',
-                            value: _fmtDur(outputDur),
+                            label: files.length > 1 ? 'إجمالي المدة' : 'مدة التلاوة',
+                            value: _fmtDur(resolvedOutputDur),
                           ),
                         ],
                       ),
@@ -223,7 +224,7 @@ class _ResultsScreenState extends State<ResultsScreen> {
                               _BeforeAfterMetric(
                                 label: 'الأصل -> المنقّى',
                                 value:
-                                    '${_fmtDur(job.analysis.originalSec)} → ${_fmtDur(outputDur)}',
+                                    '${_fmtDur(job.analysis.originalSec)} → ${_fmtDur(resolvedOutputDur)}',
                               ),
                               Container(
                                   width: 1,
@@ -457,51 +458,78 @@ class _ResultsScreenState extends State<ResultsScreen> {
 
             StaggeredReveal(
               index: 2,
-              child: Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'تقييمك يدرّب نموذج التعلم الآلي مباشرة:',
-                        style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5),
+              child: (job.mode == 'custom' || job.mode == 'clean')
+                  ? Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Row(
+                          children: [
+                            Icon(
+                              job.mode == 'custom'
+                                  ? Icons.content_cut_rounded
+                                  : Icons.cleaning_services_outlined,
+                              color: NaqaaColors.gold,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                job.mode == 'custom'
+                                    ? 'تم قص النطاقات الزمنية بدقة وفق اختيارك. يمكنك الضغط على "قص حسب الطلب / إعادة تعديل الخيارات" لتغيير الأوقات في أي وقت.'
+                                    : 'هذا الوضع ينقّي الصوت ويوازن الشدة دون قص أو عزل ركعات.',
+                                style: const TextStyle(fontSize: 12, height: 1.45),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          _FbChip(
-                            label: 'ممتاز ودقيق',
-                            icon: Icons.thumb_up_alt_outlined,
-                            active: _feedbackSent == 'good' || job.feedback == 'good',
-                            onTap: _sendingFb ? null : () => _sendFeedback('good'),
-                          ),
-                          _FbChip(
-                            label: 'بقيت الفاتحة',
-                            icon: Icons.menu_book_outlined,
-                            active: _feedbackSent == 'missed_fatiha',
-                            onTap: _sendingFb ? null : () => _sendFeedback('missed_fatiha'),
-                          ),
-                          _FbChip(
-                            label: 'قص من السورة',
-                            icon: Icons.content_cut,
-                            active: _feedbackSent == 'clipped_surah',
-                            onTap: _sendingFb ? null : () => _sendFeedback('clipped_surah'),
-                          ),
-                          _FbChip(
-                            label: 'بقي تكبير/ركوع',
-                            icon: Icons.warning_amber_rounded,
-                            active: _feedbackSent == 'kept_takbeer',
-                            onTap: _sendingFb ? null : () => _sendFeedback('kept_takbeer'),
-                          ),
-                        ],
+                    )
+                  : Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'تقييمك يدرّب نموذج التعلم الآلي مباشرة:',
+                              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5),
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                _FbChip(
+                                  label: 'ممتاز ودقيق',
+                                  icon: Icons.thumb_up_alt_outlined,
+                                  active: _feedbackSent == 'good' || job.feedback == 'good',
+                                  onTap: _sendingFb ? null : () => _sendFeedback('good'),
+                                ),
+                                if (job.mode != 'rakahs')
+                                  _FbChip(
+                                    label: 'بقيت الفاتحة',
+                                    icon: Icons.menu_book_outlined,
+                                    active: _feedbackSent == 'missed_fatiha',
+                                    onTap: _sendingFb ? null : () => _sendFeedback('missed_fatiha'),
+                                  ),
+                                _FbChip(
+                                  label: 'قص من السورة',
+                                  icon: Icons.content_cut,
+                                  active: _feedbackSent == 'clipped_surah',
+                                  onTap: _sendingFb ? null : () => _sendFeedback('clipped_surah'),
+                                ),
+                                _FbChip(
+                                  label: 'بقي تكبير/ركوع',
+                                  icon: Icons.warning_amber_rounded,
+                                  active: _feedbackSent == 'kept_takbeer',
+                                  onTap: _sendingFb ? null : () => _sendFeedback('kept_takbeer'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
-                    ],
-                  ),
-                ),
-              ),
+                    ),
             ),
           ],
         ),

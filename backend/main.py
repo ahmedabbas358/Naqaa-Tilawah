@@ -13,6 +13,7 @@ import hmac
 import html
 import ipaddress
 import json
+import math
 import os
 import shutil
 import socket
@@ -1906,6 +1907,8 @@ def _parse_trim_ranges(
                 s_val = float(entry.get("start_sec", entry.get("start")))
                 e_val = float(entry.get("end_sec", entry.get("end")))
         except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(s_val) and math.isfinite(e_val)):
             continue
         if s_val < 0 or e_val <= s_val or (e_val - s_val) < 0.3:
             continue

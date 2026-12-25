@@ -41,9 +41,18 @@ def _build_real_analysis(processor_obj: PrayerProcessor, meta: dict, acoustic_ct
         noise_floor_db, _, speech_p85_db = _estimate_thresholds(acoustic_ctx["frame_db"])
     snr_db = max(6.0, min(42.0, speech_p85_db - noise_floor_db))
 
+    if meta.get("remove_fatiha_applied") is not None:
+        fatiha_removed = bool(meta.get("remove_fatiha_applied"))
+    else:
+        fatiha_removed = bool(
+            processor_obj.remove_fatiha
+            and engine_used not in ("ffmpeg_clean", "custom_trim")
+            and meta.get("mode") != "rakahs"
+        )
+
     if meta.get("kept_sec") is not None and float(meta.get("kept_sec") or 0.0) > 0:
         kept_sec = float(meta["kept_sec"])
-    elif surah_ranges and processor_obj.remove_fatiha and engine_used != "ffmpeg_clean":
+    elif surah_ranges and fatiha_removed:
         kept_sec = sum(max(0, e - s) for s, e in surah_ranges) / 1000.0
     elif acoustic_ctx and acoustic_ctx.get("total_ms"):
         kept_sec = int(acoustic_ctx["total_ms"]) / 1000.0
@@ -81,12 +90,21 @@ def _build_real_analysis(processor_obj: PrayerProcessor, meta: dict, acoustic_ct
 
     summary_notes = []
     if engine_used == "custom_trim":
-        summary_notes.append(f"تم القص حسب الطلب بدقة ({len(segments)} مقطع، إجمالي {kept_sec:.1f} ثانية)")
+        merge_note = "مدمجة في ملف واحد" if meta.get("custom_merged", True) else "مفصولة في ملفات مستقلة"
+        summary_notes.append(f"تم القص حسب الطلب بدقة ({len(segments)} مقطع {merge_note}، إجمالي {kept_sec:.1f} ثانية)")
+        clamped_cnt = int(meta.get("clamped_count", 0) or 0)
+        dropped_cnt = int(meta.get("dropped_count", 0) or 0)
+        if clamped_cnt > 0:
+            summary_notes.append(f"تم ضبط {clamped_cnt} نطاق تلقائياً ليتوافق مع مدة التسجيل الفعلية")
+        if dropped_cnt > 0:
+            summary_notes.append(f"تم تخطي {dropped_cnt} نطاق غير صالح أو خارج مدة التسجيل")
     elif engine_used == "ffmpeg_clean":
         summary_notes.append("تمت تنقية الصوت وموازنة الشدة دون قص المقاطع")
     else:
-        if processor_obj.remove_fatiha and fatiha_ranges:
+        if fatiha_removed and fatiha_ranges:
             summary_notes.append(f"تم عزل وقص الفاتحة من {len(fatiha_ranges)} ركعة بدقة")
+        elif meta.get("mode") == "rakahs" and rakahs_cnt > 0:
+            summary_notes.append(f"تم الإبقاء على الفاتحة كاملة مع السورة في {rakahs_cnt} ركعة")
         if removed_sec >= 2.0:
             summary_notes.append(f"تمت إزالة {removed_sec:.1f} ثانية من التكبيرات والركوع والسجود ({removed_pct}%)")
     if snr_db >= 18.0:

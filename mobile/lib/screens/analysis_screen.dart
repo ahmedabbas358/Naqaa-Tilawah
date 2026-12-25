@@ -47,6 +47,18 @@ class AnalysisScreen extends StatelessWidget {
   }
 }
 
+String _fmtAnalysisTs(double? sec) {
+  if (sec == null) return '--:--';
+  final total = sec.round().clamp(0, 86400);
+  final h = total ~/ 3600;
+  final m = (total % 3600) ~/ 60;
+  final s = total % 60;
+  if (h > 0) {
+    return '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+  }
+  return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+}
+
 class _JobAnalysisTab extends StatelessWidget {
   final JobRecord? job;
   const _JobAnalysisTab({required this.job});
@@ -216,8 +228,8 @@ class _JobAnalysisTab extends StatelessWidget {
                   title: Text(s.surah, style: const TextStyle(fontWeight: FontWeight.w700)),
                   subtitle: Text(
                     a.engineUsed == 'custom_trim'
-                        ? 'النطاق: ${s.surahStartSec ?? '-'}ث → ${s.surahEndSec ?? '-'}ث'
-                        : 'الفاتحة: ${s.fatihaStartSec ?? '-'}ث → ${s.fatihaEndSec ?? '-'}ث  |  السورة: ${s.surahStartSec ?? '-'}ث → ${s.surahEndSec ?? '-'}ث',
+                        ? 'النطاق: ${_fmtAnalysisTs(s.surahStartSec)} → ${_fmtAnalysisTs(s.surahEndSec)}'
+                        : 'الفاتحة: ${_fmtAnalysisTs(s.fatihaStartSec)} → ${_fmtAnalysisTs(s.fatihaEndSec)}  |  السورة: ${_fmtAnalysisTs(s.surahStartSec)} → ${_fmtAnalysisTs(s.surahEndSec)}',
                     style: const TextStyle(fontSize: 11.5),
                   ),
                 ),

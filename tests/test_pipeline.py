@@ -737,6 +737,94 @@ class TestCustomTrimAndAppReliability(unittest.TestCase):
         self.assertIn("الركعة_2", os.path.basename(files[1]))
         self.assertIn("الركعة_3", os.path.basename(files[2]))
 
+    def test_sensitivity_modes_affect_heuristic_pruning_and_slow_fatiha(self):
+        # Short opening recitation-like island (1.8s) + 0.5s gap + long verse
+        islands = [(0, 1800), (2300, 32000)]
+        kept_clip = prune_transition_islands(islands, 32000, frame_db=None, ml_weight=0.0, sensitivity="clipped_surah")
+        self.assertIn(0, kept_clip)
+        kept_norm = prune_transition_islands(islands, 32000, frame_db=None, ml_weight=0.0, sensitivity="normal")
+        self.assertNotIn(0, kept_norm)
+
+        # Mid Takbeer with 1.8s gaps on each side pruned under kept_takbeer, preserved under normal
+        mid_islands = [(0, 20000), (21800, 24000), (25800, 50000)]
+        self.assertNotIn(1, prune_transition_islands(mid_islands, 50000, ml_weight=0.0, sensitivity="kept_takbeer"))
+        self.assertIn(1, prune_transition_islands(mid_islands, 50000, ml_weight=0.0, sensitivity="normal"))
+
+        # Slow Taraweeh Fatiha ending at 74s inside a 180s Rakah must split at 74s-75.5s
+        total_ms = 180000
+        n_frames = total_ms // HOP_MS
+        db = [-12.0] * n_frames
+        for gs, ge in [(18000, 18400), (38000, 38450), (58000, 58450), (74000, 75500), (120000, 120450)]:
+            for idx in range(gs // HOP_MS, ge // HOP_MS):
+                db[idx] = -55.0
+        sub_islands = frames_to_islands(db, HOP_MS, total_ms)
+        split_ms = find_fatiha_split_acoustic(sub_islands, db, HOP_MS, ml_weight=0.0, sensitivity="normal")
+        self.assertGreaterEqual(split_ms, 73800)
+        self.assertLessEqual(split_ms, 75600)
+
+    def test_split_rakahs_marks_remove_fatiha_applied_false_and_stats_reported(self):
+        from processor import normalize_trim_ranges
+        stats = {}
+        out = normalize_trim_ranges(
+            [{"start_sec": -1.0, "end_sec": 3.0}, {"start_sec": 9.0, "end_sec": 12.0}],
+            total_ms=8000,
+            stats=stats,
+        )
+        self.assertEqual(out, [(0, 3000)])
+        self.assertEqual(stats["clamped_count"], 1)
+        self.assertEqual(stats["dropped_count"], 1)
+
+        proc = PrayerProcessor({"remove_fatiha": True, "enforce_telegram_limit": False})
+        fake_pipeline = (
+            [(0, 20000)],
+            [(20000, 45000)],
+            [(0, 45000)],
+            ["الإخلاص"],
+            {"islands": [], "frame_db": [], "total_ms": 50000},
+        )
+        with patch.object(proc, "_run_pipeline", return_value=fake_pipeline), \
+             patch.object(proc, "_build_output", return_value=["r1.mp3"]):
+            proc.process_split_rakahs("in.mp3", "t", "out")
+        self.assertEqual(proc.last_run_meta["mode"], "rakahs")
+        self.assertFalse(proc.last_run_meta["remove_fatiha_applied"])
+
+    def test_export_ranges_pcm_concat_and_loudnorm_fallback(self):
+        proc = PrayerProcessor({"output_format": "mp3", "enforce_telegram_limit": False})
+        calls = []
+
+        def fake_extract_long(filepath, s_ms, e_ms, out_path, **kwargs):
+            with open(out_path, "wb") as fh:
+                # 80,000 stereo s16le frames per clip (~1.8s each -> ~3.8s total)
+                fh.write(b"\x01\x00\x02\x00" * 80000)
+            return True
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if "loudnorm=" in " ".join(cmd):
+                raise subprocess.CalledProcessError(1, cmd, stderr="loudnorm failed")
+            with open(cmd[-1], "wb") as fh:
+                fh.write(b"ID3ok")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_file = os.path.join(tmpdir, "merged.mp3")
+            with patch.object(proc, "_extract_single_segment_fast", side_effect=fake_extract_long), \
+                 patch.object(proc, "_resolve_codec_args", return_value=["-c:a", "libmp3lame", "-b:a", "192k"]), \
+                 patch("processor._get_available_filters", return_value={"loudnorm"}), \
+                 patch("processor.subprocess.run", side_effect=fake_run):
+                ok = proc._export_ranges_single_pass(
+                    "in.wav",
+                    [(0, 2000), (5000, 7000)],
+                    out_file,
+                    gaps_s=[0.25],
+                    normalize_loudness=True,
+                )
+            self.assertTrue(ok)
+            self.assertTrue(os.path.exists(out_file))
+            self.assertEqual(len(calls), 2)
+            self.assertIn("loudnorm=I=-16:TP=-1.5:LRA=11", " ".join(calls[0]))
+            self.assertNotIn("loudnorm=", " ".join(calls[1]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

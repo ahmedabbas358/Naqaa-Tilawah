@@ -102,13 +102,43 @@ class _ProcessScreenState extends State<ProcessScreen> {
 
   static String _fmtSecInput(double sec) {
     final total = sec.round().clamp(0, 86400);
-    final m = (total ~/ 60).toString().padLeft(2, '0');
-    final s = (total % 60).toString().padLeft(2, '0');
-    return '$m:$s';
+    final h = total ~/ 3600;
+    final m = (total % 3600) ~/ 60;
+    final s = total % 60;
+    if (h > 0) {
+      return '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+    }
+    return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+  }
+
+  static String _normalizeDigits(String raw) {
+    const ar = '٠١٢٣٤٥٦٧٨٩';
+    const fa = '۰۱۲۳۴۵۶۷۸۹';
+    final buf = StringBuffer();
+    for (int i = 0; i < raw.length; i++) {
+      final ch = raw[i];
+      final ai = ar.indexOf(ch);
+      if (ai >= 0) {
+        buf.write(ai);
+        continue;
+      }
+      final fi = fa.indexOf(ch);
+      if (fi >= 0) {
+        buf.write(fi);
+        continue;
+      }
+      buf.write(ch);
+    }
+    return buf.toString();
   }
 
   static double? _parseTimeSec(String raw) {
-    final clean = raw.trim().replaceAll('،', ':').replaceAll(',', '.');
+    final clean = _normalizeDigits(raw)
+        .trim()
+        .replaceAll('،', ':')
+        .replaceAll('٫', '.')
+        .replaceAll(',', '.')
+        .replaceAll(' ', '');
     if (clean.isEmpty) return null;
     if (clean.contains(':')) {
       final parts = clean.split(':').map((p) => p.trim()).toList();
@@ -134,8 +164,29 @@ class _ProcessScreenState extends State<ProcessScreen> {
     return val;
   }
 
+  List<String> _validateTrimRowMessages({int maxDurSec = 0}) {
+    final errs = <String>[];
+    for (int i = 0; i < _trimRows.length; i++) {
+      final s = _parseTimeSec(_trimRows[i].start.text);
+      final e = _parseTimeSec(_trimRows[i].end.text);
+      if (s == null || e == null) {
+        errs.add('النطاق ${i + 1}: صيغة غير صالحة (استخدم MM:SS أو HH:MM:SS أو ثوانٍ).');
+      } else if (e - s < 0.3) {
+        errs.add('النطاق ${i + 1}: يجب أن تكون النهاية أكبر من البداية بـ 0.3 ثانية على الأقل.');
+      } else if (maxDurSec > 0 && s >= maxDurSec) {
+        errs.add('النطاق ${i + 1}: البداية تتجاوز مدة التسجيل (${_fmtSecInput(maxDurSec.toDouble())}).');
+      } else if (maxDurSec > 0 && e > maxDurSec) {
+        errs.add('النطاق ${i + 1}: النهاية تتجاوز مدة التسجيل (${_fmtSecInput(maxDurSec.toDouble())}) وسيتم قصّها لنهاية الملف.');
+      }
+    }
+    return errs;
+  }
+
   List<TrimRange> _collectValidRanges({bool throwOnError = false}) {
     final out = <TrimRange>[];
+    final maxDur = (_sourceTab == 2 && (_ytPreview?.durationSeconds ?? 0) > 0)
+        ? _ytPreview!.durationSeconds
+        : 0;
     for (int i = 0; i < _trimRows.length; i++) {
       final s = _parseTimeSec(_trimRows[i].start.text);
       final e = _parseTimeSec(_trimRows[i].end.text);
@@ -151,7 +202,13 @@ class _ProcessScreenState extends State<ProcessScreen> {
         }
         continue;
       }
-      out.add(TrimRange(startSec: s, endSec: e));
+      if (maxDur > 0 && s >= maxDur) {
+        if (throwOnError) {
+          throw Exception('في النطاق ${i + 1} وقت البداية يتجاوز مدة الفيديو (${_fmtSecInput(maxDur.toDouble())}).');
+        }
+        continue;
+      }
+      out.add(TrimRange(startSec: s, endSec: maxDur > 0 ? e.clamp(0.0, maxDur.toDouble()) : e));
     }
     if (throwOnError && out.isEmpty) {
       throw Exception('أضف نطاق قص صالح واحد على الأقل.');
@@ -401,7 +458,7 @@ class _ProcessScreenState extends State<ProcessScreen> {
             filename: pulled.filename,
             mode: _selectedMode,
             title: titleToUse,
-            sourceType: 'youtube_local',
+            sourceType: YoutubeUrlHelper.isYoutubeUrl(u) ? 'youtube_local' : 'url_local',
             sourceUrl: u,
             removeFatiha: _removeFatiha,
             quality: _quality,
@@ -862,28 +919,40 @@ class _ProcessScreenState extends State<ProcessScreen> {
                   badge: 'موصى به',
                   icon: Icons.merge_type_rounded,
                   selected: _selectedMode == 'merged',
-                  onTap: () => setState(() => _selectedMode = 'merged'),
+                  onTap: () => setState(() {
+                    _selectedMode = 'merged';
+                    _activePreset = '';
+                  }),
                 ),
                 _ModeCard(
                   title: 'تلاوات منفصلة',
                   sub: 'ملف مستقل لكل سورة',
                   icon: Icons.splitscreen_rounded,
                   selected: _selectedMode == 'separate',
-                  onTap: () => setState(() => _selectedMode = 'separate'),
+                  onTap: () => setState(() {
+                    _selectedMode = 'separate';
+                    _activePreset = '';
+                  }),
                 ),
                 _ModeCard(
                   title: 'كل ركعة كاملة',
                   sub: 'الفاتحة + السورة لكل ركعة',
                   icon: Icons.layers_outlined,
                   selected: _selectedMode == 'rakahs',
-                  onTap: () => setState(() => _selectedMode = 'rakahs'),
+                  onTap: () => setState(() {
+                    _selectedMode = 'rakahs';
+                    _activePreset = '';
+                  }),
                 ),
                 _ModeCard(
                   title: 'تنظيف الصوت فقط',
                   sub: 'إزالة الضجيج وموازنة الصوت',
                   icon: Icons.cleaning_services_outlined,
                   selected: _selectedMode == 'clean',
-                  onTap: () => setState(() => _selectedMode = 'clean'),
+                  onTap: () => setState(() {
+                    _selectedMode = 'clean';
+                    _activePreset = '';
+                  }),
                 ),
               ],
             ),
@@ -893,7 +962,10 @@ class _ProcessScreenState extends State<ProcessScreen> {
           StaggeredReveal(
             index: 2,
             child: CinematicTapScale(
-              onTap: () => setState(() => _selectedMode = 'custom'),
+              onTap: () => setState(() {
+                _selectedMode = 'custom';
+                _activePreset = '';
+              }),
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 220),
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
@@ -1090,6 +1162,18 @@ class _ProcessScreenState extends State<ProcessScreen> {
                             label: const Text('إضافة مقطع آخر', style: TextStyle(fontSize: 12)),
                           ),
                         ),
+                        if (_sourceTab == 2 && (_ytPreview?.durationSeconds ?? 0) > 0) ...[
+                          const SizedBox(width: 6),
+                          OutlinedButton(
+                            onPressed: () {
+                              setState(() {
+                                _trimRows.last.end.text =
+                                    _fmtSecInput(_ytPreview!.durationSeconds.toDouble());
+                              });
+                            },
+                            child: const Text('إلى النهاية', style: TextStyle(fontSize: 11)),
+                          ),
+                        ],
                         const SizedBox(width: 8),
                         SegmentedButton<bool>(
                           segments: const [
@@ -1101,6 +1185,37 @@ class _ProcessScreenState extends State<ProcessScreen> {
                         ),
                       ],
                     ),
+                    Builder(builder: (ctx) {
+                      final maxDur = (_sourceTab == 2 && (_ytPreview?.durationSeconds ?? 0) > 0)
+                          ? _ytPreview!.durationSeconds
+                          : 0;
+                      final warnings = _validateTrimRowMessages(maxDurSec: maxDur);
+                      if (warnings.isEmpty) return const SizedBox.shrink();
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(10),
+                            color: NaqaaColors.warning.withValues(alpha: 0.14),
+                            border: Border.all(color: NaqaaColors.warning.withValues(alpha: 0.4)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: warnings
+                                .map((w) => Text(
+                                      '• $w',
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        color: NaqaaColors.warning,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ))
+                                .toList(),
+                          ),
+                        ),
+                      );
+                    }),
                   ],
                 ),
               ),
@@ -1156,8 +1271,26 @@ class _ProcessScreenState extends State<ProcessScreen> {
                         SwitchListTile(
                           title: const Text('حذف الفاتحة تلقائياً في أوضاع التلاوة',
                               style: TextStyle(fontSize: 13)),
-                          value: _removeFatiha,
-                          onChanged: (v) => setState(() => _removeFatiha = v),
+                          subtitle: (_selectedMode == 'rakahs' ||
+                                  _selectedMode == 'clean' ||
+                                  _selectedMode == 'custom')
+                              ? Text(
+                                  _selectedMode == 'rakahs'
+                                      ? 'غير مُفعّل في وضع "كل ركعة كاملة" لأن الفاتحة محفوظة دائماً مع السورة.'
+                                      : 'لا يُطبّق في هذا الوضع.',
+                                  style: const TextStyle(fontSize: 11),
+                                )
+                              : null,
+                          value: (_selectedMode == 'rakahs' ||
+                                  _selectedMode == 'clean' ||
+                                  _selectedMode == 'custom')
+                              ? false
+                              : _removeFatiha,
+                          onChanged: (_selectedMode == 'rakahs' ||
+                                  _selectedMode == 'clean' ||
+                                  _selectedMode == 'custom')
+                              ? null
+                              : (v) => setState(() => _removeFatiha = v),
                         ),
                         const SizedBox(height: 6),
                         Builder(builder: (context) {
@@ -1361,7 +1494,9 @@ class _ProcessScreenState extends State<ProcessScreen> {
                       ? 'قص مخصص (${_collectValidRanges(throwOnError: false).length})'
                       : (_selectedMode == 'clean'
                           ? 'تنقية فقط'
-                          : (_removeFatiha ? 'حذف الفاتحة ✓' : 'إبقاء الفاتحة')),
+                          : (_selectedMode == 'rakahs'
+                              ? 'الفاتحة محفوظة'
+                              : (_removeFatiha ? 'حذف الفاتحة ✓' : 'إبقاء الفاتحة'))),
                   style: TextStyle(
                     fontSize: 11.5,
                     fontWeight: FontWeight.w700,

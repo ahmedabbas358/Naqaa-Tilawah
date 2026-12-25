@@ -50,12 +50,30 @@ class _ProcessingScreenState extends State<ProcessingScreen> {
     return '$m:$r';
   }
 
-  static const _steps = [
-    (key: 'preparing', label: 'استلام وتجهيز الملف الصوتي'),
-    (key: 'analyzing', label: 'تحليل الخريطة الصوتية ونموذج ML'),
-    (key: 'segmenting', label: 'عزل الركعات واكتشاف السور'),
-    (key: 'exporting', label: 'تنقية الصوت وتصدير النتائج'),
-  ];
+  List<({String key, String label})> _stepsForMode(String mode) {
+    if (mode == 'custom') {
+      return const [
+        (key: 'preparing', label: 'استلام وتجهيز الملف الصوتي'),
+        (key: 'analyzing', label: 'التحقق من النطاقات الزمنية ومدة التسجيل'),
+        (key: 'segmenting', label: 'قص المقاطع المحددة بدقة حسب الطلب'),
+        (key: 'exporting', label: 'تنقية الصوت وموازنة الشدة وتصدير النتائج'),
+      ];
+    }
+    if (mode == 'clean') {
+      return const [
+        (key: 'preparing', label: 'استلام وتجهيز الملف الصوتي'),
+        (key: 'analyzing', label: 'تحليل مستوى الضجيج والشدة'),
+        (key: 'segmenting', label: 'تنقية الصوت وموازنة الشدة (Loudnorm)'),
+        (key: 'exporting', label: 'تصدير الملف المنقّى'),
+      ];
+    }
+    return const [
+      (key: 'preparing', label: 'استلام وتجهيز الملف الصوتي'),
+      (key: 'analyzing', label: 'تحليل الخريطة الصوتية ونموذج ML'),
+      (key: 'segmenting', label: 'عزل الركعات واكتشاف السور'),
+      (key: 'exporting', label: 'تنقية الصوت وتصدير النتائج'),
+    ];
+  }
 
   int _stageRank(String stage) {
     switch (stage) {
@@ -77,6 +95,7 @@ class _ProcessingScreenState extends State<ProcessingScreen> {
   @override
   Widget build(BuildContext context) {
     final job = widget.state.activeJob;
+    final steps = _stepsForMode(job?.mode ?? 'merged');
     final progress = (job?.progress ?? 12).toDouble();
     final rank = _stageRank(job?.stage ?? 'preparing');
 
@@ -209,7 +228,7 @@ class _ProcessingScreenState extends State<ProcessingScreen> {
                   )
                 else
                   Column(
-                    children: List.generate(_steps.length, (i) {
+                    children: List.generate(steps.length, (i) {
                       final done = i < rank;
                       final active = i == rank;
                       return StaggeredReveal(
@@ -235,7 +254,7 @@ class _ProcessingScreenState extends State<ProcessingScreen> {
                               ),
                               const SizedBox(width: 12),
                               Text(
-                                _steps[i].label,
+                                steps[i].label,
                                 style: TextStyle(
                                   color: done || active
                                       ? Colors.white
